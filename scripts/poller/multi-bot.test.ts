@@ -1,5 +1,6 @@
 // TLA+ conformance: specs/MultiBotPoll.tla (ExactBotAttribution, MemOffsetAdmitted, HireEventTerminalRelease, ColleaguePollingRequiresCompleteHire)
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +22,7 @@ import {
 } from "../../packages/telegram-bots/index.ts";
 import { parseOffsetFile, serializeOffsetFile } from "../lib/offset-store.ts";
 import {
+  acknowledgeQueueItems,
   enqueueQueueFile,
   loadQueueFile,
   type TelegramQueueUpdate,
@@ -192,29 +194,30 @@ void test("parseColleagueBotTokens ignores malformed entries without dropping va
   );
 });
 
-void test("colleague message arrives with its bot tag and isolated inbox/chat keys even with identical chat_id and update_id", async (t) => {
+// Capture the real file at read invocation, before either concurrent operation
+// can publish its write. Without serialization both start from the same snapshot.
+const inboxOptions = {
+  strict: true,
+  readFileImpl: (file: string, encoding: "utf8") =>
+    Promise.resolve(readFileSync(file, encoding)),
+};
+
+void test("concurrent admissions preserve both bot tags and isolated inbox/chat keys even with identical chat_id and update_id", async (t) => {
   const { dir } = await tempDirWithLease(t);
   const inboxFile = join(dir, "telegram-inbox.json");
-  const allowed = new Set(["42"]);
-
-  const primaryUpdate = makeMessageUpdate(7, 42, "hello iva");
-  const colleagueUpdate = makeMessageUpdate(7, 42, "hello colleague");
-
-  const r1 = await admitTelegramUpdate(primaryUpdate, {
-    allowedUserIds: allowed,
-    bot: IVA_BOT,
-    enqueueImpl: (key, candidate) =>
-      enqueueQueueFile(inboxFile, key, candidate, { strict: true }),
-    logImpl: () => {},
-  });
-  const r2 = await admitTelegramUpdate(colleagueUpdate, {
-    allowedUserIds: allowed,
-    bot: COLLEAGUE_BOT,
-    colleaguesEnabledImpl: () => true,
-    enqueueImpl: (key, candidate) =>
-      enqueueQueueFile(inboxFile, key, candidate, { strict: true }),
-    logImpl: () => {},
-  });
+  const admit = (bot: TelegramBotConfig, text: string) =>
+    admitTelegramUpdate(makeMessageUpdate(7, 42, text), {
+      allowedUserIds: new Set(["42"]),
+      bot,
+      colleaguesEnabledImpl: () => true,
+      enqueueImpl: (key, candidate) =>
+        enqueueQueueFile(inboxFile, key, candidate, inboxOptions),
+      logImpl: () => {},
+    });
+  const [r1, r2] = await Promise.all([
+    admit(IVA_BOT, "hello iva"),
+    admit(COLLEAGUE_BOT, "hello colleague"),
+  ]);
 
   assert.equal(r1, "owned");
   assert.equal(r2, "owned");
@@ -231,6 +234,8 @@ void test("colleague message arrives with its bot tag and isolated inbox/chat ke
 
   assert.ok(primaryStored);
   assert.ok(colleagueStored);
+  assert.equal(primaryStored.message?.text, "hello iva");
+  assert.equal(colleagueStored.message?.text, "hello colleague");
   assert.equal(botIdFromUpdate(primaryStored), null);
   assert.equal(botIdFromUpdate(colleagueStored), COLLEAGUE_BOT.botId);
   assert.equal(
@@ -247,6 +252,30 @@ void test("colleague message arrives with its bot tag and isolated inbox/chat ke
   assert.equal(
     inboxKeyFor(colleagueStored),
     `bot:${COLLEAGUE_BOT.botId}:42::42`,
+  );
+});
+
+void test("concurrent inbox acknowledgement keeps later arrivals without reviving the head", async (t) => {
+  const { dir } = await tempDirWithLease(t);
+  const file = join(dir, "telegram-inbox.json");
+  const key = "42::42";
+  const enqueue = (id: number) =>
+    enqueueQueueFile(
+      file,
+      key,
+      makeMessageUpdate(id, 42, "hello"),
+      inboxOptions,
+    );
+  await enqueue(7);
+  await enqueue(8);
+  await Promise.all([
+    acknowledgeQueueItems(file, key, [7], inboxOptions),
+    enqueue(9),
+  ]);
+  const { document } = await loadQueueFile(file, { strict: true });
+  assert.deepEqual(
+    document.queues[key].map((item) => item.updateId),
+    [8, 9],
   );
 });
 

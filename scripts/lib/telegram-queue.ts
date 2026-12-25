@@ -8,7 +8,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
 import {
   TELEGRAM_MESSAGE_ENVELOPE_KEYS,
@@ -855,10 +855,43 @@ export function shouldQueueBusyUpdate(
   });
 }
 
+// One Bridge process owns the Telegram lease, but bot poll loops and promotion
+// share one inbox. Serialize by file, not chat: a rename replaces all keys, and
+// even a load can restore .ack-pending. Routing stays outside this section.
+const queueFileMutationTails = new Map<string, Promise<void>>();
+
+async function serializeQueueFileMutation<T>(
+  file: string,
+  mutation: () => Promise<T>,
+): Promise<T> {
+  const key = resolve(file);
+  const previous = queueFileMutationTails.get(key) ?? Promise.resolve();
+  let release = () => {};
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  queueFileMutationTails.set(key, current);
+  await previous;
+  try {
+    return await mutation();
+  } finally {
+    release();
+    if (queueFileMutationTails.get(key) === current) {
+      queueFileMutationTails.delete(key);
+    }
+  }
+}
+
 export async function loadQueueFile(
   file: string,
   options: QueueFileOptions = {},
 ) {
+  return serializeQueueFileMutation(file, () =>
+    loadQueueFileUnlocked(file, options),
+  );
+}
+
+async function loadQueueFileUnlocked(file: string, options: QueueFileOptions) {
   const {
     strict = false,
     readFileImpl = readFile,
@@ -1069,21 +1102,27 @@ export async function enqueueQueueFile(
   update: unknown,
   options: QueueFileOptions = {},
 ) {
-  const loaded = await loadQueueFile(file, options);
-  const result = enqueueItem(
-    loaded.document,
-    chatKey,
-    createQueueItem(update, options.now?.() ?? Date.now(), options.itemFields),
-  );
-  // A previous rename can be visible even when its parent-directory fsync failed.
-  // Rewrite duplicate retries too, so offset advancement always follows a write
-  // whose file and directory durability were both confirmed in this attempt.
-  await writeQueueFileAtomic(file, result.document, options);
-  return {
-    ...result,
-    document: result.document,
-    quarantined: loaded.quarantined,
-  };
+  return serializeQueueFileMutation(file, async () => {
+    const loaded = await loadQueueFileUnlocked(file, options);
+    const result = enqueueItem(
+      loaded.document,
+      chatKey,
+      createQueueItem(
+        update,
+        options.now?.() ?? Date.now(),
+        options.itemFields,
+      ),
+    );
+    // A previous rename can be visible even when its parent-directory fsync failed.
+    // Rewrite duplicate retries too, so offset advancement always follows a write
+    // whose file and directory durability were both confirmed in this attempt.
+    await writeQueueFileAtomic(file, result.document, options);
+    return {
+      ...result,
+      document: result.document,
+      quarantined: loaded.quarantined,
+    };
+  });
 }
 
 export async function acknowledgeQueueItems(
@@ -1092,40 +1131,45 @@ export async function acknowledgeQueueItems(
   updateIds: readonly number[],
   options: QueueFileOptions = {},
 ): Promise<TelegramQueueDocument> {
-  const loaded = await loadQueueFile(file, { ...options, strict: true });
-  const removal = removeQueueItems(loaded.document, chatKey, updateIds);
-  if (removal.removed === 0) return loaded.document; // acknowledged before a break: no write
-  const { document } = removal;
-  const pendingFile = `${file}${TELEGRAM_QUEUE_ACK_PENDING_SUFFIX}`;
+  return serializeQueueFileMutation(file, async () => {
+    const loaded = await loadQueueFileUnlocked(file, {
+      ...options,
+      strict: true,
+    });
+    const removal = removeQueueItems(loaded.document, chatKey, updateIds);
+    if (removal.removed === 0) return loaded.document; // acknowledged before a break: no write
+    const { document } = removal;
+    const pendingFile = `${file}${TELEGRAM_QUEUE_ACK_PENDING_SUFFIX}`;
 
-  // Publish the original queue durably before making batch removal visible.
-  // If SIGKILL lands anywhere after this point, loadQueueFile restores it and
-  // intentionally permits one at-least-once duplicate.
-  await writeQueueFileAtomic(pendingFile, loaded.document, options);
-  try {
-    await writeQueueFileAtomic(file, document, options);
-    await removeFileDurable(pendingFile, options);
-  } catch (error) {
+    // Publish the original queue durably before making batch removal visible.
+    // If SIGKILL lands anywhere after this point, loadQueueFile restores it and
+    // intentionally permits one at-least-once duplicate.
+    await writeQueueFileAtomic(pendingFile, loaded.document, options);
     try {
-      await writeQueueFileAtomic(file, loaded.document, options);
+      await writeQueueFileAtomic(file, document, options);
       await removeFileDurable(pendingFile, options);
-    } catch (rollbackError) {
-      const fatal = new Error(
-        `Telegram queue acknowledgement and rollback durability are unknown: ${(rollbackError as Error).message}`,
-        { cause: rollbackError },
-      ) as Error & { code: string; acknowledgementError: unknown };
-      fatal.code = TELEGRAM_QUEUE_FATAL_DURABILITY;
-      fatal.acknowledgementError = error;
-      throw fatal;
+    } catch (error) {
+      try {
+        await writeQueueFileAtomic(file, loaded.document, options);
+        await removeFileDurable(pendingFile, options);
+      } catch (rollbackError) {
+        const fatal = new Error(
+          `Telegram queue acknowledgement and rollback durability are unknown: ${(rollbackError as Error).message}`,
+          { cause: rollbackError },
+        ) as Error & { code: string; acknowledgementError: unknown };
+        fatal.code = TELEGRAM_QUEUE_FATAL_DURABILITY;
+        fatal.acknowledgementError = error;
+        throw fatal;
+      }
+      const rolledBack = new Error(
+        `Telegram queue acknowledgement was not durable; original batch ${updateIds.join(",")} was restored`,
+        { cause: error },
+      ) as Error & { code: string };
+      rolledBack.code = TELEGRAM_QUEUE_ACK_ROLLED_BACK;
+      throw rolledBack;
     }
-    const rolledBack = new Error(
-      `Telegram queue acknowledgement was not durable; original batch ${updateIds.join(",")} was restored`,
-      { cause: error },
-    ) as Error & { code: string };
-    rolledBack.code = TELEGRAM_QUEUE_ACK_ROLLED_BACK;
-    throw rolledBack;
-  }
-  return document;
+    return document;
+  });
 }
 
 export async function clearQueueFileKey(
@@ -1133,10 +1177,15 @@ export async function clearQueueFileKey(
   chatKey: string,
   options: QueueFileOptions = {},
 ): Promise<TelegramQueueDocument> {
-  const loaded = await loadQueueFile(file, { ...options, strict: true });
-  const result = clearQueueKey(loaded.document, chatKey);
-  if (result.changed) {
-    await writeQueueFileAtomic(file, result.document, options);
-  }
-  return result.document;
+  return serializeQueueFileMutation(file, async () => {
+    const loaded = await loadQueueFileUnlocked(file, {
+      ...options,
+      strict: true,
+    });
+    const result = clearQueueKey(loaded.document, chatKey);
+    if (result.changed) {
+      await writeQueueFileAtomic(file, result.document, options);
+    }
+    return result.document;
+  });
 }
