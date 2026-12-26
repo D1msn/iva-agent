@@ -190,6 +190,11 @@ export interface TelegramEventContext
   extends TelegramChannelContext, ChannelContinuationOps {}
 
 export interface TelegramInboundResultObject {
+  readonly routing?: {
+    readonly botUsername?: string;
+    readonly isMentioned: boolean;
+    readonly useBotReply: boolean;
+  };
   readonly auth: AuthPrincipal | SessionAuthContext | null;
   readonly context?: readonly string[];
   readonly title?: string;
@@ -232,6 +237,7 @@ export interface TelegramChannelConfig {
   readonly botUsername?: string;
   readonly credentials?: TelegramChannelCredentials;
   readonly events?: TelegramChannelEvents;
+  readonly acceptCallback?: (query: TelegramCallbackQuery) => boolean;
   readonly onCallbackQuery?: (
     ctx: TelegramContext,
     query: TelegramCallbackQuery,
@@ -856,7 +862,7 @@ function isBotMentioned(msg: TelegramMessage, botUsername?: string): boolean {
   if (!botUsername) return false;
   const text = `${msg.text} ${msg.caption}`.toLowerCase();
   const handle = `@${botUsername.replace(/^@/u, "").toLowerCase()}`;
-  return text.includes(handle);
+  return [...text.matchAll(/(?<![\p{L}\p{N}_@])@[a-z0-9_]{1,32}(?![\p{L}\p{N}_])/gu)].some(match => match[0] === handle);
 }
 
 export function telegramChannel(config: TelegramChannelConfig = {}): TelegramChannel {
@@ -935,6 +941,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                     readonly inputResponses?: readonly InputResponse[];
                     readonly title?: string;
                     readonly state?: Partial<TelegramChannelState>;
+                    readonly routing?: TelegramInboundResultObject["routing"];
                   }
                 | null
                 | undefined;
@@ -942,17 +949,24 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
               const mergedState: TelegramChannelState = inbound.state
                 ? { ...state, ...inbound.state }
                 : state;
+              const routing = inbound.routing;
+              if (routing) {
+                mergedState.botUsername = routing.botUsername ?? null;
+                if (msg.chat.type !== "private" && msg.replyToMessage?.from?.isBot && !routing.useBotReply) {
+                  mergedState.conversationId = msg.messageId;
+                }
+              }
               const token = telegramContinuationToken({
                 chatId: mergedState.chatId ?? msg.chat.id,
                 conversationId: mergedState.conversationId ?? undefined,
                 messageThreadId: mergedState.messageThreadId ?? undefined,
               });
               const contextBlock = formatTelegramContextBlock({
-                botUsername: config.botUsername,
+                botUsername: mergedState.botUsername ?? undefined,
                 chatId: msg.chat.id,
                 chatTitle: msg.chat.title,
                 chatType: msg.chat.type,
-                isMentioned: isBotMentioned(msg, config.botUsername),
+                isMentioned: routing?.isMentioned ?? isBotMentioned(msg, config.botUsername),
                 messageId: msg.messageId,
                 messageThreadId: msg.messageThreadId,
                 userId: msg.from?.id,
@@ -963,7 +977,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
               const replyInputResponses =
                 inbound.inputResponses && inbound.inputResponses.length > 0
                   ? inbound.inputResponses
-                  : msg.replyToMessage?.from?.isBot === true && replyText.trim().length > 0
+                  : routing?.useBotReply !== false && msg.replyToMessage?.from?.isBot === true && replyText.trim().length > 0
                     ? [
                         telegramReplyInputResponse({
                           messageId: msg.replyToMessage.messageId,
@@ -993,6 +1007,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
           }
 
           const query = update.callbackQuery;
+          if (config.acceptCallback && !config.acceptCallback(query)) return new Response("ok");
           const chat = query.message?.chat;
           const state: TelegramChannelState = {
             ...initialTelegramState(config.botUsername),

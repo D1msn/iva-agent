@@ -124,6 +124,7 @@ writeFileSync(
   JSON.stringify({ menuStyle: "rich" }),
 );
 process.env.TELEGRAM_BOT_TOKEN = "424242:test-token";
+process.env.TELEGRAM_BOT_USERNAME = "iva_bot";
 process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN = "test-secret";
 process.env.TELEGRAM_ALLOWED_USER_IDS = "42,7";
 process.env.IVA_PORT = "8723";
@@ -3330,4 +3331,32 @@ test("native stop is handled before admission and leaves the next turn and compa
   assert.equal(status.getChatStatus("7:")?.wasCancelled, undefined);
   assert.deepEqual(replies, []);
   assert.deepEqual(acks, []);
+});
+
+test("live address: foreign commands and foreign message buttons do not reach primary controls", async () => {
+  const { deps, replies } = recordingDeps();
+  for (const u of [
+    textUpdate(4101, "/help@other_bot"),
+    textUpdate(4106, "/stop@other_bot"),
+    textUpdate(4107, "/help@iva_bot", {
+      chat: { id: -42, type: "group" },
+      reply_to_message: { message_id: 40, from: { id: 222, is_bot: true } },
+    }),
+    textUpdate(4102, "/help", {
+      chat: { id: -42, type: "group" },
+      reply_to_message: { message_id: 40, from: { id: 222, is_bot: true } },
+    }),
+    textUpdate(4103, "/help@iva_bot", { forward_origin: { type: "user" } }),
+  ]) {
+    await handleControl(u, deps);
+    assert.equal(replies.length, 0);
+  }
+  const tap = callbackUpdate(4104, "/stop@iva_bot");
+  Object.assign((tap.callback_query as { message: object }).message, {
+    from: { id: 222, is_bot: true },
+  });
+  assert.equal(await handleControl(tap, deps), true);
+  assert.equal(tap.message, undefined);
+  await handleControl(textUpdate(4105, "/help@IVA_bot"), deps);
+  assert.equal(replies.length, 1);
 });

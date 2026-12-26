@@ -366,3 +366,27 @@ void test("the input collector flattens a part that is itself a merge", () => {
     ],
   );
 });
+
+void test("live address: one album can inherit a caption but never combine conflicting targets", () => {
+  const media = (id: number, caption: string, album = "one") => {
+    const photo = update(id, "", { chatId: -105, mediaGroupId: album });
+    Object.assign(photo.message, { caption });
+    return photo;
+  };
+  const batch = [
+    media(1, ""),
+    media(2, "@main_bot"),
+    media(3, ""),
+    media(4, "@other_bot"),
+  ];
+  assert.equal(queueBatchLength(batch), 3);
+  assert.equal(queueBatchLength([media(5, ""), media(6, "", "two")]), 1);
+  const collector = createCollector();
+  for (const [i, photo] of batch.entries()) {
+    const result = collectorOffer(collector, photo, i);
+    if (i === 3) {
+      assert.equal(result.status, "boundary");
+      assert.equal(result.update.update_id, 3);
+    } else assert.equal(result.status, "buffered");
+  }
+});

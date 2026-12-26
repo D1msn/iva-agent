@@ -1,5 +1,8 @@
 import {
-  isReplyToBot,
+  resolveAddress,
+  telegramCommand,
+} from "../../packages/telegram-bots/address.ts";
+import {
   materializeQueueItem,
   queueCount,
   queueHead,
@@ -29,10 +32,16 @@ import {
   type ChatRecordExpected,
   type ChatRecordPatch,
 } from "#lib/run-status.ts";
-import { isColleaguesEnabled } from "#lib/colleagues.ts";
+import {
+  isColleaguesEnabled,
+  readColleague,
+  readColleaguesConfig,
+  telegramTeam,
+} from "#lib/colleagues.ts";
 import {
   botIdFromUpdate,
   configuredTelegramBotIds,
+  liveTelegramEnv,
   groupCoordKeyOf,
   resolveTelegramBot,
 } from "../../packages/telegram-bots/index.ts";
@@ -301,7 +310,7 @@ export async function routeMessageUpdate(
     turnPolicyImpl = telegramTurnPolicy,
     inFlight = queueInFlight,
     queueCountImpl = queueCount,
-    replyToBotImpl = isReplyToBot,
+    replyToBotImpl,
     shouldQueueImpl = shouldQueueBusyUpdate,
     enqueueImpl = (
       key: string,
@@ -327,7 +336,8 @@ export async function routeMessageUpdate(
     botUsername = BOT_USERNAME,
     colleaguesEnabledImpl = () =>
       isColleaguesEnabled(join(DATA_DIR, "settings.json")),
-    peerBotIdsImpl = () => configuredTelegramBotIds(),
+    peerBotIdsImpl = () =>
+      configuredTelegramBotIds(liveTelegramEnv(process.env)),
     logImpl = log,
     resetPendingImpl = hasPrivateResetIntent,
   }: {
@@ -394,11 +404,40 @@ export async function routeMessageUpdate(
   const resetPending = key !== null && resetPendingImpl(key);
   const otherBotGroupBusy =
     key !== null && isOtherBotGroupBusy(key, inFlight, listStatusesImpl);
-  // Ответ на сообщение бота идёт мимо очереди, кроме ожидания сброса или занятой группы.
+  const colleagueId = botIdFromUpdate(update);
+  const env = liveTelegramEnv(process.env);
+  const bot = resolveTelegramBot(colleagueId, env);
+  const receiverBotId = colleagueId ?? bot?.botId ?? null;
+  const username = colleagueId
+    ? (bot?.username ?? readColleague(colleagueId)?.username)
+    : typeof botUsername === "string"
+      ? botUsername
+      : undefined;
+  // Only an answer to our own question may bypass this bot's queue. In a group,
+  // an explicit mention can turn even our own quote into background context.
+  const ownReply = (message: TelegramQueueMessage) => {
+    if (
+      !message.reply_to_message ||
+      message.from?.is_bot ||
+      telegramCommand(message)
+    )
+      return false;
+    const address = resolveAddress(
+      [message],
+      { botId: receiverBotId, username, isPrimary: !colleagueId },
+      colleaguesEnabled ? telegramTeam(env, readColleaguesConfig()) : [],
+    );
+    return (
+      address.replyToSelf &&
+      (message.chat?.type === "private" || address.role === "executor")
+    );
+  };
   if (
     update.message &&
     key !== null &&
-    (resetPending || otherBotGroupBusy || !replyToBotImpl(update.message))
+    (resetPending ||
+      otherBotGroupBusy ||
+      !(replyToBotImpl ?? ownReply)(update.message))
   ) {
     const queue = await loadQueueImpl();
     // Прямая доставка не обгоняет очередь чата (specs/QueueDrain.tla, свидетель -switch)
@@ -410,17 +449,14 @@ export async function routeMessageUpdate(
       queueCountImpl(queue, key) > 0 ||
       (turnPolicy === "queue" && runningImpl(key));
     if (mustQueue) {
-      const receiverBotId =
-        botIdFromUpdate(update) ?? resolveTelegramBot(null)?.botId ?? null;
-      const shouldQueueOptions = colleaguesEnabled
-        ? {
-            allowedUserIds,
-            botUsername,
-            colleaguesEnabled: true,
-            peerBotIds: peerBotIdsImpl(),
-            receiverBotId,
-          }
-        : { allowedUserIds, botUsername };
+      const shouldQueueOptions = {
+        allowedUserIds,
+        botUsername: username,
+        receiverBotId,
+        ...(colleaguesEnabled
+          ? { colleaguesEnabled: true, peerBotIds: peerBotIdsImpl() }
+          : {}),
+      };
       if (!shouldQueueImpl(update, shouldQueueOptions)) {
         return "dropped";
       }

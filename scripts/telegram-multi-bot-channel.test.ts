@@ -154,10 +154,7 @@ function createRouteHarness() {
           entry.rekeyed.push(token);
         },
       },
-      respond: (
-        _responses: unknown,
-        options?: { auth?: unknown },
-      ) => {
+      respond: (_responses: unknown, options?: { auth?: unknown }) => {
         entry.respondAuths.push(options?.auth);
         return Promise.resolve({ status: "accepted", sessionId: entry.id });
       },
@@ -439,13 +436,32 @@ void test("callback answer on the acceptance route keeps the tapper's production
         message_id: 77,
         date: 1_700_000_101,
         chat: { id: 42, type: "private" },
-        from: { id: Number(COLLEAGUE_BOT_ID), is_bot: true, first_name: "Critic" },
+        from: {
+          id: Number(COLLEAGUE_BOT_ID),
+          is_bot: true,
+          first_name: "Critic",
+        },
         text: "Выбери вариант",
         [TELEGRAM_BOT_ID_FIELD]: COLLEAGUE_BOT_ID,
       },
     },
   });
 
+  const wrongButton = callbackUpdate(610, {
+    id: 42,
+    is_bot: false,
+    first_name: "Owner",
+  });
+  wrongButton.callback_query.message.from.id = Number(IVA_BOT_ID);
+  await acceptedRoute.handler(
+    webhookRequest(TELEGRAM_ACCEPTANCE_ROUTE, wrongButton, COLLEAGUE_BOT_ID),
+    harness.args,
+  );
+  assert.equal(
+    colleagueSession.respondAuths.length,
+    0,
+    "do not answer another bot's button",
+  );
   const ownerRes = await acceptedRoute.handler(
     webhookRequest(
       TELEGRAM_ACCEPTANCE_ROUTE,

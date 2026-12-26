@@ -1,3 +1,9 @@
+import {
+  foreignButton,
+  OUT_OF_BAND_COMMANDS,
+  ownsCommand,
+  telegramCommand,
+} from "../../packages/telegram-bots/address.ts";
 import { TELEGRAM_COMPACT_ROUTE } from "#lib/telegram-compact-route.ts";
 import { localChannelUrl } from "#lib/telegram-cancel-route.ts";
 import { botCommands, helpText, startText, tr } from "#lib/i18n.ts";
@@ -41,6 +47,7 @@ import {
 } from "#lib/agent-wake-store.ts";
 import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
 import {
+  botIdFromUpdate,
   configuredTelegramBots,
   liveTelegramEnv,
 } from "../../packages/telegram-bots/index.ts";
@@ -247,19 +254,7 @@ const editMessage = (
 // Команды, которые исполняет САМ мост: они обязаны работать, даже когда агент занят
 // или завис, поэтому в eve не уходят. Порядок здесь ни на что не влияет — /help и синее
 // меню Telegram кормит таблица COMMANDS (agent/lib/i18n.ts).
-export const OUT_OF_BAND_COMMANDS = [
-  "/menu",
-  "/help",
-  "/start",
-  "/stop",
-  "/usage",
-  "/restart",
-  "/new",
-  "/compact",
-  "/update",
-  "/model",
-  "/think",
-] as const;
+export { OUT_OF_BAND_COMMANDS };
 
 // Подтверждение нажатия: гасит спиннер кнопки и показывает всплывающую подсказку.
 // Ошибки глотаем — сама отмена уже отправлена, а протухший callback_query_id Telegram
@@ -717,6 +712,13 @@ async function handleControl(
   update: TelegramUpdate,
   deps: ControlDeps = {},
 ): Promise<ControlResult> {
+  // This control plane owns only the primary bot, never a colleague's token.
+  if (
+    botIdFromUpdate(update) !== null ||
+    update.callback_query?.from?.is_bot === true ||
+    foreignButton(update.callback_query?.message?.from, BOT_USER_ID)
+  )
+    return true;
   const io = controlIo(deps);
   if (update.stopped_message_generation) {
     await handleTelegramDraftStop(update.stopped_message_generation, {
@@ -1145,10 +1147,25 @@ async function handleMessage(
 ): Promise<ControlResult> {
   const msg = update.message;
   if (!msg) return false;
+  if (msg.from?.is_bot === true) return false;
+  const command = telegramCommand(msg);
+  if (
+    command &&
+    !ownsCommand(
+      msg,
+      {
+        botId: BOT_USER_ID,
+        isPrimary: true,
+        username: process.env.TELEGRAM_BOT_USERNAME,
+      },
+      command,
+    )
+  )
+    return true;
   const text = messageText(msg);
   const captured = await capturePendingInput(msg, text);
   return captured === UNCLAIMED
-    ? handleCommand(update, msg, text, io)
+    ? handleCommand(update, msg, text, io, command?.name)
     : captured;
 }
 
@@ -1298,20 +1315,14 @@ function isOutOfBandCommand(cmd: string): cmd is OutOfBandCommand {
   return (OUT_OF_BAND_COMMANDS as readonly string[]).includes(cmd);
 }
 
-function commandName(text: string): OutOfBandCommand | null {
-  if (!text.startsWith("/")) return null;
-  const cmd = text.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
-  return isOutOfBandCommand(cmd) ? cmd : null;
-}
-
 async function handleCommand(
   update: TelegramUpdate,
   msg: TelegramMessage,
   text: string,
   io: ControlIo,
+  cmd: string | undefined,
 ): Promise<boolean> {
-  const cmd = commandName(text);
-  if (cmd === null) return false;
+  if (!cmd || !isOutOfBandCommand(cmd)) return false;
   const command = trustedCommand({ update, msg, text, cmd, io });
   if (command === null) return false; // untrusted — let eve drop it
   return runCommand(command);

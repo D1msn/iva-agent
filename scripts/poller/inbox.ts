@@ -1,3 +1,4 @@
+import { foreignButton } from "../../packages/telegram-bots/address.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
@@ -20,11 +21,12 @@ import {
   createCollector,
 } from "../lib/telegram-collect.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
-import { isColleaguesEnabled } from "#lib/colleagues.ts";
+import { isColleaguesEnabled, readColleague } from "#lib/colleagues.ts";
 import { ALLOWED, BOT_USERNAME, DATA_DIR, log } from "./config.ts";
 import {
   botIdFromUpdate,
   configuredTelegramBotIds,
+  liveTelegramEnv,
   resolveTelegramBot,
   tagUpdateWithBot,
   type TelegramBotConfig,
@@ -164,6 +166,10 @@ function admissionPolicy(
     return { action: "unownable" };
   }
 
+  if (
+    foreignButton(update.callback_query?.message?.from, receiverBotId ?? null)
+  )
+    return { action: "terminal-drop" };
   const sender = hasMessage
     ? update.message?.from
     : update.callback_query?.from;
@@ -226,9 +232,9 @@ export function selectReadyInboxBatch(
       arrivedAt = item.enqueuedAt;
       resetFence = typeof item.resetFence === "number" ? item.resetFence : null;
     }
-    updateIds.push(item.updateId);
     const offered = collectorOffer(collector, update, item.enqueuedAt);
-    if (offered.status === "passthrough" || offered.status === "ready") {
+    if (offered.status !== "boundary") updateIds.push(item.updateId);
+    if (offered.status !== "buffered") {
       return {
         update: offered.update,
         updateIds: [...updateIds],
@@ -258,7 +264,8 @@ export async function admitTelegramUpdate(
     trustedLocal = false,
     colleaguesEnabledImpl = () =>
       isColleaguesEnabled(join(DATA_DIR, "settings.json")),
-    peerBotIdsImpl = () => configuredTelegramBotIds(),
+    peerBotIdsImpl = () =>
+      configuredTelegramBotIds(liveTelegramEnv(process.env)),
     enqueueImpl = (key: string, candidate: TelegramQueueUpdate) =>
       enqueueQueueFile(TELEGRAM_INBOX_FILE, key, candidate, {
         strict: true,
@@ -291,12 +298,17 @@ export async function admitTelegramUpdate(
     traceBridgeAdmission(tagged, "terminal-drop");
     return "terminal-drop";
   }
-  const effectiveBotUsername = bot?.username ?? botUsername;
   const receiverBotId =
     bot?.botId ??
     botIdFromUpdate(tagged) ??
     resolveTelegramBot(null)?.botId ??
     null;
+  const effectiveBotUsername = isColleagueUpdate
+    ? (bot?.username ??
+      resolveTelegramBot(receiverBotId, liveTelegramEnv(process.env))
+        ?.username ??
+      readColleague(receiverBotId)?.username)
+    : (bot?.username ?? botUsername);
   const peerBotIds = colleaguesEnabled ? peerBotIdsImpl() : undefined;
   const trustedKey = trustedLocal ? inboxKeyFor(tagged) : null;
   const decision = trustedLocal

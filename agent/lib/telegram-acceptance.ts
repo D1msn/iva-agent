@@ -90,18 +90,25 @@ const COMPLETED_UPDATES_LIMIT = 200;
 const inFlightUpdates = new Map<string, Promise<Response>>();
 let missingWebhookSecretReported = false;
 
-function telegramReroute(body: unknown): TelegramReroute | null {
+function telegramReroute(
+  body: unknown,
+  receiver: TelegramBotConfig | null,
+): TelegramReroute | null {
   const update = parseTelegramUpdate(body);
   if (update?.kind !== "message") return null;
   const message = update.message;
-  if (message.replyToMessage?.from?.isBot !== true) return null;
+  if (
+    message.replyToMessage?.from?.isBot !== true ||
+    message.replyToMessage.from.id !== receiver?.botId
+  )
+    return null;
   const text = message.text || message.caption;
   if (text.trim().length === 0 && message.attachments.length === 0) return null;
   const privateChat = message.chat.type === "private";
   return {
     message: text,
     state: {
-      botUsername: null,
+      botUsername: receiver?.username ?? null,
       chatId: message.chat.id,
       chatType: message.chat.type,
       conversationId: privateChat ? null : message.replyToMessage.messageId,
@@ -425,7 +432,10 @@ export function wrapTelegramQueueOnMessage(
   };
 }
 
-async function metadataFromRequest(request: Request): Promise<RequestMetadata> {
+async function metadataFromRequest(
+  request: Request,
+  env: NodeJS.ProcessEnv,
+): Promise<RequestMetadata> {
   const headerBotId = request.headers.get(TELEGRAM_BOT_ID_HEADER)?.trim();
   const validHeaderBotId = validTelegramBotId(headerBotId) ? headerBotId : null;
   try {
@@ -440,10 +450,11 @@ async function metadataFromRequest(request: Request): Promise<RequestMetadata> {
       from?.is_bot === true &&
       Array.isArray(message?.iva_parts) &&
       message.iva_parts.length > 1;
+    const botId = validHeaderBotId ?? botIdFromUpdate(body);
     return {
-      botId: validHeaderBotId ?? botIdFromUpdate(body),
+      botId,
       receipt: validReceipt(receipt) ? receipt : null,
-      reroute: telegramReroute(body),
+      reroute: telegramReroute(body, resolveTelegramBot(botId, env)),
       updateId:
         isRecord(body) &&
         typeof body.update_id === "number" &&
@@ -574,7 +585,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
     reroute,
     updateId,
     isBatchedPeerDm,
-  } = await metadataFromRequest(request);
+  } = await metadataFromRequest(request, env);
   const authenticated = hasValidWebhookSecret(request, env);
   const resolvedBot = resolveTelegramBot(requestedBotId, env);
   if (requestedBotId !== null && authenticated && resolvedBot === null) {

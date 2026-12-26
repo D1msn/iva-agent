@@ -1,3 +1,9 @@
+import { botIdFromUpdate } from "../../packages/telegram-bots/index.ts";
+import {
+  resolveAddress,
+  telegramCommand,
+  ownsCommand,
+} from "../../packages/telegram-bots/address.ts";
 import {
   mkdir,
   link,
@@ -290,13 +296,6 @@ type QueueFileOptions = {
 type SplitChatKey = {
   chatId: number | string;
   threadId: number | null;
-};
-
-type TelegramEntity = {
-  type?: unknown;
-  offset: number;
-  length: number;
-  [key: string]: unknown;
 };
 
 export const TELEGRAM_QUEUE_VERSION = 1;
@@ -642,125 +641,6 @@ export function materializeQueueItem(
   };
 }
 
-const TELEGRAM_USERNAME = /^[A-Za-z0-9_]{5,32}$/u;
-const TOKEN_NEIGHBOR = /[\p{L}\p{N}_]/u;
-
-function normalizeBotUsername(botUsername: unknown): string {
-  if (typeof botUsername !== "string") return "";
-  const username = botUsername.replace(/^@/, "");
-  return TELEGRAM_USERNAME.test(username) ? username : "";
-}
-
-function validEntityRange(
-  text: string,
-  entity: unknown,
-): entity is TelegramEntity {
-  const candidate = entity as Record<string, unknown>;
-  return (
-    typeof entity === "object" &&
-    entity !== null &&
-    Number.isSafeInteger(candidate.offset) &&
-    Number.isSafeInteger(candidate.length) &&
-    (candidate.offset as number) >= 0 &&
-    (candidate.length as number) > 0 &&
-    (candidate.offset as number) + (candidate.length as number) <= text.length
-  );
-}
-
-function codePointBefore(text: string, index: number): string {
-  return Array.from(text.slice(0, index)).at(-1) ?? "";
-}
-
-function codePointAfter(text: string, index: number): string {
-  return Array.from(text.slice(index))[0] ?? "";
-}
-
-function hasTokenBoundaries(text: string, start: number, end: number): boolean {
-  return (
-    !TOKEN_NEIGHBOR.test(codePointBefore(text, start)) &&
-    !TOKEN_NEIGHBOR.test(codePointAfter(text, end))
-  );
-}
-
-function mentionAt(
-  text: string,
-  start: number,
-  end: number,
-  username: string,
-): boolean {
-  return (
-    text.slice(start, end).toLowerCase() === `@${username.toLowerCase()}` &&
-    hasTokenBoundaries(text, start, end)
-  );
-}
-
-function hasExactMention(
-  text: string,
-  entities: unknown,
-  username: string,
-): boolean {
-  if (!username) return false;
-  if (entities !== undefined) {
-    if (!Array.isArray(entities)) return false;
-    return entities.some((entity: unknown) => {
-      const candidate = entity as { type?: unknown } | null | undefined;
-      return (
-        candidate?.type === "mention" &&
-        validEntityRange(text, entity) &&
-        mentionAt(text, entity.offset, entity.offset + entity.length, username)
-      );
-    });
-  }
-
-  const needleLength = username.length + 1;
-  let start = text.indexOf("@");
-  while (start >= 0) {
-    if (mentionAt(text, start, start + needleLength, username)) return true;
-    start = text.indexOf("@", start + 1);
-  }
-  return false;
-}
-
-function commandTokenTargetsBot(
-  token: string,
-  botUsername: string,
-): boolean | string {
-  const match = /^\/[A-Za-z0-9_]+(?:@(?<target>[A-Za-z0-9_]+))?$/u.exec(token);
-  if (!match) return false;
-  const target = match.groups?.target;
-  return (
-    target === undefined ||
-    (botUsername && target.toLowerCase() === botUsername.toLowerCase())
-  );
-}
-
-function isBotCommand(
-  text: string,
-  botUsername: string,
-  entities: unknown,
-): boolean {
-  if (entities !== undefined) {
-    if (!Array.isArray(entities)) return false;
-    return entities.some((entity: unknown) => {
-      const candidate = entity as Record<string, unknown> | null;
-      if (
-        candidate?.type !== "bot_command" ||
-        candidate?.offset !== 0 ||
-        !validEntityRange(text, entity)
-      ) {
-        return false;
-      }
-      const end = entity.offset + entity.length;
-      return (
-        commandTokenTargetsBot(text.slice(entity.offset, end), botUsername) &&
-        (end === text.length || /\s/u.test(codePointAfter(text, end)))
-      );
-    });
-  }
-  const match = /^\/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?=\s|$)/u.exec(text);
-  return Boolean(match && commandTokenTargetsBot(match[0], botUsername));
-}
-
 function messageTextAndEntities(message: TelegramQueueMessage): {
   text: string;
   entities: unknown;
@@ -789,10 +669,6 @@ function hasMessagePayload(message: TelegramQueueMessage): boolean {
       !TELEGRAM_MESSAGE_ENVELOPE_KEYS.has(key) &&
       !TELEGRAM_MESSAGE_TEXT_KEYS.has(key),
   );
-}
-
-export function isReplyToBot(message: TelegramQueueMessage): boolean {
-  return message.reply_to_message?.from?.is_bot === true;
 }
 
 export function shouldQueueBusyUpdate(
@@ -836,23 +712,22 @@ export function shouldQueueBusyUpdate(
         : new Set(allowedUserIds ?? []);
     if (!allowed.size || !allowed.has(from)) return false;
   }
-  if (message.chat?.type === "private") return true;
   if (message.chat?.type === "channel") return false;
-  // При включённых коллегах каждый бот в группе получает её сообщения без @ и сам
-  // решает, отвечать или промолчать (ADR-0030, T911).
-  if (colleaguesEnabled) return true;
-  if (isReplyToBot(message)) return true;
-  const username = normalizeBotUsername(botUsername);
-  return parts.some((part: unknown) => {
-    if (!part || typeof part !== "object") return false;
-    const { text, entities } = messageTextAndEntities(
-      part as TelegramQueueMessage,
-    );
-    return (
-      isBotCommand(text, username, entities) ||
-      hasExactMention(text, entities, username)
-    );
-  });
+  const receiver = {
+    botId: receiverBotId ?? botIdFromUpdate(update),
+    isPrimary: botIdFromUpdate(update) === null,
+    username: typeof botUsername === "string" ? botUsername : undefined,
+  };
+  const validParts = parts.filter(isRecord);
+  for (const part of validParts) {
+    const command = telegramCommand(part);
+    if (command && (command.control || !ownsCommand(part, receiver, command)))
+      return false;
+  }
+  if (message.chat?.type === "private" || colleaguesEnabled) return true;
+  return validParts.some(
+    (part) => resolveAddress([part], receiver, []).role === "executor",
+  );
 }
 
 // One Bridge process owns the Telegram lease, but bot poll loops and promotion

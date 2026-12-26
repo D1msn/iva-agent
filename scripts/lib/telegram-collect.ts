@@ -1,3 +1,4 @@
+import { mentionTokens } from "../../packages/telegram-bots/address.ts";
 import { TELEGRAM_BUTTON_TAP_FIELD } from "#lib/telegram-parts.ts";
 import {
   botIdFromUpdate,
@@ -45,6 +46,7 @@ export interface TelegramCollector {
 export type CollectorOfferResult =
   | { status: "passthrough"; update: TelegramCollectUpdate }
   | { status: "buffered" }
+  | { status: "boundary"; update: TelegramCollectUpdate }
   | { status: "ready"; update: TelegramCollectUpdate };
 
 function finiteNonNegative(value: unknown, fallback: number) {
@@ -120,7 +122,36 @@ export function deliveredAlone(update: TelegramCollectUpdate): boolean {
         (value) => typeof value === "string" && value.trim().startsWith("/"),
       ) ||
       part.reply_to_message !== undefined ||
+      part.rich_message !== undefined ||
       part[TELEGRAM_BUTTON_TAP_FIELD] === true,
+  );
+}
+
+// Separate addressing from the durable key: A B A must not become AA B.
+// Compare raw mention sets, not just this bot's role. A captionless item may
+// inherit one caption in the same album, never bridge two distinct audiences.
+function audience(update: TelegramCollectUpdate) {
+  const message = update.message;
+  if (message?.chat?.type !== "group" && message?.chat?.type !== "supergroup")
+    return "";
+  return [...new Set(updateParts(update).flatMap(mentionTokens))]
+    .sort()
+    .join(",");
+}
+
+function sameAudience(
+  prefix: readonly TelegramCollectUpdate[],
+  next: TelegramCollectUpdate,
+) {
+  const head = prefix[0];
+  if (collectorKeyFor(head) !== collectorKeyFor(next)) return false;
+  const album = head.message?.media_group_id;
+  if (album !== next.message?.media_group_id) return false;
+  const current = audience(next);
+  if (album === undefined) return current === audience(head);
+  return (
+    !current ||
+    prefix.every((part) => !audience(part) || audience(part) === current)
   );
 }
 
@@ -135,7 +166,6 @@ export function queueBatchLength(
   const [head] = updates;
   if (head === undefined) return 0;
   if (deliveredAlone(head)) return 1;
-  const author = String(head.message?.from?.id);
   let [parts, chars] = [0, 0];
   // Голова идёт всегда; дальше пропусков нет: первый одиночный, чужой или не влезший кончает пачку.
   const stop = updates.findIndex((next, index) => {
@@ -145,7 +175,7 @@ export function queueBatchLength(
     return (
       index > 0 &&
       (deliveredAlone(next) ||
-        String(next.message?.from?.id) !== author ||
+        !sameAudience(updates.slice(0, index), next) ||
         parts > maxParts ||
         chars > maxChars)
     );
@@ -209,6 +239,15 @@ export function collectorOffer(
   }
 
   const existing = collector.entries.get(key);
+  if (
+    existing &&
+    (deliveredAlone(update) || !sameAudience(existing.updates, update))
+  ) {
+    // The candidate stays in the durable inbox; only the prefix is consumed.
+    collector.entries.delete(key);
+    return { status: "boundary", update: mergeParts(existing.updates) };
+  }
+  if (deliveredAlone(update)) return { status: "passthrough", update };
   const entry = existing ?? {
     updates: [],
     chars: 0,

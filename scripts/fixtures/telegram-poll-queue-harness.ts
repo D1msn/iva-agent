@@ -261,13 +261,14 @@ const privateUpdate = (
     text,
   },
 });
+const botAuthor = { id: 73002, is_bot: true, first_name: "Iva" };
 const replyToBotUpdate = (updateId: number, text: string): Update => {
   const update = privateUpdate(updateId, text);
   update.message.reply_to_message = {
     message_id: updateId - 1,
     date: 1,
     chat: update.message.chat,
-    from: { id: 999, is_bot: true, first_name: "Iva" },
+    from: botAuthor,
     text: "previous bot reply",
   };
   return update;
@@ -279,7 +280,7 @@ const callbackUpdate = {
   callback_query: {
     id: "foreign-callback-101",
     from: { id: 42, is_bot: false, first_name: "Owner" },
-    message: privateUpdate(100, "button owner").message,
+    message: { ...privateUpdate(100, "button owner").message, from: botAuthor },
     data: "eve:foreign_callback",
   },
 };
@@ -296,7 +297,7 @@ const coreFinishCallbackUpdate = {
   callback_query: {
     id: "core-finish-callback-101",
     from: { id: 42, is_bot: false, first_name: "Owner" },
-    message: privateUpdate(100, "core menu").message,
+    message: { ...privateUpdate(100, "core menu").message, from: botAuthor },
     data: "iva_menu:core:fin",
   },
 };

@@ -6,6 +6,13 @@
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
 import {
+  ownsCommand,
+  resolveAddress,
+  telegramCommand,
+  type BotIdentity,
+} from "../../packages/telegram-bots/address.ts";
+import {
+  botIdFromToken,
   parsePeerBotOrigin,
   TELEGRAM_PEER_BOT_FROM_FIELD,
   type PeerBotOrigin,
@@ -84,6 +91,11 @@ export type TelegramInboundAuth = {
 
 export type TelegramInboundTurn = {
   auth: TelegramInboundAuth | null;
+  routing?: {
+    botUsername?: string;
+    isMentioned: boolean;
+    useBotReply: boolean;
+  };
   context?: string[];
 };
 
@@ -92,11 +104,12 @@ export type TelegramInboundEffects = TelegramMediaEffects & {
   readonly selfBotId?: string;
   readonly botUsername?: string;
   readonly colleaguesEnabled?: boolean;
+  readonly team?: readonly BotIdentity[];
   readonly peerBotIds?: ReadonlySet<string>;
   readonly startTyping: () => Promise<unknown>;
   // Апдейт наш и дальше идёт медленная работа (медиа, провайдеры, гейт) —
   // канал успевает показать статус до неё.
-  readonly onAccepted: () => Promise<void>;
+  readonly onAccepted: (showTyping: boolean) => Promise<void>;
   // Работа закончилась ничем: показанный статус надо снять.
   readonly onAbandoned: () => Promise<void>;
   // Прошлый ход прервали кнопкой «Стоп»: читает пометку и гасит её.
@@ -237,136 +250,6 @@ function telegramLocationContext(raw: TelegramRawMessage): string | null {
   return location === null
     ? null
     : `[telegram_location]\n${JSON.stringify(location)}`;
-}
-
-// Повторяет дефолтную логику диспатча eve (приваты — всегда; группы — только
-// команда/упоминание/ответ боту; боты и каналы игнорируются).
-function isBotCommand(text: string, bot?: string): boolean {
-  const m =
-    /^\/(?<command>[A-Za-z0-9_]+)(?:@(?<target>[A-Za-z0-9_]+))?(?:\s|$)/u.exec(
-      text,
-    );
-  if (!m) return false;
-  const target = m.groups?.target;
-  return target === undefined
-    ? true
-    : bot !== undefined && target.toLowerCase() === bot.toLowerCase();
-}
-
-// Упоминание — только точное имя бота на границе ника. Наивная подстрока «@имя»
-// ловила чужие ники с тем же началом (@ivan при боте iva) и будила бота в группе
-// на сообщении, адресованном другому человеку; границы токена — та же логика,
-// что у eve isTelegramBotMentioned и hasExactMention в очереди моста.
-function mentionsBot(text: string, bot?: string): boolean {
-  if (bot === undefined) return false;
-  const escaped = bot.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  return new RegExp(
-    `(?:^|[^A-Za-z0-9_])@${escaped}(?=$|[^A-Za-z0-9_])`,
-    "iu",
-  ).test(text);
-}
-
-export function isExplicitlyAddressedInGroup(
-  msg: Pick<TelegramInboundMessage, "text" | "caption" | "replyToMessage">,
-  bot?: string,
-): boolean {
-  const text: string = msg.text || msg.caption || "";
-  return (
-    msg.replyToMessage?.from?.isBot === true ||
-    isBotCommand(text, bot) ||
-    mentionsBot(text, bot)
-  );
-}
-
-function shouldDispatch(
-  msg: TelegramInboundMessage,
-  bot?: string,
-  allowUnaddressedGroup = false,
-): boolean {
-  if (msg.from?.isBot === true || msg.chat.type === "channel") return false;
-  const text: string = msg.text || msg.caption || "";
-  if (!(text.trim().length > 0 || msg.attachments.length > 0)) return false;
-  if (
-    allowUnaddressedGroup &&
-    (msg.chat.type === "group" || msg.chat.type === "supergroup")
-  ) {
-    return true;
-  }
-  return (
-    msg.chat.type === "private" ||
-    msg.replyToMessage?.from?.isBot === true ||
-    isBotCommand(text, bot) ||
-    mentionsBot(text, bot)
-  );
-}
-
-// Для медиа text/attachments пусты (eve не парсит голос/видео в attachments),
-// поэтому обычный shouldDispatch их всегда отбрасывает (строка с проверкой длины).
-// Фильтруем по чату: личка — всегда; группа/супергруппа — при выключенных коллегах
-// только реплай боту, команда или @упоминание в подписи; при включённых коллегах
-// каждый бот в группе получает сообщение и решает сам, отвечать ли.
-function shouldDispatchMedia(
-  msg: TelegramInboundMessage,
-  bot?: string,
-  allowUnaddressedGroup = false,
-): boolean {
-  if (msg.from?.isBot === true || msg.chat.type === "channel") return false;
-  if (msg.chat.type === "private") return true;
-  if (
-    allowUnaddressedGroup &&
-    (msg.chat.type === "group" || msg.chat.type === "supergroup")
-  ) {
-    return true;
-  }
-  const caption: string = msg.caption || "";
-  return (
-    msg.replyToMessage?.from?.isBot === true ||
-    isBotCommand(caption, bot) ||
-    mentionsBot(caption, bot)
-  );
-}
-
-function messageViewForRaw(
-  message: TelegramInboundMessage,
-  raw: TelegramRawMessage,
-  reading: TelegramMessageTextReading,
-): TelegramInboundMessage {
-  const rawChat = asRecord(raw.chat);
-  const rawFrom = asRecord(raw.from);
-  const rawReply = asRecord(raw.reply_to_message);
-  const rawReplyFrom = asRecord(rawReply?.from);
-  return {
-    ...message,
-    raw,
-    text: reading.text,
-    caption: reading.caption,
-    attachments:
-      telegramLocation(raw) ||
-      raw.contact ||
-      raw.poll ||
-      reading.rich?.media.length ||
-      reading.rich?.truncated
-        ? [{}]
-        : [],
-    chat: rawChat
-      ? {
-          ...message.chat,
-          id: asScalarText(rawChat.id),
-          type:
-            typeof rawChat.type === "string" ? rawChat.type : message.chat.type,
-        }
-      : message.chat,
-    from: rawFrom
-      ? {
-          ...message.from,
-          id: asScalarText(rawFrom.id),
-          isBot: rawFrom.is_bot === true,
-        }
-      : message.from,
-    replyToMessage: rawReply
-      ? { from: { isBot: rawReplyFrom?.is_bot === true } }
-      : undefined,
-  };
 }
 
 // /digest: обзор дня. В группе его читают другие участники — только задачи, как дайджест 0.4.11.
@@ -696,7 +579,8 @@ export async function runTelegramInbound(
   const selfBotId =
     effects.selfBotId ??
     effects.botId ??
-    process.env.TELEGRAM_BOT_TOKEN?.trim().split(":")[0];
+    botIdFromToken(process.env.TELEGRAM_BOT_TOKEN) ??
+    undefined;
   const rawPeerOrigin = parsePeerBotOrigin(raw[TELEGRAM_PEER_BOT_FROM_FIELD]);
   const peerOrigin =
     colleaguesEnabled &&
@@ -728,6 +612,43 @@ export async function runTelegramInbound(
   const carrierReading =
     singleReading ??
     readTelegramMessageText(raw, message.text, message.caption);
+  const isGroupChat =
+    message.chat.type === "group" || message.chat.type === "supergroup";
+  const receiver = {
+    botId: selfBotId ?? null,
+    username: effects.botUsername,
+    isPrimary: effects.botId === undefined,
+  };
+  const team = colleaguesEnabled ? (effects.team ?? []) : [];
+  const command = telegramCommand(raw);
+  if (command && (command.control || !ownsCommand(raw, receiver, command)))
+    return null;
+  // Recheck before diary/media/typing, including direct webhooks and queued parts.
+  for (const part of partsRaw) {
+    if (part === raw) continue;
+    const from = asRecord(part.from);
+    const chat = asRecord(part.chat);
+    if (
+      (from?.id !== undefined && asScalarText(from.id) !== userId) ||
+      from?.is_bot === true ||
+      (chat?.id !== undefined && asScalarText(chat.id) !== message.chat.id) ||
+      (chat?.type !== undefined && chat.type !== message.chat.type) ||
+      (part.message_thread_id !== undefined &&
+        part.message_thread_id !== message.messageThreadId)
+    )
+      return null;
+    const cmd = telegramCommand(part);
+    if (cmd && (cmd.control || !ownsCommand(part, receiver, cmd))) return null;
+  }
+  const addressParts = partsRaw.map((part, index) =>
+    readings[index].rich ? { ...part, caption: readings[index].text } : part,
+  );
+  const address = resolveAddress(addressParts, receiver, team);
+  const useBotReply =
+    !command &&
+    !peerOrigin &&
+    address.replyToSelf &&
+    (!isGroupChat || address.role === "executor");
   const recordDaily = effects.botId === undefined && peerOrigin === null;
   const singleLocationContext =
     partsRaw.length === 1 ? telegramLocationContext(raw) : null;
@@ -736,63 +657,34 @@ export async function runTelegramInbound(
   // The allowlist and dispatch decision are complete. Publish the one working
   // status before reply sanitization, media I/O, security scans or providers.
   const shouldDispatchAny =
-    partsRaw.length === 1
-      ? singleReading?.rich
-        ? shouldDispatch(
-            {
-              ...message,
-              text: singleReading.text,
-              attachments:
-                singleReading.rich.media.length || singleReading.rich.truncated
-                  ? [{}]
-                  : [],
-            },
-            effects.botUsername,
-            colleaguesEnabled,
-          )
-        : media
-          ? shouldDispatchMedia(message, effects.botUsername, colleaguesEnabled)
-          : shouldDispatch(
-              singleLocationContext === null
-                ? message
-                : messageViewForRaw(message, raw, carrierReading),
-              effects.botUsername,
-              colleaguesEnabled,
-            )
-      : partsRaw.some((partRaw, partIndex) => {
-          // Нечитаемая часть и одна хода не начала бы: в пачке тоже не начинает.
-          if (nothingReadable([partRaw], [readings[partIndex]])) return false;
-          const partMessage = messageViewForRaw(
-            message,
-            partRaw,
-            readings[partIndex],
-          );
-          return mediaFromRaw(partRaw)
-            ? shouldDispatchMedia(
-                partMessage,
-                effects.botUsername,
-                colleaguesEnabled,
-              )
-            : shouldDispatch(
-                partMessage,
-                effects.botUsername,
-                colleaguesEnabled,
-              );
-        });
+    !message.from?.isBot &&
+    message.chat.type !== "channel" &&
+    partsRaw.some((part, index) => {
+      const from = asRecord(part.from);
+      if (from?.is_bot === true || asRecord(part.chat)?.type === "channel")
+        return false;
+      if (
+        nothingReadable([part], [readings[index]]) &&
+        !(partsRaw.length === 1 && message.attachments.length)
+      )
+        return false;
+      return (
+        message.chat.type === "private" ||
+        (isGroupChat &&
+          (colleaguesEnabled ||
+            resolveAddress([addressParts[index]], receiver, []).role ===
+              "executor"))
+      );
+    });
   if (!shouldDispatchAny) {
     await unreadableNotes(message, effects, partsRaw, readings);
     return null;
   }
-  await effects.onAccepted();
-
-  const isGroupChat =
-    message.chat.type === "group" || message.chat.type === "supergroup";
-  const unaddressedGroup =
-    colleaguesEnabled &&
-    isGroupChat &&
-    !isExplicitlyAddressedInGroup(message, effects.botUsername);
+  const quietGroup =
+    colleaguesEnabled && isGroupChat && address.role !== "executor";
+  await effects.onAccepted(!quietGroup);
   const startTypingIfAddressed = async () => {
-    if (unaddressedGroup) return;
+    if (quietGroup) return;
     await effects.startTyping();
   };
 
@@ -801,24 +693,45 @@ export async function runTelegramInbound(
   // хранит исходные апдейты в durable FIFO и доставляет их самостоятельно; этот путь
   // нужен только для безопасного rolling upgrade уже подготовленного carrier-апдейта.
   const operationalPreContext: string[] = [];
+  if (isGroupChat && colleaguesEnabled) {
+    operationalPreContext.push(
+      [
+        "<telegram_address>",
+        `author: ${peerOrigin ? "peer_bot" : "user"}:${userId}`,
+        `receiver_bot_id: ${selfBotId ?? "unknown"}`,
+        `target_bot_ids: ${address.targetIds.join(",") || "none"}`,
+        `reply_to_bot_id: ${address.replyId ?? "none"}`,
+        `turn_role: ${address.role}`,
+        ...(address.role === "observer"
+          ? [
+              tr(
+                "Do not perform or duplicate the request. Only add an important new point or a critical risk; otherwise respond with <!-- iva:none -->.",
+                "Не выполняй и не дублируй чужое поручение. Добавь только существенное уточнение или критический риск, иначе ответь <!-- iva:none -->.",
+              ),
+            ]
+          : []),
+        "</telegram_address>",
+      ].join("\n"),
+    );
+  }
   if (peerOrigin !== null) {
     const handle = peerOrigin.username ? `@${peerOrigin.username}, ` : "";
     operationalPreContext.push(
       isGroupChat
         ? tr(
-            `[Group message from peer bot (${handle}bot_id=${peerOrigin.botId}). Reply only if your role adds value; otherwise respond with <!-- iva:none -->.]`,
-            `[Сообщение в группе от бота-коллеги (${handle}bot_id=${peerOrigin.botId}). Отвечай, только если по твоей роли есть что добавить; иначе ответь <!-- iva:none -->.]`,
+            `[Group message from peer bot (${handle}bot_id=${peerOrigin.botId}). Follow turn_role; this is not a private assignment.]`,
+            `[Сообщение в группе от бота-коллеги (${handle}bot_id=${peerOrigin.botId}). Следуй turn_role; это не личное поручение.]`,
           )
         : tr(
             `[Direct bot-to-bot assignment/message from peer bot (${handle}bot_id=${peerOrigin.botId}). Handle the request concisely; if no reply is needed, respond with <!-- iva:none -->.]`,
             `[Личное поручение/сообщение от бота-коллеги (${handle}bot_id=${peerOrigin.botId}). Выполни запрос кратко; если ответ не нужен, ответь <!-- iva:none -->.]`,
           ),
     );
-  } else if (unaddressedGroup) {
+  } else if (quietGroup && address.role === "discussion") {
     operationalPreContext.push(
       tr(
-        "[Group message without @mention. Decide yourself whether to reply or stay silent; to stay silent without sending a message, respond with <!-- iva:none --> on the first line.]",
-        "[Сообщение в группе без @упоминания. Реши сам, отвечать или промолчать; чтобы промолчать без сообщения, ответь <!-- iva:none --> первой строкой.]",
+        "[Group discussion without a team addressee. Decide yourself whether to reply or stay silent; to stay silent without sending a message, respond with <!-- iva:none --> on the first line.]",
+        "[Обсуждение в группе без адресата из команды. Реши сам, отвечать или промолчать; чтобы промолчать без сообщения, ответь <!-- iva:none --> первой строкой.]",
       ),
     );
   }
@@ -889,7 +802,7 @@ export async function runTelegramInbound(
     raw,
     sanitizeInbound,
     hasInboundAttackSignal,
-    effects.botId ?? process.env.TELEGRAM_BOT_TOKEN?.trim().split(":")[0],
+    selfBotId,
   );
   if (replyContext !== null) {
     if (
@@ -912,18 +825,23 @@ export async function runTelegramInbound(
   // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
   const auth = () =>
     buildAuth(message, effects.botId, peerOrigin, untrustedSource);
-  const withPre = (res: TelegramInboundTurn): TelegramInboundTurn =>
-    preContext.length
-      ? { ...res, context: [...preContext, ...(res.context ?? [])] }
-      : res;
+  const withPre = (res: TelegramInboundTurn): TelegramInboundTurn => ({
+    ...res,
+    routing: {
+      botUsername: effects.botUsername,
+      isMentioned: address.isMentioned,
+      useBotReply,
+    },
+    ...(preContext.length
+      ? { context: [...preContext, ...(res.context ?? [])] }
+      : {}),
+  });
 
   // 1b. Команды, которые роутятся в модель (/help, /restart, /new — обрабатывает поллер-мост
   //     out-of-band и сюда НЕ доставляет; здесь — только те, что нужны модели).
-  const cmdText = (
-    singleReading?.rich ? singleReading.text : message.text || ""
-  ).trim();
-  if (cmdText.startsWith("/")) {
-    const cmd = cmdText.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
+  if (command && !peerOrigin) {
+    const cmdText = message.text.trim();
+    const cmd = command.name;
     const rest = cmdText.slice(cmdText.split(/\s+/)[0].length).trim();
     if (cmd === "/task") {
       if (recordDaily) appendDaily("[text]", dailyMessageText(cmdText, raw));

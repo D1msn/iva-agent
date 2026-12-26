@@ -905,3 +905,37 @@ void test("POISON dropped routing result is acknowledged once and the next inbox
   assert.equal(await promoteReadyInbox(options), 0);
   assert.deepEqual(routed, [101, 102]);
 });
+
+void test("live address: both batch stages stop before a different audience, keep the exact prefix", async () => {
+  const { queueBatchLength } = await import("../lib/telegram-collect.ts");
+  const group = (id: number, text: string) => {
+    const u = update(id, text);
+    u.message!.chat = { id: -8, type: "supergroup" };
+    return u;
+  };
+  for (const tail of [
+    group(3, "@other_bot, проверь"),
+    group(3, "общий вопрос"),
+    group(3, "/digest"),
+    {
+      update_id: 3,
+      message: {
+        ...group(3, "да").message,
+        reply_to_message: { message_id: 10 },
+      },
+    },
+  ]) {
+    const burst = [
+      group(1, "@first_bot, раз"),
+      group(2, "@FIRST_bot, два"),
+      tail,
+      group(4, "@first_bot, три"),
+    ];
+    const doc = inboxDocument(...burst);
+    const key = inboxKeyFor(burst[0])!;
+    const batch = selectReadyInboxBatch(key, doc.queues[key], 3000);
+    assert.deepEqual(batch?.updateIds, [1, 2]);
+    assert.equal(batch?.update.update_id, 2);
+    assert.equal(queueBatchLength(burst), 2);
+  }
+});

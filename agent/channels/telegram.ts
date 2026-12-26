@@ -1,3 +1,4 @@
+import { foreignButton } from "../../packages/telegram-bots/address.ts";
 import {
   noteHelperReply,
   finishHelperOutcomes,
@@ -16,7 +17,6 @@ import { POST, type ChannelSource, type RouteHandlerArgs } from "eve/channels";
 import {
   botIdFromUpdate,
   botScopedKey,
-  configuredTelegramBotIds,
   isConfiguredPeerBot,
   liveTelegramEnv,
   resolveTelegramBot,
@@ -32,7 +32,11 @@ import {
   colleagueBotIdOf,
   withTelegramBot,
 } from "../lib/telegram-bot-context.ts";
-import { isColleaguesEnabled } from "../lib/colleagues.ts";
+import {
+  isColleaguesEnabled,
+  readColleaguesConfig,
+  telegramTeam,
+} from "../lib/colleagues.ts";
 import {
   flushSettledTelegramQuestions,
   postTelegramQuestion,
@@ -66,7 +70,6 @@ import { TELEGRAM_WIDGETS } from "../lib/telegram-widget.ts";
 // Канал приносит ему эффекты и сам про разбор входящего ничего не знает.
 import {
   buildAuth,
-  isExplicitlyAddressedInGroup,
   runTelegramInbound,
   type TelegramInboundMessage,
 } from "../lib/telegram-inbound.js";
@@ -303,7 +306,7 @@ function wrapTelegramHandle(
   const botId = colleagueBotIdOf(bot);
   return {
     botId,
-    botUsername: bot.username ?? tg.botUsername,
+    botUsername: bot.username ?? (bot.isPrimary ? tg.botUsername : undefined),
     chatId: tg.chatId,
     chatType: tg.chatType,
     conversationId: tg.conversationId,
@@ -607,7 +610,7 @@ export function createTelegramChannel(
         isConfiguredPeerBot(state.chatId, bot?.botId, getEnv()) !== null));
 
   const telegram = telegramChannel({
-    botUsername: getEnv().TELEGRAM_BOT_USERNAME ?? "my_bot",
+    botUsername: getEnv().TELEGRAM_BOT_USERNAME,
     // Картинку/файл НЕ суём в запрос к модели (это и ломалось: octet-stream → reject, потом
     // инлайн → Bad Request от провайдера, плюс привязка к конкретному vision-API). "disabled" →
     // eve не качает и не инлайнит вложения вовсе; запрос к модели всегда чистый текст и не
@@ -618,6 +621,16 @@ export function createTelegramChannel(
       botToken: () => activeTelegramBotToken(getEnv()),
     },
     api: { ...options.api, fetch: telegramChannelFetch(options.api?.fetch) },
+    acceptCallback: (query) => {
+      const author = query.message?.from;
+      return (
+        !query.from.isBot &&
+        !foreignButton(
+          author && { id: author.id, is_bot: author.isBot },
+          activeTelegramBot(getEnv())?.botId ?? null,
+        )
+      );
+    },
     resolveCallbackAuth: (_ctx, query) => {
       if (!query.message) return null;
       const colleagueId = colleagueBotIdOf(activeTelegramBot(getEnv()));
@@ -1001,7 +1014,9 @@ export function createTelegramChannel(
       const env = getEnv();
       const bot = activeTelegramBot(env);
       const colleagueId = colleagueBotIdOf(bot);
-      const colleaguesActive = isColleaguesEnabled();
+      const config = readColleaguesConfig();
+      const colleaguesActive = config.enabled;
+      const team = telegramTeam(env, config);
       if (colleagueId !== null && !colleaguesActive) {
         return null;
       }
@@ -1016,11 +1031,9 @@ export function createTelegramChannel(
       const receivedDuringTurn =
         telegramTurnPolicy() === "steer" &&
         (receivedState === "turn" || receivedState === "accepted");
-      const botUsername = bot?.username ?? tg.botUsername;
-      const unaddressedGroup =
-        colleaguesActive &&
-        (message.chat.type === "group" || message.chat.type === "supergroup") &&
-        !isExplicitlyAddressedInGroup(message, botUsername);
+      const botUsername =
+        team.find((member) => member.botId === bot?.botId)?.username ??
+        tg.botUsername;
       return rememberAccepted(
         chatKey,
         message,
@@ -1029,9 +1042,16 @@ export function createTelegramChannel(
           ...(bot?.botId ? { selfBotId: bot.botId } : {}),
           ...(bot?.token ? { botToken: bot.token } : {}),
           botUsername,
+          team,
           colleaguesEnabled: colleaguesActive,
           ...(colleaguesActive
-            ? { peerBotIds: configuredTelegramBotIds(env) }
+            ? {
+                peerBotIds: new Set(
+                  team.flatMap((member) =>
+                    member.botId ? [member.botId] : [],
+                  ),
+                ),
+              }
             : {}),
           request: (method, body) => tg.request(method, body),
           sendMessage: noticeSender((text) => tg.sendMessage(text)),
@@ -1039,7 +1059,7 @@ export function createTelegramChannel(
           describeImage,
           chatModelSeesImages,
           transcribe,
-          onAccepted: async () => {
+          onAccepted: async (showTyping) => {
             const claimed = await publishTelegramEarlyStatus({
               chatKey,
               ingressId,
@@ -1047,7 +1067,7 @@ export function createTelegramChannel(
               getStatusImpl: getChatStatus,
               setStatusIfImpl: setChatStatusIf,
             });
-            if (claimed && !unaddressedGroup) {
+            if (claimed && showTyping) {
               startTelegramAcceptedTyping(tg, claimed);
             }
           },

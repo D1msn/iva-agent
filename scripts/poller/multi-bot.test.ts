@@ -519,3 +519,35 @@ void test("outbound security gate redacts standalone colleague tokens from TELEG
     else process.env.TELEGRAM_COLLEAGUE_BOT_TOKENS = savedColleagues;
   }
 });
+
+void test("live address: colleague reads addressed discussion but not primary commands, global controls or alien buttons", async () => {
+  const admit = (text: string, bot = COLLEAGUE_BOT, callback = false) => {
+    const u = makeMessageUpdate(621, 42, text);
+    u.message!.chat = { id: -1008, type: "group" };
+    if (callback) {
+      u.callback_query = {
+        id: "tap",
+        from: u.message!.from,
+        data: "eve:1",
+        message: {
+          ...u.message,
+          from: { id: Number(IVA_BOT.botId), is_bot: true },
+        },
+      };
+      delete u.message;
+    }
+    return admitTelegramUpdate(u, {
+      allowedUserIds: new Set(["42"]),
+      bot,
+      colleaguesEnabledImpl: () => true,
+      enqueueImpl: async () => {},
+      logImpl: () => {},
+    });
+  };
+  assert.equal(await admit("@iva_main_bot расскажи"), "owned");
+  assert.equal(await admit("/digest@iva_main_bot"), "terminal-drop");
+  assert.equal(await admit("/digest"), "terminal-drop");
+  assert.equal(await admit("/digest@critic_colleague_bot"), "owned");
+  assert.equal(await admit("/new@critic_colleague_bot"), "terminal-drop");
+  assert.equal(await admit("go", COLLEAGUE_BOT, true), "terminal-drop");
+});

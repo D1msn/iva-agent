@@ -20,7 +20,7 @@ const vault = mkdtempSync(join(tmpdir(), "iva-reply-context-"));
 // должно оседать в каталоге репозитория при прогоне тестов.
 const dataDir = mkdtempSync(join(tmpdir(), "iva-reply-context-data-"));
 process.env.ASSISTANT_DATA_DIR = dataDir;
-const telegramBotToken = `bot-${randomUUID()}`;
+const telegramBotToken = `777:bot-${randomUUID()}`;
 const telegramWebhookSecret = `webhook-${randomUUID()}`;
 process.env.ASSISTANT_VAULT_DIR = vault;
 process.env.TELEGRAM_ALLOWED_USER_IDS = "9";

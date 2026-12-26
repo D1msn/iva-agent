@@ -440,6 +440,7 @@ test("п.2: group without @ lets each bot decide reply vs silence (iva:none send
 
   // Outcome A: Critic chooses to reply in the group -> sent with Critic's token.
   const criticTurn = harness.sentTurns[1];
+  assert.match(criticTurn.context?.join("\n") ?? "", /turn_role: discussion/u);
   await harness.completeTurn(
     criticTurn.state!,
     "sess_critic_g1",
@@ -502,6 +503,10 @@ test("п.2: group without @ lets each bot decide reply vs silence (iva:none send
     );
   }
   assert.equal(harness.sentTurns.length, beforePeerCount + 5);
+  assert.match(
+    harness.sentTurns[beforePeerCount].context?.join("\n") ?? "",
+    new RegExp(`author: peer_bot:${IVA_BOT_ID}`),
+  );
 
   // Self-echo and foreign bot are always rejected.
   const selfRes = await harness.postUpdate({
@@ -1292,4 +1297,146 @@ test("п.3 (пачка с повтором и новым поручением): 
     "handled",
   );
   assert.equal(harness.sentTurns.length, 4);
+});
+
+test("live address: two copies, one executor; exact mentions override reply without hijacking its session", async () => {
+  writeTeamSettings(true);
+  botApiCalls.length = 0;
+  const h = makeHarness();
+  const chat = { id: -100878, type: "supergroup" };
+  const message = {
+    message_id: 501,
+    date: 1700000000,
+    message_thread_id: 45,
+    chat,
+    from: { id: OWNER_ID, is_bot: false },
+    text: "@CRITIC_bot, проверь @iva_main_bot_extra",
+    reply_to_message: {
+      message_id: 500,
+      chat,
+      from: { id: Number(IVA_BOT_ID), is_bot: true },
+      text: "Что скажешь?",
+    },
+  };
+  const update = { update_id: 12051, message };
+  await h.postUpdate(update);
+  await h.postUpdate(update, CRITIC_BOT_ID);
+  assert.equal(h.sentTurns.length, 2);
+  const [observer, executor] = h.sentTurns;
+  const context = (turn: typeof observer) => turn.context?.join("\n") ?? "";
+  assert.match(
+    context(executor),
+    /bot_username: critic_bot\nis_mentioned: true/u,
+  );
+  assert.match(context(executor), /turn_role: executor/u);
+  assert.match(context(observer), /turn_role: observer/u);
+  assert.match(context(observer), new RegExp(`author: user:${OWNER_ID}`));
+  assert.match(context(observer), /is_mentioned: false/u);
+  assert.match(
+    context(observer),
+    new RegExp(`target_bot_ids: ${CRITIC_BOT_ID}`),
+  );
+  assert.match(context(observer), new RegExp(`receiver_bot_id: ${IVA_BOT_ID}`));
+  for (const turn of h.sentTurns) {
+    assert.equal(turn.state?.conversationId, "501");
+    assert.equal(turn.state?.messageThreadId, 45);
+  }
+  assert.ok(
+    !botApiCalls.some(
+      (c) => c.method === "sendChatAction" && c.token === IVA_TOKEN,
+    ),
+  );
+  await h.postUpdate(
+    {
+      update_id: 12052,
+      message: { ...message, message_id: 502, text: "Согласен" },
+    },
+    CRITIC_BOT_ID,
+  );
+  assert.match(context(h.sentTurns[2]), /turn_role: observer/u);
+  assert.equal(h.sentTurns[2].state?.conversationId, "502");
+  await h.postUpdate({
+    update_id: 12053,
+    message: { ...message, message_id: 503, text: "Согласен" },
+  });
+  assert.match(context(h.sentTurns[3]), /turn_role: executor/u);
+  assert.equal(h.sentTurns[3].state?.conversationId, "500");
+});
+
+test("live address: UTF-16 caption mentions select two bots; discussion, DMs and control remain separate", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const base = {
+    date: 1700000000,
+    chat: { id: -100879, type: "supergroup" },
+    from: { id: OWNER_ID, is_bot: false },
+  };
+  const caption = "🗣 @critic_bot и автор";
+  const message = {
+    ...base,
+    message_id: 601,
+    caption,
+    caption_entities: [
+      { type: "mention", offset: 3, length: 11 },
+      {
+        type: "text_mention",
+        offset: caption.indexOf("автор"),
+        length: 5,
+        user: { id: Number(CODER_BOT_ID), is_bot: true },
+      },
+    ],
+  };
+  for (const bot of [undefined, CRITIC_BOT_ID, CODER_BOT_ID]) {
+    await h.postUpdate({ update_id: 13061, message }, bot);
+    const context = h.sentTurns.at(-1)?.context?.join("\n") ?? "";
+    assert.ok(
+      context.includes(`target_bot_ids: ${CRITIC_BOT_ID},${CODER_BOT_ID}`),
+    );
+    assert.ok(
+      context.includes(bot ? "turn_role: executor" : "turn_role: observer"),
+    );
+  }
+  await h.postUpdate(
+    {
+      update_id: 13062,
+      message: {
+        ...base,
+        message_id: 602,
+        text: "@critic_bot",
+        entities: [{ type: "code", offset: 0, length: 11 }],
+      },
+    },
+    CRITIC_BOT_ID,
+  );
+  assert.match(
+    h.sentTurns[3].context?.join("\n") ?? "",
+    /turn_role: discussion/u,
+  );
+  await h.postUpdate(
+    {
+      update_id: 13063,
+      message: {
+        ...base,
+        message_id: 603,
+        chat: { id: OWNER_ID, type: "private" },
+        text: "Спроси @iva_main_bot",
+      },
+    },
+    CRITIC_BOT_ID,
+  );
+  const dm = h.sentTurns[4];
+  assert.equal(dm.state?.conversationId, null);
+  assert.match(
+    dm.context?.join("\n") ?? "",
+    /bot_username: critic_bot\nis_mentioned: false/u,
+  );
+  assert.doesNotMatch(dm.context?.join("\n") ?? "", /turn_role:/u);
+  await h.postUpdate(
+    {
+      update_id: 13064,
+      message: { ...base, message_id: 604, text: "/digest@iva_main_bot" },
+    },
+    CRITIC_BOT_ID,
+  );
+  assert.equal(h.sentTurns.length, 5);
 });

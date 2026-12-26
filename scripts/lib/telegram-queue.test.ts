@@ -1505,6 +1505,7 @@ void test("group command routing ignores null Telegram entities", () => {
 const ENVELOPE_SEEDS = [1, 424242, 20260826];
 
 const BUSY_OPTIONS = {
+  receiverBotId: "9",
   allowedUserIds: new Set(["42"]),
   botUsername: "my_bot",
 };
@@ -1718,6 +1719,15 @@ for (const seed of ENVELOPE_SEEDS) {
 
 void test("in a group, content without text is admitted only when it answers the bot", () => {
   const chat = { id: -100, type: "supergroup" };
+  assert.equal(
+    shouldQueueBusyUpdate(
+      richOnlyUpdate(chat, {
+        reply_to_message: { message_id: 1, from: { id: 99, is_bot: true } },
+      }),
+      BUSY_OPTIONS,
+    ),
+    false,
+  );
   assert.equal(
     shouldQueueBusyUpdate(richOnlyUpdate(chat), BUSY_OPTIONS),
     false,

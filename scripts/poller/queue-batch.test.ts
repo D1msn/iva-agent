@@ -11,7 +11,9 @@ import { TELEGRAM_BUTTON_TAP_FIELD } from "#lib/telegram-parts.ts";
 const root = mkdtempSync(join(tmpdir(), "iva-queue-batch-"));
 process.env.ASSISTANT_DATA_DIR = join(root, "data");
 mkdirSync(process.env.ASSISTANT_DATA_DIR, { recursive: true });
-process.env.TELEGRAM_BOT_TOKEN ??= "1:test-token";
+process.env.TELEGRAM_BOT_TOKEN = "1:test-token";
+process.env.TELEGRAM_BOT_USERNAME = "main_bot";
+process.env.TELEGRAM_COLLEAGUE_BOT_TOKENS = "other_bot=9:synthetic";
 process.env.TELEGRAM_ALLOWED_USER_IDS = "42";
 process.env.TELEGRAM_POLL_SETTLE_MS = "0";
 process.on("exit", () => rmSync(root, { recursive: true, force: true }));
@@ -631,13 +633,12 @@ await test("steer with an empty queue still interrupts a running turn directly",
 await test("a reply to Iva bypasses a non-empty queue in steer mode", async () => {
   const delivered: number[] = [];
   const reply = text(101, "yes", {
-    reply_to_message: { message_id: 50, from: { id: 9, is_bot: true } },
+    reply_to_message: { message_id: 50, from: { id: 1, is_bot: true } },
   });
   const result = await routing.routeMessageUpdate(
     reply,
     routeOptions({
       loadQueueImpl: () => Promise.resolve(waiting),
-      replyToBotImpl: (message) => message.reply_to_message !== undefined,
       enqueueImpl: () => assert.fail("a reply goes straight to Iva"),
       deliverImpl: (update) => {
         delivered.push(update.update_id);
@@ -787,4 +788,22 @@ await test("a tap marker survives the queue validator and the queue file round t
     document.queues[KEY][0].update?.message?.[TELEGRAM_BUTTON_TAP_FIELD],
     true,
   );
+});
+
+await test("live address: neither a foreign reply nor an explicit redirect jumps the queue", async () => {
+  const options = routeOptions({
+    colleaguesEnabledImpl: () => true,
+    loadQueueImpl: () => Promise.resolve(waiting),
+    deliverImpl: () => assert.fail("not an answer for this bot"),
+  });
+  for (const [id, body] of [
+    [9, "yes"],
+    [1, "@other_bot check"],
+  ] as const) {
+    const reply = text(105, body, {
+      chat: { id: -11, type: "group" },
+      reply_to_message: { message_id: 100, from: { id, is_bot: true } },
+    });
+    assert.equal(await routing.routeMessageUpdate(reply, options), "queued");
+  }
 });
