@@ -456,6 +456,7 @@ export async function compactMessages(input: {
   readonly allowFallback?: boolean;
   readonly allowPruneOnly?: boolean;
   readonly appendResumptionGuard?: boolean;
+  readonly fullTranscript?: boolean;
   readonly alignTailToUser?: boolean;
   readonly protectedTailStartIndex?: number;
   readonly threshold?: number;
@@ -486,6 +487,7 @@ export async function compactMessages(
         readonly allowFallback?: boolean;
         readonly allowPruneOnly?: boolean;
         readonly appendResumptionGuard?: boolean;
+        readonly fullTranscript?: boolean;
         readonly alignTailToUser?: boolean;
         readonly protectedTailStartIndex?: number;
         readonly threshold?: number;
@@ -527,6 +529,7 @@ export async function compactMessages(
     readonly allowFallback?: boolean;
     readonly allowPruneOnly?: boolean;
     readonly appendResumptionGuard?: boolean;
+    readonly fullTranscript?: boolean;
     readonly alignTailToUser?: boolean;
     readonly protectedTailStartIndex?: number;
     readonly threshold?: number;
@@ -589,7 +592,9 @@ export async function compactMessages(
   }
 
   const { previousCheckpoint, conversation } = splitPreviousCheckpoint(older);
-  const transcript = formatTranscriptForSummary(conversation);
+  const transcript = input.fullTranscript
+    ? conversation.map((msg) => `${msg.role.toUpperCase()}: ${estimateMessageText(msg)}`).join("\n\n")
+    : formatTranscriptForSummary(conversation);
   let summary = "";
   let usedFallback = false;
 

@@ -2586,10 +2586,12 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
     assert.match(peer, /"principal":"service"/u);
     assert.equal(peer.split("ACCEPT_PLAN").length, 2);
     const redirected = await send(12, "@critic_bot CHECK_FORMAT", IVA_BOT_ID, {
-      ...reply(11),
+      reply_to_message: { ...reply(11).reply_to_message, text: "ACCEPT_PLAN" },
       message_thread_id: 11,
     });
     assert.match(redirected, /turn_role: observer/u);
+    assert.match(redirected, /telegram_reply/u);
+    assert.equal(redirected.split("ACCEPT_PLAN").length, 2);
     assert.doesNotMatch(redirected, /PRIVATE_SCRATCH|PRIVATE_TOOL|PRIVATE_DM/u);
     assert.equal(core.sessions.resolveByToken("-100991::")?.id, worker.id);
     await send(14, "APPROVED", CRITIC_BOT_ID, {}, "NOT_SENT");
@@ -2788,6 +2790,25 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
     await send(64, "FRESH");
     assert.equal(probe.calls.length, before + 1);
 
+    const { countTokens } = await import("gpt-tokenizer/encoding/o200k_base");
+    const summaryStart = probe.summaries.length;
+    const callStart = probe.calls.length;
+    for (let i = 0; i < 12; i++) {
+      const dense = Array.from({ length: 450 }, (_, j) => `ID${i}_${j}`).join(
+        " ",
+      );
+      await send(70 + i, dense, IVA_BOT_ID, {
+        message_thread_id: 6789,
+        is_topic_message: true,
+      });
+    }
+    assert.equal(probe.calls.length - callStart, 12);
+    assert.ok(probe.summaries.length > summaryStart);
+    for (const input of [
+      ...probe.summaries.slice(summaryStart),
+      ...probe.calls.slice(callStart),
+    ])
+      assert.ok(countTokens(input) < 12000);
     const peerDM = (id: number) =>
       post(id, `DM_${id}`, {
         chat: { id: Number(CRITIC_BOT_ID), type: "private" },

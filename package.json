@@ -44,6 +44,7 @@
     "ai": "^7.0.99",
     "croner": "10.0.1",
     "eve": "file:packages/iva-core",
+    "gpt-tokenizer": "4.1.2",
     "just-bash": "^3.6.0",
     "zod": "4.6.7"
   },

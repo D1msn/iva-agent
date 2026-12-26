@@ -54,7 +54,7 @@ import {
 import { createMcpConnectionClient } from "./mcp-client.ts";
 import { SessionManager, type PendingInputRequest, type StoredSessionRecord } from "./sessions.ts";
 import { ToolBroker } from "./tool-broker.ts";
-import { TelegramTopics, topicKey, topicRule, type PublicPost } from "./telegram-topic.ts";
+import { TelegramTopics, topicKey, topicRule, topicBudget, guardTopicModel, quotedPost, type PublicPost } from "./telegram-topic.ts";
 import { resolveTelegramInputResponses, telegramContinuationToken } from "./telegram.ts";
 import { defaultTurnStepPolicy, legacyTurnStepPolicy, sanitizeTurnStepPolicy } from "./step-ceiling.ts";
 import {
@@ -1431,19 +1431,30 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         fallbackStepPolicy,
       );
 
-      const firstStep = key ? await resolveModelForSession(turnId, 0, hookCtx) : undefined;
+      const budget = key ? await topicBudget() : undefined;
+      const stepFor = async (index: number) => {
+        if (budget) check();
+        const step = await resolveModelForSession(turnId, index, hookCtx);
+        return budget ? guardTopicModel(step, budget, check) : step;
+      };
+      const firstStep = key ? await stepFor(0) : undefined;
       check();
-      const publicHistory = key && firstStep ? await topics.history(key,
+      const initialTools = key ? await broker.listTools({ compact: true }) : undefined;
+      check();
+      const publicHistory = key && firstStep && budget ? await topics.history(key,
         record.channelState.currentPostIds as number[] ?? [], firstStep,
-        Math.ceil(systemPrompt.length / 4) + estimateTokens(record.messages), abortController.signal) : undefined;
+        budget.tokens(systemPrompt) + budget.tokens(JSON.stringify(initialTools)) + 128 +
+          record.messages.reduce((n, m) => n + budget.size(m), 0),
+        abortController.signal, budget, quotedPost(first.opts.context)) : undefined;
       const resolveStepModel = (stepIndex: number): Promise<ToolLoopStepModel> =>
-        stepIndex === 0 && firstStep ? Promise.resolve(firstStep) : resolveModelForSession(turnId, stepIndex, hookCtx);
+        stepIndex === 0 && firstStep ? Promise.resolve(firstStep) : stepFor(stepIndex);
 
       const result = await runToolLoop({
         sessionId: record.id,
         turnId,
         messages: record.messages,
         publicHistory,
+        initialTools,
         systemPrompt,
         broker,
         grant,
@@ -2101,7 +2112,11 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
         let stepModel: ToolLoopStepModel;
         try {
+          checkFence(record, compactAbort);
           stepModel = await resolveModelForSession("", 0, hookCtx);
+          if (publicKey(record)) {
+            stepModel = guardTopicModel(stepModel, await topicBudget(), () => checkFence(record, compactAbort));
+          }
         } catch (err) {
           return {
             status: "failed",

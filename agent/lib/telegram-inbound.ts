@@ -22,10 +22,13 @@ import {
   discussionFence,
   discussionKey,
   peerDiscussion,
-  publicText,
 } from "./telegram-discussion.ts";
 import { tr } from "./i18n.ts";
-import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
+import {
+  hasInboundAttackSignal,
+  sanitizeInbound,
+  scanOutbound,
+} from "./security-gate.ts";
 import { allowedTelegramUsers } from "./telegram-allowlist.ts";
 import {
   inboundTruncationNotice,
@@ -135,6 +138,16 @@ export type TelegramInboundEffects = TelegramMediaEffects & {
   // Снимок до занятия чата этим сообщением, сохраняется при завершении прошлого хода.
   readonly receivedDuringTurn?: boolean;
 };
+
+// Narrow projection for Core: never accept a composed prompt, reply quote,
+// attachment, extracted file contents, internal button payload or tool output.
+export function publicText(text: string) {
+  if (!text.trim()) return "";
+  const safe = sanitizeInbound(text);
+  return safe.blocked || hasInboundAttackSignal(safe)
+    ? ""
+    : scanOutbound(safe.text).text;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)

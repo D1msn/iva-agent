@@ -12,11 +12,6 @@ import {
 } from "../../packages/telegram-bots/address.ts";
 import { readColleaguesConfig, telegramTeam } from "./colleagues.ts";
 import {
-  hasInboundAttackSignal,
-  sanitizeInbound,
-  scanOutbound,
-} from "./security-gate.ts";
-import {
   groupCoordKeyOf,
   liveTelegramEnv,
 } from "../../packages/telegram-bots/index.ts";
@@ -257,16 +252,6 @@ export async function controlDiscussion(
 // Only the anti-echo watermark belongs in the shared stop fence.
 export function discussionFence(key: string) {
   return read(key).fence;
-}
-
-// Narrow projection for Core: never accept a composed prompt, reply quote,
-// attachment, extracted file contents, internal button payload or tool output.
-export function publicText(text: string) {
-  if (!text.trim()) return "";
-  const safe = sanitizeInbound(text);
-  return safe.blocked || hasInboundAttackSignal(safe)
-    ? ""
-    : scanOutbound(safe.text).text;
 }
 
 export async function groupIngress(message: Raw) {

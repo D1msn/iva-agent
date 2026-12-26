@@ -5,7 +5,6 @@ import {
   blockedByDiscussion,
   discussionKey,
   groupIngress,
-  publicText,
 } from "../lib/telegram-discussion.ts";
 import { foreignButton } from "../../packages/telegram-bots/address.ts";
 import {
@@ -84,6 +83,7 @@ import { TELEGRAM_WIDGETS } from "../lib/telegram-widget.ts";
 // Канал приносит ему эффекты и сам про разбор входящего ничего не знает.
 import {
   buildAuth,
+  publicText,
   runTelegramInbound,
   type TelegramInboundMessage,
 } from "../lib/telegram-inbound.js";
