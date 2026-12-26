@@ -220,6 +220,22 @@ void test("Telegram update parsing skips malformed items, not the whole batch", 
   assert.deepEqual(updatesOf([valid]), [valid]);
   assert.deepEqual(updatesOf([callbackOnly]), [callbackOnly]);
   assert.equal(parseTelegramUpdates({ result: [valid] }), null);
+  for (const topic of [false, true]) {
+    const chat = { id: -17, type: "supergroup" };
+    const message = {
+      ...valid.message,
+      chat,
+      ...(topic ? { is_topic_message: true } : {}),
+      message_thread_id: 17,
+      reply_to_message: { message_id: 18, message_thread_id: 17, chat },
+    };
+    const [item] = parseTelegramUpdates([{ ...valid, message }])!;
+    assert.ok("update" in item);
+    assert.equal(
+      item.update.message?.message_thread_id,
+      topic ? 17 : undefined,
+    );
+  }
   assert.deepEqual(updatesOf([{ ...valid, update_id: "1" }]), [
     { skipped: null },
   ]);

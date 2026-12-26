@@ -39,7 +39,7 @@ type Topic = { id: number; text: string };
 type Discussion = {
   fence: number;
   paused: boolean;
-  topic?: Topic;
+  ownerId?: number;
   recent?: Topic[];
 };
 
@@ -66,7 +66,11 @@ function read(key: string): Discussion {
     return {
       fence: value.fence,
       paused: value.paused,
-      ...(validItem(value.topic) ? { topic: value.topic } : {}),
+      ...(isSafeInteger(value.ownerId)
+        ? { ownerId: value.ownerId }
+        : validItem(value.topic)
+          ? { ownerId: value.topic.id }
+          : {}),
       ...(Array.isArray(value.recent)
         ? { recent: value.recent.filter(validItem) }
         : {}),
@@ -117,7 +121,7 @@ export function blockedByDiscussion(
   const id = Number(messageId);
   return (
     state.paused ||
-    (peer && state.topic !== undefined && id < state.topic.id) ||
+    (peer && state.ownerId !== undefined && id < state.ownerId) ||
     (state.fence > 0 && (!Number.isSafeInteger(id) || id <= state.fence))
   );
 }
@@ -232,7 +236,9 @@ export async function controlDiscussion(
           fence: id,
           paused: signal === "stop",
           // The second poll loop may already have seen a newer owner instruction.
-          ...(state.topic && state.topic.id > id ? { topic: state.topic } : {}),
+          ...(state.ownerId && state.ownerId > id
+            ? { ownerId: state.ownerId }
+            : {}),
         },
   );
   if (changed && signal === "stop") {
@@ -255,8 +261,21 @@ export async function controlDiscussion(
   return true;
 }
 
-// Called only on Bot API updates or inside the verified webhook. Read the
-// owner's own public text, never reply_to_message, attachments, DMs or history.
+// Only the anti-echo watermark belongs in the shared stop fence.
+export function discussionFence(key: string) {
+  return read(key).fence;
+}
+
+// Narrow projection for Core: never accept a composed prompt, reply quote,
+// attachment, extracted file contents, internal button payload or tool output.
+export function publicText(text: string) {
+  if (!text.trim()) return "";
+  const safe = sanitizeInbound(text);
+  return safe.blocked || hasInboundAttackSignal(safe)
+    ? ""
+    : scanOutbound(safe.text).text;
+}
+
 export async function groupIngress(message: Raw) {
   const chat = message.chat;
   if (!isRecord(chat) || (chat.type !== "group" && chat.type !== "supergroup"))
@@ -282,31 +301,10 @@ export async function groupIngress(message: Raw) {
     return true;
   if (bareControl) return true; // not an unambiguous control; don't run legacy /stop
   if (cmd || !isSafeInteger(id) || id <= 0) return false;
-  const current = read(key);
-  if (current.paused || id <= (current.topic?.id ?? current.fence))
-    return false;
-  const ownText =
-    typeof message.text === "string" ? message.text : message.caption;
-  const entities = message.entities ?? message.caption_entities;
-  const quoted =
-    Array.isArray(entities) &&
-    entities.some(
-      (e: unknown) =>
-        isRecord(e) &&
-        ["blockquote", "expandable_blockquote", "pullquote"].includes(
-          String(e.type),
-        ),
-    );
-  const safe = sanitizeInbound(
-    typeof ownText === "string" && !quoted ? ownText : "",
-  );
-  const text = hasInboundAttackSignal(safe)
-    ? ""
-    : scanOutbound(safe.text).text.slice(0, 600);
   change(key, (state) =>
-    state.paused || id <= (state.topic?.id ?? state.fence)
+    state.paused || id <= (state.ownerId ?? state.fence)
       ? null
-      : { ...state, topic: { id, text }, recent: [] },
+      : { ...state, ownerId: id, recent: [] },
   );
   return false;
 }
@@ -329,16 +327,16 @@ export function peerDiscussion(
       normalized,
     )
   )
-    return null;
+    return false;
   const fingerprint = createHash("sha256").update(normalized).digest("hex");
-  let context: string | null = null;
+  let accepted = false;
   change(key, (state) => {
     const recent = state.recent ?? [];
     if (
       !Number.isSafeInteger(id) ||
       state.paused ||
       id <= state.fence ||
-      id < (state.topic?.id ?? 0)
+      id < (state.ownerId ?? 0)
     )
       return null;
     if (
@@ -347,7 +345,7 @@ export function peerDiscussion(
       recent.some((item) => item.text === fingerprint && item.id !== id)
     )
       return null;
-    context = state.topic?.text ?? "";
+    accepted = true;
     if (!discussion || !normalized || recent.some((item) => item.id === id))
       return null;
     return {
@@ -355,7 +353,7 @@ export function peerDiscussion(
       recent: [...recent.slice(-11), { id, text: fingerprint }],
     };
   });
-  return context;
+  return accepted;
 }
 
 export async function preemptGroupStop(message: Raw) {

@@ -58,10 +58,7 @@ export function transport(tg: Pick<Handle, "request">, deadline?: number) {
     let response: Awaited<ReturnType<TelegramHandle["request"]>>;
     try {
       response = await Promise.race([
-        tg.request(
-          method,
-          body,
-        ),
+        tg.request(method, body),
         new Promise<never>((_, reject) => {
           if (deadline !== undefined)
             timer = setTimeout(
@@ -304,6 +301,7 @@ function rememberPreview(
 }
 
 export type QuestionOptions = {
+  readonly confirmed?: (raw: unknown, text: string) => void;
   readonly rich?: boolean;
   readonly continuation?: Continuation;
 };
@@ -331,6 +329,31 @@ export async function postTelegramQuestion(
     state,
     tg,
     options,
+  );
+  if (state.publicTopic) {
+    state.questionMessageIds = [
+      ...(state.questionMessageIds ?? []),
+      String(posted.messageId),
+    ];
+    // The continuation already contains this prompt as an ask_question call.
+    state.currentPostIds = [
+      ...(state.currentPostIds ?? []),
+      Number(posted.messageId),
+    ];
+  }
+  if (state.publicTopic && state.triggeringMessageId && state.chatId) {
+    // Only a parked prompt needs the original human post as an alias.
+    options.continuation?.rekey(
+      telegramContinuationToken({
+        chatId: state.chatId,
+        conversationId: state.triggeringMessageId,
+        messageThreadId: state.messageThreadId ?? undefined,
+      }),
+    );
+  }
+  options.confirmed?.(
+    { ok: true, result: { message_id: posted.messageId } },
+    prompt,
   );
   rememberPreview(state, request, posted, keyboard);
   if (rendered.freeformRequestId !== undefined || request.allowFreeform)

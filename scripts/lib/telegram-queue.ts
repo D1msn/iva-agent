@@ -1,5 +1,6 @@
 import { botIdFromUpdate } from "../../packages/telegram-bots/index.ts";
 import {
+  normalizeGroupThread,
   resolveAddress,
   telegramCommand,
   ownsCommand,
@@ -180,7 +181,11 @@ export function parseTelegramUpdates(
 ): TelegramUpdateBatchItem[] | null {
   if (!Array.isArray(value)) return null;
   return value.map((item: unknown, index) => {
-    if (isTelegramQueueUpdate(item)) return { update: item };
+    if (isTelegramQueueUpdate(item)) {
+      const message = item.message ?? item.callback_query?.message;
+      if (message) normalizeGroupThread(message);
+      return { update: item };
+    }
     const updateId = isRecord(item) ? item.update_id : null;
     return {
       skipped: invalidItemDiagnostic(item, index),

@@ -1,3 +1,4 @@
+import { normalizeGroupThread } from "../../packages/telegram-bots/address.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
@@ -230,8 +231,13 @@ export async function preparePeerBotWebhookRequest(
     };
   }
   if (!isRecord(body) || !isRecord(body.message)) {
+    const callback = isRecord(body) ? body.callback_query : null;
+    const changed =
+      isRecord(callback) &&
+      isRecord(callback.message) &&
+      normalizeGroupThread(callback.message);
     return {
-      request,
+      request: changed ? rebuildJsonRequest(request, body) : request,
       peerBot: null,
       assignmentId: null,
       assignmentIds: [],
@@ -239,6 +245,7 @@ export async function preparePeerBotWebhookRequest(
     };
   }
   const { cleaned: cleanMessage, stripped } = stripPeerField(body.message);
+  const normalized = normalizeGroupThread(cleanMessage);
   const from = isRecord(cleanMessage.from) ? cleanMessage.from : null;
   const peerBot =
     authenticated &&
@@ -254,9 +261,10 @@ export async function preparePeerBotWebhookRequest(
 
   if (peerBot === null) {
     return {
-      request: stripped
-        ? rebuildJsonRequest(request, { ...body, message: cleanMessage })
-        : request,
+      request:
+        stripped || normalized
+          ? rebuildJsonRequest(request, { ...body, message: cleanMessage })
+          : request,
       peerBot: null,
       assignmentId: null,
       assignmentIds: [],
@@ -730,6 +738,21 @@ export async function handleAcceptedTelegramWebhook<TState>(
           inputResponses,
           options,
         ) => {
+          // Group aliases are for answering a specific pending question ONLY.
+          // Let Core fall through to the stable worker on ignored/closed;
+          // never reroute a new message into a stale reply alias.
+          if (
+            isRecord(options.state) &&
+            (options.state.publicTopic === true ||
+              (reroute === null &&
+                (options.state.chatType === "group" ||
+                  options.state.chatType === "supergroup")))
+          ) {
+            const result = await source.respond(inputResponses, options);
+            if (result.status === "accepted") accepted = true;
+            else if (!options.state.publicTopic) closedSession = true;
+            return result;
+          }
           const active = await args.resolveSession(scopedAddress(address));
           if (active !== undefined) {
             if (reroute !== null) {

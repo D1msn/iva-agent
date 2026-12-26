@@ -235,7 +235,11 @@ function makeHarness() {
       clear: () => Promise.resolve({ status: "not-found" as const }),
       compact: () => Promise.resolve({ status: "not-found" as const }),
       reset: () => Promise.resolve({ status: "not-found" as const }),
-      respond: () => Promise.resolve({ id: "resp" } as Session),
+      respond: () =>
+        Promise.resolve({
+          id: "resp",
+          status: "ignored" as const,
+        } as unknown as Session),
       send: (
         message: unknown,
         options?: {
@@ -1371,6 +1375,8 @@ test("live address: two copies, one executor; exact mentions override reply with
   });
   assert.match(context(h.sentTurns[3]), /turn_role: executor/u);
   assert.equal(h.sentTurns[3].state?.conversationId, "500");
+  assert.equal(h.sentTurns[3].address, observer.address);
+  assert.equal(h.sentTurns[2].address, executor.address);
 });
 
 test("live address: UTF-16 caption mentions select two bots; discussion, DMs and control remain separate", async () => {
@@ -1452,6 +1458,7 @@ test("live address: UTF-16 caption mentions select two bots; discussion, DMs and
 });
 
 const liveGroup = {
+  is_topic_message: true,
   date: 1700000000,
   chat: { id: -100880, type: "supergroup" },
   from: { id: OWNER_ID, is_bot: false },
@@ -1778,7 +1785,7 @@ test("live address: a pending question ignores a redirected reply to its human a
     };
     await send(17004, { text: "@critic_bot проверь" });
     assert.equal(record.pendingInputs[0].response, undefined);
-    const observer = core.sessions.resolveByToken("-100880:45:17004");
+    const observer = core.sessions.resolveByToken("-100880:45:");
     assert.ok(observer);
     assert.notEqual(observer.id, record.id);
     await send(17005, { rich_message: rich("@critic_bot проверь") });
@@ -1800,7 +1807,7 @@ test("live address: a pending question ignores a redirected reply to its human a
     ] as const) {
       await send(id, content);
       assert.equal(record.pendingInputs[0].response, undefined);
-      const independent = core.sessions.resolveByToken(`-100880:45:${id}`);
+      const independent = core.sessions.resolveByToken("-100880:45:");
       assert.ok(independent);
       assert.notEqual(independent.id, record.id);
     }
@@ -1817,6 +1824,7 @@ test("live address: a pending question ignores a redirected reply to its human a
     const privateChat = {
       chat: { id: 42, type: "private" },
       message_thread_id: undefined,
+      is_topic_message: undefined,
       reply_to_message: undefined,
     };
     await send(17011, { ...privateChat, text: "/tasks" });
@@ -2292,7 +2300,10 @@ test("peer topic: no private history or new authority, ignore empty back-and-for
     "service",
   );
   const context = turn.context!.join("\n");
-  assert.match(context, /Обсудите только импорт/u);
+  assert.doesNotMatch(
+    context,
+    /latest_group_owner_text|Обсудите только импорт/u,
+  );
   assert.doesNotMatch(context, /Приватная строка|Иная тема|чужая цитата/u);
   await post(14, "Согласен!");
   await post(15, "Нужна проверка формата!");
@@ -2375,4 +2386,319 @@ test("private assignment: a confirmed access restriction is terminal, no rerouti
   assert.equal(JSON.stringify(row).includes("закрытый ответ"), false);
   await h.postUpdate({ update_id: 33002, message }, CRITIC_BOT_ID);
   assert.equal(h.sentTurns.length, 1);
+});
+
+test("Core: public Telegram topic is continuous across receivers, reply, restart and native compaction", async () => {
+  writeTeamSettings(true);
+  const { startIvaServer } = await import("eve/core/server");
+  const { pathToFileURL } = await import("node:url");
+  const local = join(root, "public-topic");
+  mkdirSync(join(local, "agent/channels"), { recursive: true });
+  mkdirSync(join(local, "agent/instructions"), { recursive: true });
+  const probe = {
+    calls: [] as string[],
+    summaries: [] as string[],
+    answer: "<!-- iva:none -->",
+  };
+  Object.assign(globalThis, { __topicProbe: probe });
+  writeFileSync(
+    join(local, "agent/instructions/private.ts"),
+    `export default {__eveKind:'dynamic',events:{'turn.started':(_,ctx)=>'PRIVATE_SYSTEM_'+(ctx.session.auth.current.attributes.bot_id ?? 'primary')}};`,
+  );
+  writeFileSync(
+    join(local, "agent/agent.ts"),
+    `
+    import {MockLanguageModelV4,convertArrayToReadableStream} from "${import.meta.resolve("ai/test")}";
+    const probe = globalThis.__topicProbe;
+    const usage = {inputTokens:{total:1},outputTokens:{total:1}};
+    const done = {unified:"stop",raw:"stop"};
+    export default {model:{__eveKind:"dynamic",events:{"step.started":(_,ctx)=>({
+      modelContextWindowTokens:12000, modelCompactionThresholdPercent:0.75,
+      model:new MockLanguageModelV4({
+        doGenerate:async({prompt})=>{
+          probe.summaries.push(JSON.stringify(prompt));
+          return {content:[{type:'text',text:'COMPACT_DECISION: import approved'}],usage,finishReason:done};
+        },
+        doStream:async({prompt})=>{
+          probe.calls.push(JSON.stringify({prompt,bot:ctx.session.auth.current.attributes.bot_id,principal:ctx.session.auth.current.principalType}));
+          const parts = probe.answer.startsWith('ASK') ? [
+            {type:'tool-call',toolName:'ask_question',toolCallId:'q1',input:JSON.stringify({prompt:'PICK_FORMAT',...(probe.answer==='ASK_OPT'?{options:[{id:'one',label:'One'},{id:'two',label:'Two'}]}:{})})},
+            {type:'finish',finishReason:{unified:'tool-calls',raw:'tool_calls'},usage}
+          ] : [
+            {type:'text-start',id:'1'},{type:'text-delta',id:'1',delta:probe.answer},{type:'text-end',id:'1'},
+            {type:'finish',finishReason:done,usage}
+          ];
+          return {stream:convertArrayToReadableStream(parts)};
+        }
+      })
+    })}}};`,
+  );
+  const channelUrl = pathToFileURL(
+    join(process.cwd(), "agent/channels/telegram.ts"),
+  ).href;
+  writeFileSync(
+    join(local, "agent/channels/telegram.ts"),
+    `import {createTelegramChannel} from '${channelUrl}'; export default createTelegramChannel({api:{apiBaseUrl:'${botApiBaseUrl}'}});`,
+  );
+  const open = () =>
+    startIvaServer({ rootDir: local, host: "127.0.0.1", port: 0 });
+  let core = await open();
+  const chat = { id: -100991, type: "supergroup" };
+  let seq = 80000;
+  let postedId = 0;
+  botApiControl = (call) => {
+    if (call.method !== "sendMessage") return null;
+    if (String(call.body.text).includes("NOT_SENT"))
+      return {
+        status: 403,
+        payload: { ok: false, description: "BOT_ACCESS_RESTRICTED" },
+      };
+    return {
+      payload: {
+        ok: true,
+        result: {
+          message_id: ++postedId,
+          chat: { ...chat, id: call.body.chat_id },
+          text: call.body.text,
+        },
+      },
+    };
+  };
+  const reply = (id: number, bot = IVA_BOT_ID) => ({
+    reply_to_message: {
+      message_id: id,
+      chat,
+      from: { id: Number(bot), is_bot: true },
+    },
+  });
+  const send = async (
+    id: number,
+    text: string,
+    bot = IVA_BOT_ID,
+    more: Record<string, unknown> = {},
+    answer = "<!-- iva:none -->",
+    worker?: string,
+  ) => {
+    const message = {
+      ...liveGroup,
+      chat,
+      message_id: id,
+      text,
+      message_thread_id: undefined,
+      is_topic_message: undefined,
+      ...more,
+    };
+    const token =
+      (bot === IVA_BOT_ID ? "" : `bot:${bot}:`) +
+      `${message.chat.id}:${more.reply_to_message ? "" : (message.message_thread_id ?? "")}:`;
+    const before = probe.calls.length;
+    postedId = id;
+    probe.answer = answer;
+    const response = await fetch(
+      `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+          [TELEGRAM_BOT_ID_HEADER]: bot,
+        },
+        body: JSON.stringify(
+          addTelegramQueueReceipt({ update_id: ++seq, message }),
+        ),
+      },
+    );
+    assert.equal(response.status, 204);
+    assert.equal(
+      response.headers.get("x-iva-telegram-acceptance"),
+      "turn",
+      text.slice(0, 20),
+    );
+    for (let i = 0; i < 500; i++) {
+      const rec = worker
+        ? core.sessions.get(worker)
+        : core.sessions.resolveByToken(token);
+      if (rec && rec.status !== "running" && probe.calls.length > before)
+        return probe.calls.at(-1)!;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`no completed model turn for ${token} ${id}`);
+  };
+  try {
+    await send(
+      2,
+      "PRIVATE_DM",
+      IVA_BOT_ID,
+      { chat: { id: 42, type: "private" } },
+      "DM_RESPONSE",
+    );
+    await send(3, "OTHER_TOPIC", IVA_BOT_ID, { message_thread_id: 19 });
+    await send(4, "OTHER_GROUP", IVA_BOT_ID, {
+      chat: { ...chat, id: -100992 },
+    });
+    const assignment = "@iva_main_bot PLAN_PUBLIC: import";
+    await send(10, assignment, IVA_BOT_ID, {}, "ACCEPT_PLAN");
+    const worker = core.sessions.resolveByToken("-100991::")!;
+    worker.messages.push(
+      { role: "assistant", content: "PRIVATE_SCRATCH" },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "x",
+            toolName: "private",
+            output: { type: "text", value: "PRIVATE_TOOL" },
+          },
+        ],
+      },
+    );
+    core.sessions.save(worker);
+    const observer = await send(10, assignment, CRITIC_BOT_ID);
+    assert.match(observer, /turn_role: observer/u);
+    assert.equal(observer.split("PLAN_PUBLIC").length, 2);
+    const peer = await send(11, "ACCEPT_PLAN", CRITIC_BOT_ID, {
+      from: { id: Number(IVA_BOT_ID), is_bot: true },
+    });
+    assert.match(peer, /"principal":"service"/u);
+    assert.equal(peer.split("ACCEPT_PLAN").length, 2);
+    const redirected = await send(12, "@critic_bot CHECK_FORMAT", IVA_BOT_ID, {
+      ...reply(11),
+      message_thread_id: 11,
+    });
+    assert.match(redirected, /turn_role: observer/u);
+    assert.doesNotMatch(redirected, /PRIVATE_SCRATCH|PRIVATE_TOOL|PRIVATE_DM/u);
+    assert.equal(core.sessions.resolveByToken("-100991::")?.id, worker.id);
+    await send(14, "APPROVED", CRITIC_BOT_ID, {}, "NOT_SENT");
+    await core.close();
+    core = await open();
+    const late = await send(16, "@coder_bot IMPLEMENT", CODER_BOT_ID);
+    assert.match(
+      late,
+      /PLAN_PUBLIC.*ACCEPT_PLAN.*CHECK_FORMAT.*APPROVED.*IMPLEMENT/u,
+    );
+    assert.match(late, /author.*bot:111111111/u);
+    assert.match(late, /PRIVATE_SYSTEM_333333333/u);
+    assert.match(late, /turn_role: executor/u);
+    assert.doesNotMatch(
+      late,
+      /PRIVATE_SYSTEM_primary|PRIVATE_SYSTEM_222222222|PRIVATE_DM|DM_RESPONSE|OTHER_TOPIC|OTHER_GROUP|NOT_SENT|iva:none|PRIVATE_SCRATCH|PRIVATE_TOOL/u,
+    );
+    assert.equal(late.split("ACCEPT_PLAN").length, 2);
+    assert.equal(late.split("PLAN_PUBLIC").length, 2);
+    await send(18, "QUESTION_START", IVA_BOT_ID, {}, "ASK");
+    const parked = core.sessions.resolveByToken("-100991::19")!;
+    assert.ok(parked.pendingInputs?.length);
+    await send(20, "@critic_bot REDIRECTED", IVA_BOT_ID, reply(19));
+    assert.equal(parked.pendingInputs?.[0].response, undefined);
+    const resumed = await send(
+      21,
+      "FORMAT_CSV",
+      IVA_BOT_ID,
+      reply(19),
+      "CONFIRMED",
+      parked.id,
+    );
+    assert.match(resumed, /FORMAT_CSV/u);
+    assert.equal(resumed.split("FORMAT_CSV").length, 2);
+    assert.equal(parked.pendingInputs, undefined);
+    assert.equal(resumed.split("PICK_FORMAT").length, 2);
+    const { controlDiscussion } = await import("#lib/telegram-discussion.ts");
+    const control = (message_id: number, text: string) =>
+      controlDiscussion(
+        { chat, from: liveGroup.from, message_id, text },
+        [ivaBot, criticBot],
+        () => Promise.resolve({ status: "no_active_turn" as const }),
+      );
+    await control(23, "Все, заканчиваем разговор. Стопаемся");
+    const beforeStop = probe.calls.length;
+    const ignored = await fetch(
+      `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+        },
+        body: JSON.stringify(
+          addTelegramQueueReceipt({
+            update_id: ++seq,
+            message: {
+              chat,
+              message_id: 24,
+              from: { id: Number(CRITIC_BOT_ID), is_bot: true },
+              text: "STALE_AFTER_STOP",
+            },
+          }),
+        ),
+      },
+    );
+    assert.equal(ignored.headers.get("x-iva-telegram-acceptance"), "handled");
+    assert.equal(probe.calls.length, beforeStop);
+    await control(25, "продолжаем обсуждение");
+    const afterResume = await send(26, "RESUMED", CRITIC_BOT_ID);
+    assert.match(
+      afterResume,
+      /PLAN_PUBLIC.*PICK_FORMAT.*FORMAT_CSV.*CONFIRMED.*RESUMED/u,
+    );
+    assert.doesNotMatch(afterResume, /STALE_AFTER_STOP/u);
+    await send(27, "CHOOSE", CRITIC_BOT_ID, {}, "ASK_OPT");
+    const choice = core.sessions.resolveByToken(
+      `bot:${CRITIC_BOT_ID}:-100991::28`,
+    )!;
+    assert.ok(choice.pendingInputs?.length);
+    probe.answer = "OPTION_SELECTED";
+    postedId = 28;
+    const callback = await fetch(
+      `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+          [TELEGRAM_BOT_ID_HEADER]: CRITIC_BOT_ID,
+        },
+        body: JSON.stringify({
+          update_id: ++seq,
+          callback_query: {
+            id: "choose",
+            from: liveGroup.from,
+            data: Object.keys(choice.channelState.hitlCallbacks as object)[0],
+            message: {
+              chat,
+              message_id: 28,
+              from: { id: Number(CRITIC_BOT_ID), is_bot: true },
+            },
+          },
+        }),
+      },
+    );
+    assert.equal(callback.status, 204);
+    for (
+      let i = 0;
+      i < 500 && (choice.pendingInputs || choice.status === "running");
+      i++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(choice.pendingInputs, undefined);
+    assert.match(probe.calls.at(-1)!, /one/u);
+    for (let i = 0; i < 11; i++)
+      await send(30 + i, `ENTRY_${i} ${"x".repeat(3750)}`);
+    assert.ok(probe.summaries.length);
+    assert.match(probe.summaries[0], /PLAN_PUBLIC/u);
+    assert.doesNotMatch(
+      probe.summaries.join(""),
+      /PRIVATE_|NOT_SENT|OTHER_GROUP|OTHER_TOPIC|telegram_address|tool-result|iva:none/u,
+    );
+    const after = await send(43, "FINAL", CODER_BOT_ID);
+    assert.match(after, /COMPACT_DECISION.*ENTRY_10.*FINAL/u);
+    const pub = core.sessions.resolveByToken("telegram-public:-100991:")!;
+    assert.ok(pub.compaction.compactionEpoch > 0);
+    assert.equal(pub.auth, null);
+    assert.equal(pub.turnSeq, 0);
+    assert.equal(pub.events.length, 0);
+  } finally {
+    await core.close();
+    Reflect.deleteProperty(globalThis, "__topicProbe");
+  }
 });

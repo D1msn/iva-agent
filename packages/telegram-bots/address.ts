@@ -316,3 +316,31 @@ export function resolveAddress(
     replyToSelf,
   };
 }
+
+// A non-forum reply can carry its root message id as message_thread_id.
+// This is an address, NOT a new forum. Preserve explicit forum topics and
+// legacy topic envelopes without a reply, as well as private chat threads.
+export function normalizeGroupThread(raw: Raw): boolean {
+  const chat = raw.chat;
+  if (
+    !isRecord(chat) ||
+    (chat.type !== "group" && chat.type !== "supergroup") ||
+    raw.message_thread_id == null ||
+    raw.is_topic_message === true
+  )
+    return false;
+  if (
+    chat.type === "group" ||
+    chat.is_forum === false ||
+    raw.is_topic_message === false ||
+    (isRecord(raw.reply_to_message) &&
+      (raw.reply_to_message.message_id === raw.message_thread_id ||
+        raw.reply_to_message.message_thread_id === raw.message_thread_id) &&
+      raw.reply_to_message.is_topic_message !== true &&
+      !raw.reply_to_message.forum_topic_created)
+  ) {
+    Reflect.deleteProperty(raw, "message_thread_id");
+    return true;
+  }
+  return false;
+}

@@ -1,7 +1,11 @@
+import { isRecord } from "../../packages/guards/index.ts";
+import { allowedTelegramUsers } from "../lib/telegram-allowlist.ts";
+import { readTelegramMessageText } from "../lib/telegram-rich-message.ts";
 import {
   blockedByDiscussion,
   discussionKey,
   groupIngress,
+  publicText,
 } from "../lib/telegram-discussion.ts";
 import { localCancelUrl } from "../lib/telegram-cancel-route.ts";
 import { requestTelegramCancel } from "../lib/telegram-cancel-client.ts";
@@ -17,6 +21,7 @@ import {
   type TelegramApiOptions,
   type TelegramChannel,
   type TelegramChannelState,
+  type TelegramEventContext,
   type TelegramHandle,
   type TelegramMessageBody,
 } from "eve/channels/telegram";
@@ -184,12 +189,51 @@ function stopped(state: TelegramChannelState) {
 // Stop всего хвоста — при остановке обсуждения или явном запрете Telegram.
 // При TELEGRAM_RICH_REPLIES=never ключа sendRich в транспорте нет вовсе, и шов
 // (agent/lib/outbox.ts) сам уходит HTML-путём.
+type ConfirmedPost = (raw: unknown, fallback: string) => void;
+
+// Capture only the successfully delivered part, after Outbox redaction and
+// rendering. Never turn a history write error into another Bot API attempt.
+function publisher(
+  channel: TelegramEventContext,
+  botId?: string | null,
+): ConfirmedPost | undefined {
+  const publish = channel.publishPost;
+  if (!publish || !botId || !channel.state.publicTopic) return;
+  return (raw, fallback) => {
+    try {
+      if (!isRecord(raw) || raw.ok !== true || !isRecord(raw.result)) return;
+      const posted = raw.result;
+      if (
+        isRecord(posted.chat) &&
+        String(posted.chat.id) !== channel.state.chatId
+      )
+        return;
+      if (
+        posted.is_topic_message === true &&
+        posted.message_thread_id !== channel.state.messageThreadId
+      )
+        return;
+      const id = Number(posted.message_id);
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      const wire = readTelegramMessageText(posted).text;
+      // Do not share callback payloads embedded in a rich transport fallback.
+      const text = publicText(
+        wire || (/<tg-button/iu.test(fallback) ? "" : fallback),
+      );
+      if (text) publish({ id, author: `bot:${botId}`, text });
+    } catch {
+      console.error("[telegram] could not record delivered group post");
+    }
+  };
+}
+
 export function outboxTransport(
   tg: Pick<TelegramHandle, "chatId" | "messageThreadId" | "request" | "post">,
   richReplies: RichReplies,
   silent = false,
   botToken?: string,
   isStopped: () => boolean = () => false,
+  confirmed?: ConfirmedPost,
 ): OutboxTransport {
   const skipped: OutboxAck = {
     ok: false,
@@ -204,11 +248,12 @@ export function outboxTransport(
         // eve's TelegramMessageBody type omits parse_mode, но рантайм
         // (normalizeTelegramMessageBody) спредит тело прямо в sendMessage —
         // поле доходит до Telegram, и от него зависит наш HTML-рендер. Расширяем тип локально.
-        await tg.post({
+        const sent = await tg.post({
           text: html,
           parse_mode: "HTML",
           ...(silent ? { disable_notification: true } : {}),
         } as TelegramMessageBody & { parse_mode: "HTML" });
+        confirmed?.(sent.raw, html);
         return { ok: true };
       } catch (err) {
         if (accessRestricted(err)) return restricted;
@@ -224,7 +269,10 @@ export function outboxTransport(
     async sendPlain(text) {
       if (isStopped()) return skipped;
       try {
-        await tg.post(silent ? { text, disable_notification: true } : text);
+        const sent = await tg.post(
+          silent ? { text, disable_notification: true } : text,
+        );
+        confirmed?.(sent.raw, text);
         return { ok: true };
       } catch (e2) {
         if (accessRestricted(e2)) return restricted;
@@ -248,7 +296,10 @@ export function outboxTransport(
           : {}),
         ...(silent ? { disable_notification: true } : {}),
       });
-      if (res.ok) return { ok: true };
+      if (res.ok) {
+        confirmed?.(res.body, markdown);
+        return { ok: true };
+      }
       if (
         accessRestricted(
           (res.body as { description?: unknown } | null)?.description,
@@ -293,7 +344,7 @@ export function outboxTransport(
     transport.sendWidget = (html, caption) =>
       isStopped()
         ? Promise.resolve(skipped)
-        : sendWidget(token, tg, html, caption, silent);
+        : sendWidget(token, tg, html, caption, silent, confirmed);
   return transport;
 }
 
@@ -400,6 +451,7 @@ async function sendWidget(
   html: string,
   caption: string,
   silent: boolean,
+  confirmed?: ConfirmedPost,
 ): Promise<OutboxAck> {
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/sendWidget`, {
@@ -416,7 +468,11 @@ async function sendWidget(
         ...(silent ? { disable_notification: true } : {}),
       }),
     });
-    if (res.ok) return { ok: true };
+    if (res.ok) {
+      if (confirmed && caption)
+        confirmed(await res.json().catch(() => null), caption);
+      return { ok: true };
+    }
     const body = (await res.json().catch(() => null)) as {
       description?: unknown;
     } | null;
@@ -683,6 +739,16 @@ export function createTelegramChannel(
       const author = query.message?.from;
       return (
         !query.from.isBot &&
+        (!query.message ||
+          query.message.chat.type === "private" ||
+          (allowedTelegramUsers().has(query.from.id) &&
+            !blockedByDiscussion(
+              discussionKey(
+                query.message.chat.id,
+                query.message.messageThreadId,
+              ),
+              query.message.messageId,
+            ))) &&
         !foreignButton(
           author && { id: author.id, is_bot: author.isBot },
           activeTelegramBot(getEnv())?.botId ?? null,
@@ -728,6 +794,7 @@ export function createTelegramChannel(
               await postTelegramQuestion(request, channel.state, tg, {
                 rich: TELEGRAM_RICH_REPLIES === "auto",
                 continuation: channel.continuation,
+                confirmed: publisher(channel, _bot?.botId),
               });
             }
           },
@@ -1014,6 +1081,7 @@ export function createTelegramChannel(
                     silent,
                     bot?.token,
                     () => stopped(channel.state),
+                    publisher(channel, bot?.botId),
                   ),
                 ),
             );

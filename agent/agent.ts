@@ -101,6 +101,14 @@ export default defineAgent({
           model: withReplayableReasoning(
             makeTextModel({
               ...choice,
+              // ACP resumes server-side history instead of reading the prompt.
+              // Telegram groups must always consume the projected public history.
+              ...(choice.provider === "antigravity" &&
+              ["group", "supergroup"].includes(
+                String(ctx.session.auth?.current?.attributes.chat_type),
+              )
+                ? { sessionId: undefined }
+                : {}),
               chatModelSeesImages: choice.seesImages,
               usage: stepUsageLabel(event, choice.sessionId),
             }),
