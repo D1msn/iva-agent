@@ -679,6 +679,113 @@ await test("граница модели: гейт добавляет тольк�
   );
 });
 
+await test("forum topics: busy queue and standalone inbound agree on scope and existing addresses", async (t) => {
+  const previous = process.env.TELEGRAM_FREE_TOPICS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TELEGRAM_FREE_TOPICS;
+    else process.env.TELEGRAM_FREE_TOPICS = previous;
+  });
+  const { shouldQueueBusyUpdate } =
+    await import("../../scripts/lib/telegram-queue.ts");
+  const chat = { id: -100777, type: "supergroup", is_forum: true };
+  const base = {
+    chat,
+    from: { id: 42, is_bot: false },
+    text: "Привет",
+    message_thread_id: 45,
+  };
+  const options = {
+    allowedUserIds: new Set(["42"]),
+    botUsername: "iva_bot",
+    receiverBotId: "1",
+  };
+  const check = async (
+    expected: boolean,
+    patch: Partial<
+      import("../../scripts/lib/telegram-queue.ts").TelegramQueueMessage
+    > = {},
+  ) => {
+    const raw = { ...base, ...patch };
+    const why = `${process.env.TELEGRAM_FREE_TOPICS} ${JSON.stringify(patch)}`;
+    assert.equal(
+      shouldQueueBusyUpdate({ update_id: 4, message: raw }, options),
+      expected,
+      why,
+    );
+    const { effects, calls } = harness();
+    const turn = await inbound.runTelegramInbound(
+      message(raw, {
+        from: { id: String(raw.from.id), isBot: !!raw.from.is_bot },
+        messageThreadId: raw.message_thread_id,
+      }),
+      effects,
+    );
+    assert.equal(turn !== null, expected, why);
+    assert.equal(calls.accepted, Number(expected), why);
+    return turn;
+  };
+  delete process.env.TELEGRAM_FREE_TOPICS;
+  await check(false);
+  process.env.TELEGRAM_FREE_TOPICS =
+    "-100777:allow:45,1;-100888:deny:45,general";
+  const turn = await check(true);
+  assert.match(turn?.context?.join("\n") ?? "", /turn_role: executor/u);
+  assert.equal(turn?.auth?.attributes.message_thread_id, "45");
+  assert.equal(turn?.routing?.useBotReply, false);
+  await check(true, { iva_parts: [base, { ...base, text: "Ещё" }] });
+  await check(false, { iva_parts: [base, { ...base, message_thread_id: 46 }] });
+  await check(false, { message_thread_id: undefined });
+  await check(true, { message_thread_id: 1 });
+  await check(false, { message_thread_id: 46 });
+  await check(true, { message_thread_id: 46, text: "@iva_bot привет" });
+  await check(true, {
+    message_thread_id: 46,
+    reply_to_message: { from: { id: 1, is_bot: true } },
+  });
+  await check(false, { chat: { ...chat, id: -100999 } });
+  await check(false, { chat: { ...chat, is_forum: false } });
+  await check(false, { chat: { ...chat, type: "channel" } });
+  await check(false, { from: { id: 43, is_bot: false } });
+  await check(false, { from: { id: 42, is_bot: true } });
+  await check(false, { sender_chat: chat });
+  await check(false, { forward_origin: { type: "channel", chat } });
+  await check(false, {
+    text: "Другой",
+    entities: [{ type: "text_mention", offset: 0, length: 6, user: { id: 3 } }],
+  });
+  await check(false, { text: "@other_bot привет" });
+  await check(false, { text: "/task@other_bot вопрос" });
+  await check(false, {
+    reply_to_message: { message_id: 2, from: { id: 3, is_bot: true } },
+  });
+  await check(false, {
+    reply_to_message: { message_id: 2, from: { id: 3, is_bot: false } },
+  });
+  await check(false, {
+    reply_to_message: { message_id: 46, forum_topic_created: {} },
+  });
+  const other = { ...chat, id: -100888 };
+  await check(false, { chat: other });
+  await check(false, { chat: other, message_thread_id: undefined });
+  await check(true, { chat: other, message_thread_id: 999 });
+  await check(true, { chat: other, message_thread_id: 1 });
+  await check(false, { chat: other, message_thread_id: 0 });
+  process.env.TELEGRAM_FREE_TOPICS = "-100777:deny:1";
+  await check(true, { message_thread_id: undefined });
+  for (const bad of [
+    "deny:",
+    "deny:1,",
+    "deny:1,typo",
+    "deny:0",
+    "deny:9007199254740992",
+    "all:1",
+    "allow:45;-100777:deny:1",
+  ]) {
+    process.env.TELEGRAM_FREE_TOPICS = `-100777:${bad}`;
+    await check(false);
+  }
+});
+
 await test("allowlist fail-closed: пустой список не пускает никого", async (t) => {
   const saved = process.env.TELEGRAM_ALLOWED_USER_IDS;
   process.env.TELEGRAM_ALLOWED_USER_IDS = "";

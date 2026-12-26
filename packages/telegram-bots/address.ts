@@ -17,7 +17,29 @@ const numericId = (id: unknown) =>
     ? String(id)
     : null;
 
+// A forum's creation event identifies the topic, never the recipient.
+// This must work for all bot tokens and for stop/resume before admission.
+export function forumAnchor(message: Raw): number | undefined {
+  const { chat, reply_to_message: reply } = message;
+  if (
+    !isRecord(chat) ||
+    chat.type !== "supergroup" ||
+    chat.is_forum !== true ||
+    !isRecord(reply) ||
+    !isRecord(reply.forum_topic_created) ||
+    !isSafeInteger(reply.message_id) ||
+    reply.message_id <= 0 ||
+    (reply.chat !== undefined &&
+      (!isRecord(reply.chat) || reply.chat.id !== chat.id)) ||
+    (message.message_thread_id !== undefined &&
+      message.message_thread_id !== reply.message_id)
+  )
+    return;
+  return reply.message_id;
+}
+
 export function replyBotId(message: Raw): string | null {
+  if (forumAnchor(message) !== undefined) return null;
   const reply = message.reply_to_message;
   if (!isRecord(reply) || !isRecord(reply.from) || reply.from.is_bot !== true)
     return null;
@@ -322,6 +344,12 @@ export function resolveAddress(
 // This is an address, NOT a new forum. Preserve explicit forum topics and
 // legacy topic envelopes without a reply, as well as private chat threads.
 export function normalizeGroupThread(raw: Raw): boolean {
+  const anchor = forumAnchor(raw);
+  if (anchor !== undefined) {
+    if (raw.message_thread_id === anchor) return false;
+    raw.message_thread_id = anchor;
+    return true;
+  }
   const chat = raw.chat;
   if (
     !isRecord(chat) ||

@@ -245,6 +245,7 @@ export async function preparePeerBotWebhookRequest(
     };
   }
   const { cleaned: cleanMessage, stripped } = stripPeerField(body.message);
+  // Resolve the shared topic before choosing a bot or a continuation.
   const normalized = normalizeGroupThread(cleanMessage);
   const from = isRecord(cleanMessage.from) ? cleanMessage.from : null;
   const peerBot =

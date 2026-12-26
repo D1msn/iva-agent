@@ -1466,6 +1466,171 @@ const liveGroup = {
 };
 const rich = (text: unknown) => ({ blocks: [{ type: "paragraph", text }] });
 
+test("forum topics: creation anchor and General survive inbox, webhook and outbound reply", async (t) => {
+  const previous = process.env.TELEGRAM_FREE_TOPICS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TELEGRAM_FREE_TOPICS;
+    else process.env.TELEGRAM_FREE_TOPICS = previous;
+    writeTeamSettings(true);
+  });
+  writeTeamSettings(false);
+  process.env.TELEGRAM_FREE_TOPICS = "-100881:allow:45,general";
+  const h = makeHarness();
+  const chat = { ...liveGroup.chat, id: -100881, is_forum: true };
+  const anchor = {
+    message_id: 45,
+    chat,
+    from: { id: Number(CRITIC_BOT_ID), is_bot: true },
+    forum_topic_created: { name: "Topic", icon_color: 1 },
+  };
+  assert.equal(
+    await routeMessageUpdate(
+      {
+        update_id: 19099,
+        message: {
+          ...liveGroup,
+          chat,
+          message_id: 599,
+          text: "Ещё вопрос",
+          reply_to_message: {
+            ...anchor,
+            from: { id: Number(IVA_BOT_ID), is_bot: true },
+          },
+        },
+      },
+      {
+        loadQueueImpl: emptyQueueDocument,
+        runningImpl: () => true,
+        turnPolicyImpl: () => "queue",
+        enqueueImpl: () => ({ count: 1 }),
+        acknowledgeImpl: () => undefined,
+        deliverImpl: () =>
+          assert.fail("topic creation cannot bypass a busy queue"),
+      },
+    ),
+    "queued",
+  );
+  for (const [i, thread] of [45, 45, undefined].entries()) {
+    const update = {
+      update_id: 19100 + i,
+      message: {
+        ...liveGroup,
+        chat,
+        message_id: 600 + i,
+        text: "Вопрос",
+        message_thread_id: i === 0 ? 45 : undefined,
+        reply_to_message: i === 2 ? undefined : anchor,
+      },
+    };
+    assert.equal(
+      await admitTelegramUpdate(update, {
+        bot: ivaBot,
+        enqueueImpl: (key, queued) => {
+          assert.equal(key, `${chat.id}:${thread ?? ""}:${OWNER_ID}`);
+          assert.equal(queued.message?.message_thread_id, thread);
+          return Promise.resolve();
+        },
+      }),
+      "owned",
+    );
+    // Also cover direct webhook ingress, without relying on the Bridge fixup.
+    await h.postUpdate(update);
+    const turn = h.sentTurns[i];
+    assert.match(turn.context?.join("\n") ?? "", /turn_role: executor/u);
+    assert.equal(turn.state?.publicTopic, true);
+    assert.deepEqual(turn.state?.currentPostIds, [600 + i]);
+    assert.equal(turn.state?.messageThreadId, thread ?? null);
+    botApiCalls.length = 0;
+    await h.completeTurn(
+      turn.state,
+      `forum_session_${i}`,
+      `forum_turn_${i}`,
+      "Ответ",
+    );
+    const sent = botApiCalls.find(
+      (c) => c.method === "sendMessage" && c.body.text === "Ответ",
+    );
+    assert.equal(sent?.body.chat_id, String(chat.id));
+    assert.equal(sent?.body.message_thread_id, thread);
+  }
+  assert.equal(h.sentTurns[0].address, h.sentTurns[1].address);
+  assert.notEqual(h.sentTurns[0].address, h.sentTurns[2].address);
+  writeTeamSettings(true);
+  const update = {
+    update_id: 19110,
+    message: { ...liveGroup, chat, message_id: 610, text: "Привет" },
+  };
+  await h.postUpdate(update);
+  await h.postUpdate(update, CRITIC_BOT_ID);
+  assert.match(
+    h.sentTurns[3].context?.join("\n") ?? "",
+    /turn_role: executor/u,
+  );
+  assert.match(
+    h.sentTurns[4].context?.join("\n") ?? "",
+    /turn_role: discussion/u,
+  );
+  await h.postUpdate({
+    update_id: 19111,
+    message: { ...update.message, message_id: 611, text: "@critic_bot вопрос" },
+  });
+  assert.match(
+    h.sentTurns[5].context?.join("\n") ?? "",
+    /turn_role: observer/u,
+  );
+  const anchored = {
+    ...update.message,
+    message_id: 612,
+    message_thread_id: undefined,
+    reply_to_message: anchor,
+  };
+  await h.postUpdate({ update_id: 19112, message: anchored }, CRITIC_BOT_ID);
+  assert.match(
+    h.sentTurns[6].context?.join("\n") ?? "",
+    /turn_role: discussion/u,
+  );
+  assert.equal(h.sentTurns[6].state?.messageThreadId, 45);
+  const { parseTelegramUpdates } = await import("./lib/telegram-queue.ts");
+  const { groupIngress, blockedByDiscussion, discussionKey } =
+    await import("#lib/telegram-discussion.ts");
+  const [stop] = parseTelegramUpdates([
+    {
+      update_id: 19113,
+      message: { ...anchored, message_id: 613, text: "/stop" },
+    },
+  ])!;
+  assert.ok("update" in stop && stop.update.message);
+  assert.equal(await groupIngress(stop.update.message), true);
+  assert.equal(blockedByDiscussion(discussionKey(chat.id, 45), 614), true);
+  assert.equal(
+    blockedByDiscussion(discussionKey(chat.id, undefined), 614),
+    false,
+  );
+  assert.equal(blockedByDiscussion(discussionKey(chat.id, 46), 614), false);
+  await h.postUpdate({
+    update_id: 19114,
+    message: { ...anchored, message_id: 614 },
+  });
+  assert.equal(h.sentTurns.length, 7);
+  assert.equal(
+    await groupIngress({
+      ...stop.update.message,
+      message_id: 615,
+      text: "/resume",
+    }),
+    true,
+  );
+  await h.postUpdate({
+    update_id: 19116,
+    message: { ...anchored, message_id: 616 },
+  });
+  assert.equal(h.sentTurns[7].address, h.sentTurns[0].address);
+  assert.match(
+    h.sentTurns[7].context?.join("\n") ?? "",
+    /turn_role: executor/u,
+  );
+});
+
 test("live address: replay a saved mixed queue, retry after lost receipt, acknowledge only after the last turn", async () => {
   writeTeamSettings(true);
   const h = makeHarness();

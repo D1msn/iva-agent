@@ -1,4 +1,7 @@
-import { foreignButton } from "../../packages/telegram-bots/address.ts";
+import {
+  foreignButton,
+  normalizeGroupThread,
+} from "../../packages/telegram-bots/address.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
@@ -291,6 +294,10 @@ export async function admitTelegramUpdate(
     logImpl?: (...parts: unknown[]) => void;
   } = {},
 ): Promise<InboxAdmissionResult> {
+  if (update.message) {
+    const message = { ...update.message };
+    if (normalizeGroupThread(message)) update = { ...update, message };
+  }
   const tagged = bot ? tagUpdateWithBot(update, bot) : update;
   const colleaguesEnabled = colleaguesEnabledImpl();
   const isColleagueUpdate =

@@ -47,6 +47,20 @@ Independently, `iva-update-check.timer` checks upstream every day at 10:00 local
 
 `/usage` costs zero tokens — the bridge reads the log, no model call.
 
+### Telegram forum topics without @mentions
+
+Optional per installation, in `.env` (restart to apply):
+
+```dotenv
+TELEGRAM_FREE_TOPICS="-100777:allow:45,46;-100888:deny:general,19"
+```
+
+Separate forum supergroups by `;`. Each `chat_id` takes one mode and a nonempty comma-separated list. `allow` selects only the listed topics; `deny` includes **new topics** too, except those listed. Use positive `message_thread_id` values or `general` for General without a thread ID (not `1`). A missing setting, malformed entry or repeated chat ID disables the entire override.
+
+Ordinary text from a user on `TELEGRAM_ALLOWED_USER_IDS` in a selected topic addresses the primary bot directly. A reply to a topic creation event identifies the topic, not the creator. Explicit addresses, real replies, commands, private chats and existing team discussion rules elsewhere are unchanged. This grants no access and does not enable colleagues.
+
+Telegram must deliver ordinary group messages. Check Group Privacy in BotFather: if enabled and the bot is not already an admin, disable privacy for that bot and re-add it to existing groups as needed. This changes what Telegram delivers across groups, not which users are allowed. No new admin rights are required.
+
 ## Server CLI
 
 The installer puts `iva` in `~/.local/bin`. Commands that touch systemd need a Linux server.

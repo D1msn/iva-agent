@@ -5,8 +5,10 @@
 //
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
+import { freeTopicFor } from "../../packages/telegram-bots/free-topics.ts";
 import {
   canUseBotReply,
+  forumAnchor,
   ownsCommand,
   resolveAddress,
   telegramCommand,
@@ -671,7 +673,21 @@ export async function runTelegramInbound(
     const cmd = telegramCommand(part);
     if (cmd && (cmd.control || !ownsCommand(part, receiver, cmd))) return null;
   }
-  const address = resolveAddress(partsRaw, receiver, team);
+  const topicAddressed =
+    isGroupChat &&
+    receiver.isPrimary &&
+    !peerOrigin &&
+    asScalarText(asRecord(raw.chat)?.id) === message.chat.id &&
+    freeTopicFor(raw, userId) !== undefined;
+  const address = topicAddressed
+    ? {
+        role: "executor" as const,
+        targetIds: selfBotId ? [selfBotId] : [],
+        isMentioned: false,
+        replyId: null,
+        replyToSelf: false,
+      }
+    : resolveAddress(partsRaw, receiver, team);
   const useBotReply = !command && !peerOrigin && canUseBotReply(raw, address);
   const groupKey = isGroupChat
     ? discussionKey(message.chat.id, message.messageThreadId)
@@ -713,6 +729,7 @@ export async function runTelegramInbound(
         message.chat.type === "private" ||
         (isGroupChat &&
           (colleaguesEnabled ||
+            topicAddressed ||
             resolveAddress([part], receiver, []).role === "executor"))
       );
     });
@@ -733,7 +750,7 @@ export async function runTelegramInbound(
   // хранит исходные апдейты в durable FIFO и доставляет их самостоятельно; этот путь
   // нужен только для безопасного rolling upgrade уже подготовленного carrier-апдейта.
   const operationalPreContext: string[] = [];
-  if (isGroupChat && colleaguesEnabled) {
+  if (isGroupChat && (colleaguesEnabled || topicAddressed)) {
     operationalPreContext.push(
       [
         "<telegram_address>",
@@ -742,6 +759,14 @@ export async function runTelegramInbound(
         `target_bot_ids: ${address.targetIds.join(",") || "none"}`,
         `reply_to_bot_id: ${address.replyId ?? "none"}`,
         `turn_role: ${address.role}`,
+        ...(topicAddressed
+          ? [
+              tr(
+                "This topic addresses you directly without @. Answer within your existing permissions.",
+                "В этой теме обращаются к тебе напрямую без @. Ответь в пределах своих полномочий.",
+              ),
+            ]
+          : []),
         ...(address.role === "observer"
           ? [
               tr(
@@ -884,7 +909,10 @@ export async function runTelegramInbound(
       const id = Number(part.message_id);
       const text = publicText(readings[i].text);
       if (!text || !Number.isSafeInteger(id) || id <= 0) return [];
-      const reply = Number(asRecord(part.reply_to_message)?.message_id);
+      const reply =
+        forumAnchor(part) === undefined
+          ? Number(asRecord(part.reply_to_message)?.message_id)
+          : NaN;
       return [
         {
           id,
@@ -907,7 +935,8 @@ export async function runTelegramInbound(
       separateTurn:
         !!command ||
         !!peerOrigin ||
-        (isGroupChat && address.role === "observer"),
+        (isGroupChat &&
+          (address.role === "observer" || forumAnchor(raw) !== undefined)),
       ...(useBotReply && singleReading?.rich
         ? { replyText: singleReading.text }
         : {}),

@@ -1,3 +1,4 @@
+import { freeTopicFor } from "../../packages/telegram-bots/free-topics.ts";
 import { botIdFromUpdate } from "../../packages/telegram-bots/index.ts";
 import {
   normalizeGroupThread,
@@ -730,6 +731,8 @@ export function shouldQueueBusyUpdate(
       return false;
   }
   if (message.chat?.type === "private" || colleaguesEnabled) return true;
+  if (receiver.isPrimary && freeTopicFor(message, from) !== undefined)
+    return true;
   return validParts.some(
     (part) => resolveAddress([part], receiver, []).role === "executor",
   );
