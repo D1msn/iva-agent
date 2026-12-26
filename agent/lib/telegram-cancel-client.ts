@@ -11,8 +11,8 @@ type FetchResponse = {
 type FetchImpl = (url: string, init: RequestInit) => Promise<FetchResponse>;
 
 /**
- * Calls Iva's Telegram-owned cancel route (нативная ■ и /stop). Both statuses
- * are success: `accepted` — отмена принята, `no_active_turn` — отменять уже нечего
+ * Calls Iva's Telegram-owned cancel route (нативная ■ и /stop). These statuses
+ * are success: `accepted` / `cancelling` — отмена принята, `no_active_turn` — отменять уже нечего
  * (ход финишировал между чтением статуса и запросом).
  */
 export async function requestTelegramCancel({
@@ -48,9 +48,14 @@ export async function requestTelegramCancel({
   const body = (await response.json()) as { ok?: unknown; status?: unknown };
   if (
     body?.ok !== true ||
-    (body.status !== "accepted" && body.status !== "no_active_turn")
+    (body.status !== "accepted" &&
+      body.status !== "cancelling" &&
+      body.status !== "no_active_turn")
   ) {
     throw new Error("Eve cancel route returned an invalid response");
   }
-  return body as { ok: true; status: "accepted" | "no_active_turn" };
+  return body as {
+    ok: true;
+    status: "accepted" | "cancelling" | "no_active_turn";
+  };
 }

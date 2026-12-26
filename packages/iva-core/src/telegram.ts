@@ -244,6 +244,7 @@ export interface TelegramInputRequestMessage {
 export type TelegramChannelEvents = ChannelEventHandlers<TelegramEventContext>;
 
 export interface TelegramChannelConfig {
+  readonly turnBlocked?: (state: TelegramChannelState) => boolean;
   readonly api?: Omit<TelegramApiOptions, "credentials">;
   readonly botUsername?: string;
   readonly credentials?: TelegramChannelCredentials;
@@ -527,6 +528,14 @@ function toMessageResult(body: unknown): TelegramMessageResult {
   };
 }
 
+export class TelegramSendError extends Error {
+  readonly response: TelegramApiResponse;
+  constructor(response: TelegramApiResponse) {
+    super(`Telegram sendMessage failed with HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+    this.response = response;
+  }
+}
+
 export async function sendTelegramMessage(
   input: TelegramApiOptions & { readonly body: TelegramMessageBody; readonly chatId: number | string },
 ): Promise<TelegramMessageResult> {
@@ -537,8 +546,8 @@ export async function sendTelegramMessage(
     method: "sendMessage",
     body: { ...(input.body as unknown as JsonObject), chat_id: input.chatId },
   });
-  if (!response.ok) {
-    throw new Error(`Telegram sendMessage failed with HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+  if (!response.ok || !isObj(response.body) || response.body.ok !== true) {
+    throw new TelegramSendError(response);
   }
   return toMessageResult(response.body);
 }
@@ -888,6 +897,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
     TelegramInstrumentationMetadata
   >({
     kindHint: "telegram",
+    turnBlocked: config.turnBlocked,
     turnPolicy: config.turnPolicy,
     state: initialTelegramState(config.botUsername),
     metadata: (state) => ({

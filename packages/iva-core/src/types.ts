@@ -530,6 +530,7 @@ export interface ChannelDefinition<
   TMetadata = Record<string, unknown>,
 > {
   readonly kindHint?: string;
+  readonly turnBlocked?: (state: TState) => boolean;
   readonly turnPolicy?: TurnPolicy;
   readonly state?: TState;
   readonly metadata?: (state: TState) => TMetadata;

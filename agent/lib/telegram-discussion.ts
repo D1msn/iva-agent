@@ -39,6 +39,7 @@ type Topic = { id: number; text: string };
 type Discussion = {
   fence: number;
   paused: boolean;
+  resumeId?: number;
   ownerId?: number;
   recent?: Topic[];
 };
@@ -66,6 +67,7 @@ function read(key: string): Discussion {
     return {
       fence: value.fence,
       paused: value.paused,
+      ...(isSafeInteger(value.resumeId) ? { resumeId: value.resumeId } : {}),
       ...(isSafeInteger(value.ownerId)
         ? { ownerId: value.ownerId }
         : validItem(value.topic)
@@ -111,17 +113,12 @@ export function discussionPaused(key: string) {
   return read(key).paused;
 }
 
-export function blockedByDiscussion(
-  key: string | null,
-  messageId: unknown,
-  peer = false,
-) {
+export function blockedByDiscussion(key: string | null, messageId: unknown) {
   if (!key) return false;
   const state = read(key);
   const id = Number(messageId);
   return (
     state.paused ||
-    (peer && state.ownerId !== undefined && id < state.ownerId) ||
     (state.fence > 0 && (!Number.isSafeInteger(id) || id <= state.fence))
   );
 }
@@ -131,7 +128,6 @@ export function staleGroupMessage(message: Raw | undefined) {
   return blockedByDiscussion(
     discussionKey(message.chat.id, message.message_thread_id),
     message.message_id,
-    isRecord(message.from) && message.from.is_bot === true,
   );
 }
 
@@ -207,12 +203,7 @@ export function discussionSignal(message: Raw, team: readonly BotIdentity[]) {
     /^я (?:же )?сказал (?:с?топ разговоры?)(?: все)?$/u.test(phrase)
   )
     return "stop";
-  if (
-    /^(?:продолжаем|продолжайте|возобновляем|возобновите)(?: обсуждение| разговор)?$/u.test(
-      phrase,
-    )
-  )
-    return "resume";
+  if (phrase === "продолжаем обсуждение") return "resume";
   return null;
 }
 
@@ -226,22 +217,24 @@ export async function controlDiscussion(
   const key = discussionKey(message.chat.id, message.message_thread_id);
   const id = message.message_id;
   if (!key || !isSafeInteger(id) || id <= 0) return false;
-  // A resume may arrive before another token's older stop. Advance the
-  // watermark even when that second poll loop has not observed the stop yet.
-
-  const changed = change(key, (state) =>
-    id <= state.fence
-      ? null
-      : {
-          fence: id,
-          paused: signal === "stop",
-          // The second poll loop may already have seen a newer owner instruction.
-          ...(state.ownerId && state.ownerId > id
-            ? { ownerId: state.ownerId }
-            : {}),
-        },
-  );
-  if (changed && signal === "stop") {
+  // Remember out-of-order resumes separately: until we see an actual stop,
+  // neither accepted work nor a question anchor belongs to a new epoch.
+  let pause = false;
+  const changed = change(key, (state) => {
+    if (id <= state.fence) return null;
+    if (signal === "resume" && !state.paused)
+      return id > (state.resumeId ?? 0) ? { ...state, resumeId: id } : null;
+    const fence = Math.max(id, state.resumeId ?? 0);
+    pause = signal === "stop" && fence === id;
+    return {
+      fence,
+      paused: pause,
+      ...(state.ownerId && state.ownerId > fence
+        ? { ownerId: state.ownerId }
+        : {}),
+    };
+  });
+  if (changed && pause) {
     // Pin the pair before any await. The other bot may already see a resume.
     const active = listChatStatuses().filter(
       ({ chatKey, status }) =>
@@ -319,8 +312,9 @@ export function peerDiscussion(
 ) {
   const normalized = text
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
+    .trim()
+    .replace(/\s+/gu, " ")
+    .replace(/[.!…]+$/u, "");
   if (
     discussion &&
     /^(?:да|ок|ok|согласен|согласна|поддерживаю|понял|поняла|спасибо|взаимно|принято|agreed|thanks|thank you)$/u.test(
@@ -336,7 +330,7 @@ export function peerDiscussion(
       !Number.isSafeInteger(id) ||
       state.paused ||
       id <= state.fence ||
-      id < (state.ownerId ?? 0)
+      (discussion && id < (state.ownerId ?? 0))
     )
       return null;
     if (

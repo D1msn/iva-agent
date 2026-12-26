@@ -219,6 +219,7 @@ export function telegramCommand(message: Raw) {
   const entities = visibleEntities(source.entities);
   if (
     entities !== undefined &&
+    !(Array.isArray(source.entities) && source.entities.length === 0) &&
     !(
       Array.isArray(entities) &&
       entities.some(

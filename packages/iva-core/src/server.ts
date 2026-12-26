@@ -55,7 +55,7 @@ import { createMcpConnectionClient } from "./mcp-client.ts";
 import { SessionManager, type PendingInputRequest, type StoredSessionRecord } from "./sessions.ts";
 import { ToolBroker } from "./tool-broker.ts";
 import { TelegramTopics, topicKey, topicRule, type PublicPost } from "./telegram-topic.ts";
-import { resolveTelegramInputResponses } from "./telegram.ts";
+import { resolveTelegramInputResponses, telegramContinuationToken } from "./telegram.ts";
 import { defaultTurnStepPolicy, legacyTurnStepPolicy, sanitizeTurnStepPolicy } from "./step-ceiling.ts";
 import {
   applyPendingBackgroundCheckpoint,
@@ -1186,6 +1186,17 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     return text.length > 0 ? { requestId: pending.requestId, text } : null;
   };
 
+  const checkFence = (record: StoredSessionRecord, controller: AbortController) => {
+    if (!controller.signal.aborted && publicKey(record)) {
+      try {
+        if (app.channels.get("telegram")?.turnBlocked?.(record.channelState)) controller.abort();
+      } catch (error) {
+        controller.abort(error); // unreadable fence is not permission to run
+      }
+    }
+    controller.signal.throwIfAborted();
+  };
+
   const runSessionTurn = async (
     record: StoredSessionRecord,
     requests: readonly SessionTurnQueueItem[],
@@ -1224,7 +1235,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       );
     } finally {
       if (brokerToken) broker.revokeGrant(brokerToken);
-      if (publicKey(record)) await deliveries.get(record.id);
+      if (publicKey(record) || record.channelState.peerAssignmentIds) await deliveries.get(record.id);
       sessions.endTurn(record.id, turnId);
       if (first.inputBatchId !== undefined) finishInputContinuation(record, first.inputBatchId);
     }
@@ -1241,6 +1252,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     const first = requests[0];
     if (!first) throw new Error("session turn batch is empty");
     const continuation = first.continuation;
+    const check = () => checkFence(record, abortController);
 
     const hookCtx: HookContext = {
       session: { id: record.id, turn: { id: turnId }, auth: record.auth ?? undefined },
@@ -1304,10 +1316,12 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         if (request.pendingTurnId) {
           pendingTurnIds.push(request.pendingTurnId);
           recordPendingTurnMapping(request.pendingTurnId, turnId);
-          sessions.removePendingTurn(record, request.pendingTurnId);
+          sessions.removePendingTurn(request.record, request.pendingTurnId);
+          if (request.record !== record) sessions.save(request.record);
         }
       }
 
+      check();
       const startEvent: MessageStreamEvent = {
         type: "turn.started",
         timestamp: new Date().toISOString(),
@@ -1323,6 +1337,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       // The turn goes on once the previous turn's events and its own turn.started were handled.
       await deliveries.get(record.id);
 
+      check();
       // Resolve dynamic skills on turn.started
       const skills = new Map(app.staticSkills);
       for (const dyn of app.dynamicSkills) {
@@ -1356,6 +1371,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       const systemPrompt = instructionParts.join("\n\n");
 
       const grant = broker.issueGrant({
+        ...(publicKey(record) ? { checkFence: check } : {}),
         sessionId: record.id,
         turnId,
         auth: record.auth,
@@ -1416,6 +1432,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       );
 
       const firstStep = key ? await resolveModelForSession(turnId, 0, hookCtx) : undefined;
+      check();
       const publicHistory = key && firstStep ? await topics.history(key,
         record.channelState.currentPostIds as number[] ?? [], firstStep,
         Math.ceil(systemPrompt.length / 4) + estimateTokens(record.messages), abortController.signal) : undefined;
@@ -1621,6 +1638,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   };
 
   const sessionQueues = new Map<string, SessionQueueState>();
+  const queueKey = (rec: StoredSessionRecord) => publicKey(rec) ?? rec.id;
   const streamClosers = new Map<string, Set<() => void>>();
   const closeSessionStreams = (sessionId: string): void => {
     const closers = streamClosers.get(sessionId);
@@ -1629,7 +1647,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   };
 
   const canCoalesceSessionTurn = (item: SessionQueueItem): item is SessionTurnQueueItem =>
-    item.kind === "turn" && item.userMessage !== null && !item.continuation && !publicKey(item.record);
+    item.kind === "turn" && item.userMessage !== null && !item.continuation && !publicKey(item.record) &&
+    !(item.opts.state as Record<string, unknown> | undefined)?.peerAssignmentIds;
 
   const estimateQueueItemTokens = (item: SessionTurnQueueItem): number => {
     if (item.userMessage === null) return 0;
@@ -1706,6 +1725,15 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     pumpSessionQueue(sessionId);
   };
 
+  // A question can appear *after* normal work has been accepted. Keep that
+  // work durable on its original record until its own turn actually starts.
+  const topicWorker = (token: string, state: Record<string, unknown>, auth: SessionAuthContext | null) => {
+    const worker = sessions.resolveByToken(token);
+    return worker && !hasUnfinishedPendingInput(worker) ? worker : sessions.create({
+      channelKind: "channel:telegram", auth, channelState: state, continuationToken: token,
+    });
+  };
+
   const runQueuedSessionTurnBatch = async (
     batch: readonly SessionTurnQueueItem[],
   ): Promise<void> => {
@@ -1725,13 +1753,23 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       deliverEvent(record, { type: "session.completed", timestamp: new Date().toISOString(), data }, hookCtx, "");
       return;
     }
+    if (publicKey(record) && !first.continuation && hasUnfinishedPendingInput(record)) {
+      const state = (first.opts.state ?? record.channelState) as Record<string, unknown>;
+      const token = telegramContinuationToken({
+        chatId: String(state.chatId), messageThreadId: typeof state.messageThreadId === "number" ? state.messageThreadId : undefined,
+      });
+      const worker = topicWorker(typeof state.botId === "string" ? `bot:${state.botId}:${token}` : token,
+        state, normalizeSessionAuth(first.opts.auth));
+      await runSessionTurn(worker, batch);
+      return;
+    }
     await runSessionTurn(record, batch);
   };
 
   function pumpSessionQueue(sessionId: string): void {
     const queue = sessionQueues.get(sessionId);
     if (!queue || queue.active) return;
-    const rec = sessions.get(sessionId);
+    const rec = sessionId.startsWith("telegram-public:") ? null : sessions.get(sessionId);
     if (rec && hasUnfinishedPendingInput(rec)) {
       // Never start normal queued user messages while an ask_question input is open:
       // doing so places a user message between assistant(tool-call) and tool(tool-result).
@@ -1772,7 +1810,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       return;
     }
     const turns = batch.filter((item): item is SessionTurnQueueItem => item.kind === "turn");
-    const isContinuationBatch = turns[0]?.continuation === true;
+    const isContinuationBatch = turns[0]?.continuation === true && !publicKey(turns[0].record);
     void runQueuedSessionTurnBatch(turns)
       .catch((err: unknown) => {
         console.error(`[iva-core] background turn failed for ${sessionId}:`, err);
@@ -1820,7 +1858,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   const enqueueSessionTurnItems = (items: readonly SessionTurnQueueItem[]): void => {
     const first = items[0];
     if (!first) return;
-    const sessionId = first.record.id;
+    const sessionId = queueKey(first.record);
     let queue = sessionQueues.get(sessionId);
     if (!queue) {
       queue = createSessionQueueState();
@@ -1869,7 +1907,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     if (opts.turnPolicy === undefined || opts.turnPolicy === "cancel" || opts.turnPolicy === "steer") {
       sessions.cancelTurn(record.id);
     }
-    if (!hasUnfinishedPendingInput(record)) {
+    if (!hasUnfinishedPendingInput(record) || publicKey(record)) {
       scheduleSessionTurn(record, userMessage, opts, pending?.id);
     }
     return pending?.id;
@@ -1877,7 +1915,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
   const resumePendingTurns = (): void => {
     for (const record of sessions.listPendingSessions()) {
-      if (hasUnfinishedPendingInput(record)) continue;
+      if (hasUnfinishedPendingInput(record) && !publicKey(record)) continue;
       const pending = [...(record.pendingTurns ?? [])];
       if (pending.length === 0) continue;
       console.log(
@@ -1933,7 +1971,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     const existing = sessions.get(sessionId);
     if (!existing || existing.channelKind === "telegram-public") return Promise.resolve({ status: "no_active_session" });
 
-    return enqueueSessionCompactOp(sessionId, async (): Promise<CompactSessionResult> => {
+    return enqueueSessionCompactOp(queueKey(existing), async (): Promise<CompactSessionResult> => {
       const record = sessions.get(sessionId);
       if (!record || record.status === "reset") {
         return { status: "no_active_session" };
@@ -2095,6 +2133,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         const messagesAtStart = [...record.messages];
         let compacted;
         try {
+          checkFence(record, compactAbort);
           compacted = await compactMessages({
             messages: messagesAtStart,
             model: stepModel.compactionModel ?? stepModel.model,
@@ -2228,11 +2267,10 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         const state = opts?.state as Record<string, unknown> | undefined;
         const key = channelName === "telegram" ? topicKey(state) : undefined;
         if (key) topics.append(key, opts?.publicPosts ?? []);
-        const existing = sessions.resolveByToken(token);
         // A parked question keeps its own aliases and private scratch; an
         // unrelated turn must neither consume it nor block the group queue.
         const rec =
-          (key && existing?.pendingInputs?.length ? null : existing) ??
+          (key && state ? topicWorker(token, state, normalizedAuth) : sessions.resolveByToken(token)) ??
           sessions.create({
             channelKind: `channel:${channelName}`,
             auth: normalizedAuth,

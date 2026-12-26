@@ -637,6 +637,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
       return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
     }
 
+    grant.checkFence?.();
     const stepModel = await resolveStepModel(stepIndex);
     if (grant.abortController.signal.aborted) {
       return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
@@ -716,6 +717,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
       const messagesBeforeCompaction = [...messages];
       let compacted: CompactionResult | null = null;
       try {
+        grant.checkFence?.();
         compacted = await compactMessages({
           messages,
           model: stepModel.compactionModel ?? stepModel.model,
@@ -855,6 +857,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
             onProgress,
           },
           async () => {
+            grant.checkFence?.();
             const stream = streamText({
               model: stepModel.model,
               system: input.systemPrompt,

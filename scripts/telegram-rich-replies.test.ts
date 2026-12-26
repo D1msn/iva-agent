@@ -254,7 +254,12 @@ void test("тихий режим сохраняется на rich, HTML и plain
       const result = await fallback.tg.post(body);
       if (first) {
         first = false;
-        throw new Error("HTML rejected");
+        const { TelegramSendError } = await import("eve/channels/telegram");
+        throw new TelegramSendError({
+          ok: false,
+          status: 400,
+          body: { ok: false, description: "HTML rejected" },
+        });
       }
       return result;
     },
@@ -279,10 +284,7 @@ void test("канал отдаёт режим в транспорт: при auto
   const channel = (await loadChannel()).default;
   const adapter = (channel as unknown as { adapter: WiringAdapter }).adapter;
   const [{ ContextContainer, contextStorage }, { SessionKey }] =
-    await Promise.all([
-      import("eve/core/context"),
-      import("eve/core/context"),
-    ]);
+    await Promise.all([import("eve/core/context"), import("eve/core/context")]);
 
   const chatId = "77";
   const sessionId = "rich-replies-wiring";
@@ -471,6 +473,33 @@ void test("провод: кнопка с data в 75 байт уходит одн
   assert.ok(Buffer.byteLength(data) <= 64, data);
   assert.ok(LONG_DATA.startsWith(data));
   assert.match(markdown, />Закрыть<\/tg-button> — закрою оба\./u);
+});
+
+void test("lost acknowledgement stops delivery without sending a second rendering", async () => {
+  const { outboxTransport } = await loadChannel();
+  for (const text of ["first", TABLE]) {
+    const { tg, calls } = telegramDouble();
+    const result = await sendThroughOutbox(
+      text,
+      outboxTransport(
+        {
+          ...tg,
+          post: async (body) => {
+            await tg.post(body);
+            throw new Error("lost ack");
+          },
+          request: async (method, body) => {
+            await tg.request(method, body);
+            throw new Error("lost ack");
+          },
+        },
+        "auto",
+      ),
+    );
+    assert.equal(result.ok, false);
+    assert.equal(result.fellBack, false);
+    assert.equal(calls.length, 1);
+  }
 });
 
 void test("отказ Telegram по кнопкам: причина и fellBack доходят до результата шва", async (t) => {

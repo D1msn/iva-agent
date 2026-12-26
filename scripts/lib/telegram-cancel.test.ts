@@ -72,6 +72,18 @@ test("cancel client omits an absent turn guard and accepts no_active_turn", asyn
   assert.deepEqual(JSON.parse(requestBody), { sessionId: "session-1" });
 });
 
+test("Core acknowledges an in-progress cancellation", async () => {
+  const result = await requestTelegramCancel({
+    url: "http://local/cancel",
+    secret: "secret",
+    sessionId: "s",
+    turnId: "t",
+    fetchImpl: async () =>
+      Response.json({ ok: true, status: "cancelling", turnId: "t" }),
+  });
+  assert.equal(result.status, "cancelling");
+});
+
 test("cancel client rejects HTTP and malformed success responses", async () => {
   await assert.rejects(
     requestTelegramCancel({

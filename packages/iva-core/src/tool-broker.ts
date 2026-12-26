@@ -96,6 +96,7 @@ export type ToolExecutor = (ctx: ToolExecutionContext) => Promise<unknown>;
 type BrokerTodoItem = { id: string; text: string; status: string };
 
 export interface TurnBrokerGrant {
+  readonly checkFence?: () => void;
   readonly token: string;
   readonly sessionId: string;
   readonly turnId: string;
@@ -738,6 +739,7 @@ export class ToolBroker {
     try {
       // IVA-CHECKS-1218: owner guard before the tool runs; a refusal is the tool result.
       const refused = await runToolCallGuard({ toolName, input: rawArgs });
+      grant.checkFence?.();
       if (refused !== null) {
         threw = true;
         output = { error: refused };
@@ -993,6 +995,10 @@ export class ToolBroker {
       },
       channel: { kind: grant.channelKind },
     };
+    const invoke = () => {
+      grant.checkFence?.();
+      return Promise.resolve(tool.execute(validated, ctx));
+    };
     if (this.toolExecutor) {
       return this.toolExecutor({
         toolName,
@@ -1001,10 +1007,10 @@ export class ToolBroker {
         grant,
         callId,
         ctx,
-        invoke: () => Promise.resolve(tool.execute(validated, ctx)),
+        invoke,
       });
     }
-    return tool.execute(validated, ctx);
+    return invoke();
   }
 
   private invokeMcpTarget(
@@ -1017,12 +1023,14 @@ export class ToolBroker {
     const invoke = (
       targetTool: string = mcpTarget.remoteTool,
       targetArgs: Record<string, unknown> = args,
-    ) =>
-      mcpTarget.server.callTool(
+    ) => {
+      grant.checkFence?.();
+      return mcpTarget.server.callTool(
         targetTool,
         targetArgs,
         grant.abortController.signal,
       );
+    };
     if (this.mcpToolExecutor) {
       return this.mcpToolExecutor({
         connectionName: mcpTarget.server.name,

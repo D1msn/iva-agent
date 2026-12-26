@@ -7,8 +7,6 @@ import {
   groupIngress,
   publicText,
 } from "../lib/telegram-discussion.ts";
-import { localCancelUrl } from "../lib/telegram-cancel-route.ts";
-import { requestTelegramCancel } from "../lib/telegram-cancel-client.ts";
 import { foreignButton } from "../../packages/telegram-bots/address.ts";
 import {
   noteHelperReply,
@@ -18,6 +16,7 @@ import {
 import { randomInt, randomUUID } from "node:crypto";
 import {
   telegramChannel,
+  TelegramSendError,
   type TelegramApiOptions,
   type TelegramChannel,
   type TelegramChannelState,
@@ -156,6 +155,15 @@ import {
 // Токен (TELEGRAM_BOT_TOKEN) и секрет вебхука (TELEGRAM_WEBHOOK_SECRET_TOKEN)
 // читаются из окружения автоматически.
 
+// Only an explicit Bot API rejection can authorize a different rendering.
+const refused = (status: number, body: unknown) =>
+  status >= 400 && status < 500 && isRecord(body) && body.ok === false;
+const uncertain: OutboxAck = {
+  ok: false,
+  retryPlain: false,
+  stop: true,
+  error: "Telegram delivery unconfirmed",
+};
 const restricted: OutboxAck = {
   ok: false,
   retryPlain: false,
@@ -169,13 +177,6 @@ function stopped(state: TelegramChannelState) {
   return blockedByDiscussion(
     discussionKey(state.chatId, state.messageThreadId),
     state.triggeringMessageId,
-    !!state.triggeringUserId &&
-      state.chatType !== "private" &&
-      isConfiguredPeerBot(
-        state.triggeringUserId,
-        null,
-        liveTelegramEnv(process.env),
-      ) !== null,
   );
 }
 
@@ -257,12 +258,12 @@ export function outboxTransport(
         return { ok: true };
       } catch (err) {
         if (accessRestricted(err)) return restricted;
-        console.error(
-          "[telegram] HTML отвергнут, шлю plain:",
-          err,
-          "| HTML:",
-          html.slice(0, 300),
-        );
+        if (
+          !(err instanceof TelegramSendError) ||
+          err.response.status !== 400 ||
+          !refused(err.response.status, err.response.body)
+        )
+          return uncertain;
         return { ok: false, error: String(err), retryPlain: true };
       }
     },
@@ -277,12 +278,12 @@ export function outboxTransport(
       } catch (e2) {
         if (accessRestricted(e2)) return restricted;
         console.error("[telegram] plain-фолбэк тоже упал:", e2);
-        return { ok: false, error: String(e2), retryPlain: false };
+        return uncertain;
       }
     },
   };
   // Rich message (sendRichMessage, Bot API 10.1): таблицы/таск-листы/<details>/формулы/
-  // кнопки рендерятся нативно — HTML-путь так не умеет. Любая ошибка (старый Bot API,
+  // кнопки рендерятся нативно — HTML-путь так не умеет. Явный отказ (старый Bot API,
   // парс, лимит 32768, RICH_MESSAGE_*) уводит шов в HTML-путь, то есть в поведение до
   // rich. request() = raw Bot API call, транспорт JSON, поэтому rich_message шлём объектом.
   const sendRich = async (markdown: string): Promise<OutboxAck> => {
@@ -306,6 +307,7 @@ export function outboxTransport(
         )
       )
         return restricted;
+      if (!refused(res.status, res.body)) return uncertain;
       console.error(
         "[telegram] sendRichMessage отвергнут, фолбэк HTML:",
         res.status,
@@ -320,8 +322,7 @@ export function outboxTransport(
       };
     } catch (err) {
       if (accessRestricted(err)) return restricted;
-      console.error("[telegram] sendRichMessage упал, фолбэк HTML:", err);
-      return { ok: false, error: String(err), retryPlain: false };
+      return uncertain;
     }
   };
   // TELEGRAM_RICH_REPLIES=never держит таблицы и прочее на HTML-пути, но кнопка живёт
@@ -477,6 +478,7 @@ async function sendWidget(
       description?: unknown;
     } | null;
     if (accessRestricted(body?.description)) return restricted;
+    if (!refused(res.status, body)) return uncertain;
     const reason =
       typeof body?.description === "string" ? `: ${body.description}` : "";
     console.error(
@@ -489,13 +491,8 @@ async function sendWidget(
       error: `sendWidget ${res.status}${reason}`,
       retryPlain: false,
     };
-  } catch (err) {
-    const text = (err instanceof Error ? err.message : String(err)).replaceAll(
-      token,
-      "***",
-    );
-    console.error("[telegram] sendWidget упал, шлю подпись:", text);
-    return { ok: false, error: `sendWidget: ${text}`, retryPlain: false };
+  } catch {
+    return uncertain;
   }
 }
 
@@ -724,6 +721,7 @@ export function createTelegramChannel(
         isConfiguredPeerBot(state.chatId, bot?.botId, getEnv()) !== null));
 
   const telegram = telegramChannel({
+    turnBlocked: stopped,
     botUsername: getEnv().TELEGRAM_BOT_USERNAME,
     // Картинку/файл НЕ суём в запрос к модели (это и ломалось: octet-stream → reject, потом
     // инлайн → Bad Request от провайдера, плюс привязка к конкретному vision-API). "disabled" →
@@ -843,21 +841,8 @@ export function createTelegramChannel(
               onWorkingStatusError: (error) =>
                 console.error("[telegram] turn claim failed:", error),
             });
-            // Stop can win after Channel acceptance but before run-status has
-            // a cancellable pair. Cancel this exact late turn, never a successor.
-            if (stopped(channel.state)) {
-              const secret = getEnv().TELEGRAM_WEBHOOK_SECRET_TOKEN;
-              if (secret)
-                void requestTelegramCancel({
-                  url: localCancelUrl(getEnv()),
-                  secret,
-                  sessionId: ctx.session.id,
-                  turnId: data.turnId,
-                }).catch(() =>
-                  console.error("[telegram] late group cancellation failed"),
-                );
-              return;
-            }
+            // Core also checks this fence synchronously at each execution boundary.
+            if (stopped(channel.state)) return;
             telegramDraftTurn(
               tg,
               ctx.session.id,

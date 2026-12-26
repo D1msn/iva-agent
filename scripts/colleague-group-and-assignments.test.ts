@@ -2021,6 +2021,8 @@ test("discussion controls: direct owner only, whole phrases, never a quote, code
   ])
     assert.equal(signal(text), "stop", text);
   for (const text of [
+    "Продолжаем",
+    "Продолжайте",
     "стоп?",
     "не стоп",
     "не останавливайтесь",
@@ -2064,6 +2066,12 @@ test("discussion controls: direct owner only, whole phrases, never a quote, code
     message_thread_id: 1234,
   });
   await controlDiscussion(another(20, "/resume"), [ivaBot, criticBot]);
+  assert.equal(staleGroupMessage(another(18, "old")), false);
+  assert.equal(signal("/stop", { entities: [] }), "stop");
+  assert.equal(
+    signal("/stop", { entities: [{ type: "code", offset: 0, length: 5 }] }),
+    null,
+  );
   await controlDiscussion(another(19, "/stop"), [ivaBot, criticBot]);
   assert.equal(staleGroupMessage(another(21, "fresh")), false);
   assert.equal(staleGroupMessage(another(18, "old")), true);
@@ -2312,6 +2320,16 @@ test("peer topic: no private history or new authority, ignore empty back-and-for
   assert.match(h.sentTurns.at(-1)!.context!.join("\n"), /turn_role: executor/u);
   for (let id = 17; id < 35; id++) await post(id, `Новый критерий ${id}`);
   assert.equal(h.sentTurns.length, initial + 20);
+  for (const [i, text] of ["x > 10", "x < 10", "+5", "-5", "-5!"].entries())
+    await post(35 + i, text);
+  assert.equal(h.sentTurns.length, initial + 24);
+  await post(43, "@critic_bot test", {
+    ...topicMessage(43, "@critic_bot test"),
+    message_thread_id: 125,
+  });
+  await post(42, "@iva_main_bot Важное уточнение");
+  assert.match(h.sentTurns.at(-1)!.context!.join("\n"), /turn_role: executor/u);
+  assert.equal(h.sentTurns.length, initial + 26);
 });
 
 test("first mention: missing/empty metadata and exact entity; never recover a quoted handle", async () => {
@@ -2398,6 +2416,7 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
   const probe = {
     calls: [] as string[],
     summaries: [] as string[],
+    pause: undefined as Promise<void> | undefined,
     answer: "<!-- iva:none -->",
   };
   Object.assign(globalThis, { __topicProbe: probe });
@@ -2421,11 +2440,12 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
         },
         doStream:async({prompt})=>{
           probe.calls.push(JSON.stringify({prompt,bot:ctx.session.auth.current.attributes.bot_id,principal:ctx.session.auth.current.principalType}));
-          const parts = probe.answer.startsWith('ASK') ? [
-            {type:'tool-call',toolName:'ask_question',toolCallId:'q1',input:JSON.stringify({prompt:'PICK_FORMAT',...(probe.answer==='ASK_OPT'?{options:[{id:'one',label:'One'},{id:'two',label:'Two'}]}:{})})},
+          const answer=probe.answer; await probe.pause;
+          const parts = answer.startsWith('ASK') ? [
+            {type:'tool-call',toolName:'ask_question',toolCallId:'q1',input:JSON.stringify({prompt:'PICK_FORMAT',...(answer==='ASK_OPT'?{options:[{id:'one',label:'One'},{id:'two',label:'Two'}]}:{})})},
             {type:'finish',finishReason:{unified:'tool-calls',raw:'tool_calls'},usage}
           ] : [
-            {type:'text-start',id:'1'},{type:'text-delta',id:'1',delta:probe.answer},{type:'text-end',id:'1'},
+            {type:'text-start',id:'1'},{type:'text-delta',id:'1',delta:answer},{type:'text-end',id:'1'},
             {type:'finish',finishReason:done,usage}
           ];
           return {stream:convertArrayToReadableStream(parts)};
@@ -2471,6 +2491,28 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
       from: { id: Number(bot), is_bot: true },
     },
   });
+  const accept = async (message: Record<string, unknown>, bot = IVA_BOT_ID) => {
+    const response = await fetch(
+      `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+          [TELEGRAM_BOT_ID_HEADER]: bot,
+        },
+        body: JSON.stringify(
+          addTelegramQueueReceipt({ update_id: ++seq, message }),
+        ),
+      },
+    );
+    assert.equal(response.status, 204);
+    assert.equal(
+      response.headers.get("x-iva-telegram-acceptance"),
+      "turn",
+      String(message.text).slice(0, 20),
+    );
+  };
   const send = async (
     id: number,
     text: string,
@@ -2494,26 +2536,7 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
     const before = probe.calls.length;
     postedId = id;
     probe.answer = answer;
-    const response = await fetch(
-      `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
-          [TELEGRAM_BOT_ID_HEADER]: bot,
-        },
-        body: JSON.stringify(
-          addTelegramQueueReceipt({ update_id: ++seq, message }),
-        ),
-      },
-    );
-    assert.equal(response.status, 204);
-    assert.equal(
-      response.headers.get("x-iva-telegram-acceptance"),
-      "turn",
-      text.slice(0, 20),
-    );
+    await accept(message, bot);
     for (let i = 0; i < 500; i++) {
       const rec = worker
         ? core.sessions.get(worker)
@@ -2590,6 +2613,12 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
     const parked = core.sessions.resolveByToken("-100991::19")!;
     assert.ok(parked.pendingInputs?.length);
     await send(20, "@critic_bot REDIRECTED", IVA_BOT_ID, reply(19));
+    const { controlDiscussion: resume } =
+      await import("#lib/telegram-discussion.ts");
+    await resume(
+      { chat, from: liveGroup.from, message_id: 20, text: "/resume" },
+      [ivaBot, criticBot],
+    );
     assert.equal(parked.pendingInputs?.[0].response, undefined);
     const resumed = await send(
       21,
@@ -2697,6 +2726,91 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
     assert.equal(pub.auth, null);
     assert.equal(pub.turnSeq, 0);
     assert.equal(pub.events.length, 0);
+
+    const until = async (ready: () => boolean) => {
+      for (let i = 0; i < 500 && !ready(); i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.ok(ready());
+    };
+    const post = (message_id: number, text: string, extra: object = {}) =>
+      accept({
+        chat,
+        from: liveGroup.from,
+        date: 1700000000,
+        message_id,
+        text,
+        ...extra,
+      });
+    const workerNow = () => core.sessions.resolveByToken("-100991::")!;
+    const block = async (id: number, answer: string) => {
+      let release!: () => void;
+      probe.pause = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const before = probe.calls.length;
+      probe.answer = answer;
+      await post(id, "BUSY");
+      await until(() => probe.calls.length > before);
+      probe.answer = "<!-- iva:none -->";
+      await post(id + 1, "OTHER_REPLY", reply(11));
+      assert.equal(workerNow().pendingTurns?.length, 1);
+      return release;
+    };
+    postedId = 51;
+    const unblock = await block(50, "ASK");
+    const question = workerNow();
+    unblock();
+    await until(() => !question.pendingTurns && workerNow().status === "idle");
+    assert.ok(question.pendingInputs?.length);
+    assert.match(probe.calls.at(-1)!, /OTHER_REPLY/u);
+    await send(53, "ANSWER_TO_52", IVA_BOT_ID, reply(52), "OK", question.id);
+    assert.equal(question.pendingInputs, undefined);
+    assert.match(probe.calls.at(-1)!, /tool-result/u);
+
+    const release = await block(60, "IGNORED");
+    const queued = structuredClone(workerNow().pendingTurns);
+    const before = probe.calls.length;
+    await control(62, "/stop"); // no real cancel: the fence alone must suffice
+    release();
+    await until(
+      () => workerNow().status === "idle" && !workerNow().pendingTurns,
+    );
+    assert.equal(probe.calls.length, before);
+    workerNow().pendingTurns = queued;
+    core.sessions.save(workerNow());
+    await core.close();
+    core = await open();
+    await until(
+      () => workerNow().status === "idle" && !workerNow().pendingTurns,
+    );
+    assert.equal(probe.calls.length, before);
+    await control(63, "/resume");
+    await send(64, "FRESH");
+    assert.equal(probe.calls.length, before + 1);
+
+    const peerDM = (id: number) =>
+      post(id, `DM_${id}`, {
+        chat: { id: Number(CRITIC_BOT_ID), type: "private" },
+        from: { id: Number(CRITIC_BOT_ID), is_bot: true },
+      });
+    const prior = await listColleagueAssignments();
+    let releaseDM!: () => void;
+    probe.pause = new Promise<void>((resolve) => {
+      releaseDM = resolve;
+    });
+    probe.answer = "RESULT";
+    await peerDM(9001);
+    await peerDM(9002);
+    await peerDM(9003);
+    releaseDM();
+    const dm = core.sessions.resolveByToken(`${CRITIC_BOT_ID}::`)!;
+    await until(() => dm.status === "idle" && !dm.pendingTurns);
+    const assigned = await listColleagueAssignments();
+    assert.equal(assigned.length, prior.length + 3);
+    assert.equal(
+      assigned.filter((a) => a.replyDelivery === "delivered").length,
+      prior.filter((a) => a.replyDelivery === "delivered").length + 3,
+    );
   } finally {
     await core.close();
     Reflect.deleteProperty(globalThis, "__topicProbe");
