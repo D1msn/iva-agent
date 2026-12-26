@@ -144,6 +144,8 @@ export interface TelegramChannelState extends TelegramHitlState {
   conversationId: string | null;
   messageThreadId: number | null;
   triggeringUserId?: string | null;
+  // Immutable origin, unlike conversationId which follows replies and rekeys.
+  triggeringMessageId?: string;
   pendingAuthMessageIds?: Record<string, string>;
 }
 
@@ -932,6 +934,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                   : (msg.replyToMessage?.messageId ?? msg.messageId),
               messageThreadId: msg.messageThreadId ?? null,
               triggeringUserId: msg.from?.id ?? null,
+              ...(msg.chat.type === "private" ? {} : { triggeringMessageId: msg.messageId }),
             };
             const tg = buildHandle(config, state);
             const dispatch = async () => {

@@ -112,7 +112,8 @@ export function noticeSender(
   outbound: OutboundTextContext = { path: "notice", mode: "plain" },
 ): NoticeSend {
   return Object.assign(
-    async (text: string) => send(redactNotice(await transformOutboundText(text, outbound))),
+    async (text: string) =>
+      send(redactNotice(await transformOutboundText(text, outbound))),
     {
       gated: "outbound" as const,
     },
@@ -128,21 +129,26 @@ async function sendRichFirst(
   transport: OutboxTransport,
   alwaysRich: boolean,
   result: OutboxResult,
-): Promise<boolean> {
+): Promise<"sent" | "stop" | "fallback"> {
   if (!transport.sendRich || !(alwaysRich || needsRichMessage(text)))
-    return false;
+    return "fallback";
   const rich = await transport.sendRich(
     shortenButtonsData(withButtonTypes(text)),
   );
   if (rich.ok) {
     result.delivered = 1;
-    return true;
+    return "sent";
+  }
+  if (rich.stop) {
+    if (result.ok) result.error = rich.error;
+    result.ok = false;
+    return "stop";
   }
   if (hasRichButtons(text)) {
     result.fellBack = true;
     result.error = `buttons dropped: ${rich.error}`;
   }
-  return false;
+  return "fallback";
 }
 
 // Один текстовый кусок ответа: rich-путь, затем HTML-чанки с plain-повтором. true —
@@ -154,7 +160,8 @@ async function deliverText(
   alwaysRich: boolean,
   result: OutboxResult,
 ): Promise<boolean> {
-  if (await sendRichFirst(text, transport, alwaysRich, result)) return false;
+  const rich = await sendRichFirst(text, transport, alwaysRich, result);
+  if (rich !== "fallback") return rich === "stop";
 
   // Первую ошибку запоминаем, ok=false — этого хватает вызывающим (cron выходит
   // ненулевым кодом, канал не засчитывает латентность).

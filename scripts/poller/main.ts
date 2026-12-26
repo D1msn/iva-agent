@@ -5,6 +5,7 @@ import { real } from "../lib/version-layout.ts";
 import { createHelperOutcomeScan } from "./helper-outcomes.ts";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { groupIngress, preemptGroupStop } from "#lib/telegram-discussion.ts";
 import { isColleaguesEnabled, parseColleaguesConfig } from "#lib/colleagues.ts";
 import { readSettings } from "#lib/settings.ts";
 
@@ -236,10 +237,26 @@ export async function processTelegramUpdate(
     logImpl?: (...args: unknown[]) => void;
   } = {},
 ): Promise<{ offset: number; ingressBlocked: boolean }> {
-  const controlResult = await handleControlSafely(update, {
-    handleControlImpl,
-    logImpl,
-  });
+  // Both polling loops enter here. A disk failure must retain the update,
+  // not fall through to a model or the ordinary control retry/release policy.
+  let consumed = false;
+  try {
+    if (update.message && !update.callback_query && update.update_id >= 0)
+      consumed = await groupIngress(update.message);
+  } catch (error) {
+    logImpl(
+      "group ingress failed; retaining update",
+      update.update_id,
+      errorMessage(error),
+    );
+    return { offset, ingressBlocked: true };
+  }
+  const controlResult =
+    consumed ||
+    (await handleControlSafely(update, {
+      handleControlImpl,
+      logImpl,
+    }));
   if (controlResult === "retry") {
     return { offset, ingressBlocked: true };
   }
@@ -287,6 +304,22 @@ export async function processTelegramBatch(
     logImpl?: (...args: unknown[]) => void;
   } = {},
 ): Promise<{ offset: number; ingressBlocked: boolean }> {
+  // An unrelated blocked inbox head must not hold an emergency stop hostage.
+  // Do not advance offsets here; copies and the normal pass are idempotent.
+  try {
+    for (const item of items) {
+      if (
+        "update" in item &&
+        item.update.update_id >= offset &&
+        !item.update.callback_query &&
+        item.update.message
+      )
+        await preemptGroupStop(item.update.message);
+    }
+  } catch (error) {
+    logImpl("group stop failed; retaining batch", errorMessage(error));
+    return { offset, ingressBlocked: true };
+  }
   let current = offset;
   for (const item of items) {
     if ("update" in item) {

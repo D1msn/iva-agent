@@ -123,6 +123,7 @@ function telegramReroute(
       pendingAuthMessageIds: {},
       pendingFreeformReplies: {},
       triggeringUserId: message.from?.id ?? null,
+      ...(privateChat ? {} : { triggeringMessageId: message.messageId }),
     },
   };
 }
@@ -676,7 +677,15 @@ export async function handleAcceptedTelegramWebhook<TState>(
   if (existing) return (await existing).clone();
 
   const stateWithBot = (state: TState | undefined): TState | undefined => {
-    if (colleagueId === null || state === undefined || !isRecord(state)) {
+    if (state === undefined || !isRecord(state)) return state;
+    if (prepared.assignmentIds.length && state.chatType === "private") {
+      return {
+        ...state,
+        ...(colleagueId ? { botId: colleagueId } : {}),
+        peerAssignmentIds: prepared.assignmentIds,
+      };
+    }
+    if (colleagueId === null) {
       return state;
     }
     return {

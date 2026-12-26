@@ -477,3 +477,30 @@ void test("картинка больше предела sendPhoto уходит �
   const urls = calls.map((call) => call.url);
   assert.deepEqual(urls, [`${API}sendDocument`]);
 });
+
+void test("topic stop fences a late file before fetch, even after resume", async (t) => {
+  const calls = stubFetch(t);
+  withChatEnv(t, { allowed: "42" });
+  const { controlDiscussion } = await import("#lib/telegram-discussion.ts");
+  const msg = {
+    chat: { id: -100981, type: "supergroup" },
+    message_thread_id: 17,
+    from: { id: 42, is_bot: false },
+  };
+  const send = (id: number) =>
+    run(
+      { path: "attachments/2026-09-24/report.pdf" },
+      turnCtx({
+        chat_id: "-100981",
+        message_thread_id: "17",
+        message_id: String(id),
+      }),
+    );
+  await controlDiscussion({ ...msg, message_id: 7, text: "/stop" }, []);
+  assert.equal((await send(6)).ok, false);
+  await controlDiscussion({ ...msg, message_id: 9, text: "/resume" }, []);
+  assert.equal((await send(8)).ok, false);
+  assert.equal(calls.length, 0);
+  assert.equal((await send(10)).ok, true);
+  assert.equal(calls.length, 1);
+});

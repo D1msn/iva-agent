@@ -177,7 +177,13 @@ export function mentionTokens(message: Raw): string[] {
   for (const m of value.matchAll(
     /(?<![\p{L}\p{N}_@])@[a-zA-Z0-9_]{1,32}(?![\p{L}\p{N}_])/gu,
   )) {
-    if (entities === undefined || ranges.has(`${m.index}:${m[0].length}`))
+    // An explicitly empty list carries no metadata. Never use the filtered
+    // list for this test: a blockquote full of mentions also filters to [].
+    if (
+      entities === undefined ||
+      (Array.isArray(source.entities) && !source.entities.length) ||
+      ranges.has(`${m.index}:${m[0].length}`)
+    )
       tokens.add(m[0].toLowerCase());
   }
   return [...tokens].sort();

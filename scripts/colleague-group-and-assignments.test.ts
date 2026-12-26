@@ -335,6 +335,7 @@ function makeHarness() {
     turnId: string,
     replyText: string,
     options?: {
+      readonly onStarted?: () => Promise<void>;
       readonly toolCallProgress?: {
         readonly ageMs: number;
         readonly text: string;
@@ -360,6 +361,7 @@ function makeHarness() {
         ctx: container as unknown as Record<string, unknown>,
       });
       await compiledAdapter["turn.started"]({ turnId }, adapterCtx);
+      await options?.onStarted?.();
       if (options?.toolCallProgress) {
         setChatStatus(options.toolCallProgress.chatKey, {
           turnAt: Date.now() - options.toolCallProgress.ageMs,
@@ -1979,4 +1981,398 @@ test("live address: replay only a proven legacy prefix, never infer it from the 
     if (saved === null) rmSync(ledger, { force: true });
     else writeFileSync(ledger, saved);
   }
+});
+
+const topicMessage = (id: number, text: string) => ({
+  ...liveGroup,
+  chat: { id: -100982, type: "supergroup" },
+  message_id: id,
+  text,
+});
+const peerMessage = (id: number, text: string) => ({
+  ...topicMessage(id, text),
+  from: { id: Number(CRITIC_BOT_ID), is_bot: true },
+});
+
+test("discussion controls: direct owner only, whole phrases, never a quote, code or addressed command", async () => {
+  const { discussionSignal } = await import("#lib/telegram-discussion.ts");
+  const signal = (text: string, more: object = {}) =>
+    discussionSignal({ ...topicMessage(1, text), ...more }, [
+      ivaBot,
+      criticBot,
+    ]);
+  for (const text of [
+    "/stop",
+    "стоп!",
+    "Заканчиваем обсуждение.",
+    "Остановитесь!",
+    "все, заканчиваем разговор. Стопаемся",
+    "@critic_bot @iva_main_bot Я же сказал топ разговор",
+    "@iva_main_bot @critic_bot  Я сказал Стоп разговоры. Все",
+    "СТОП, @critic_bot",
+  ])
+    assert.equal(signal(text), "stop", text);
+  for (const text of [
+    "стоп?",
+    "не стоп",
+    "не останавливайтесь",
+    "они сказали стоп",
+    "слово стоп",
+    "`стоп`",
+    "«стоп»",
+    "> стоп",
+    "@stranger стоп",
+    "/stop@critic_bot",
+    "/stop не сейчас",
+    "/resume@iva_main_bot",
+  ])
+    assert.equal(signal(text), null, text);
+  for (const more of [
+    { from: { id: 99, is_bot: false } },
+    { from: { id: OWNER_ID, is_bot: true } },
+    { sender_chat: {} },
+    { forward_origin: {} },
+    { forward_from: {} },
+    { via_bot: {} },
+    { iva_button_tap: true },
+    { chat: { id: OWNER_ID, type: "private" } },
+    ...["code", "pre", "blockquote", "expandable_blockquote", "text_link"].map(
+      (type) => ({ entities: [{ type, offset: 0, length: 4 }] }),
+    ),
+  ]) {
+    assert.equal(signal("стоп", more), null);
+    assert.equal(signal("продолжаем", more), null);
+  }
+  assert.equal(
+    signal("/stop", {
+      reply_to_message: { from: { id: Number(CRITIC_BOT_ID), is_bot: true } },
+    }),
+    null,
+  );
+  const { controlDiscussion, staleGroupMessage } =
+    await import("#lib/telegram-discussion.ts");
+  const another = (id: number, text: string) => ({
+    ...topicMessage(id, text),
+    message_thread_id: 1234,
+  });
+  await controlDiscussion(another(20, "/resume"), [ivaBot, criticBot]);
+  await controlDiscussion(another(19, "/stop"), [ivaBot, criticBot]);
+  assert.equal(staleGroupMessage(another(21, "fresh")), false);
+  assert.equal(staleGroupMessage(another(18, "old")), true);
+  assert.equal(signal("/resume"), "resume");
+});
+
+test("owner stop preempts a blocked batch; replay, delayed completion and peer echoes stay fenced after restart/resume", async (t) => {
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (String(url).endsWith("/eve/v1/telegram/cancel"))
+      return Response.json({ ok: true, status: "accepted" });
+    assert.ok(String(url).startsWith(botApiBaseUrl));
+    return realFetch(url, init);
+  });
+  writeTeamSettings(true);
+  const { processTelegramBatch, processTelegramUpdate } =
+    await import("./poller/main.ts");
+  const { controlDiscussion, blockedByDiscussion, discussionKey } =
+    await import("#lib/telegram-discussion.ts");
+  const { execFileSync } = await import("node:child_process");
+  const key = discussionKey(-100982, 45)!;
+  const h = makeHarness();
+  const old = {
+    update_id: 30081,
+    message: peerMessage(81, "Добавим проверку прав."),
+  };
+  await h.postUpdate(old);
+  assert.equal(h.sentTurns.length, 1);
+  const oldTurn = h.sentTurns[0].state!;
+  const stop = topicMessage(82, "все, заканчиваем разговор. Стопаемся");
+  const other = [
+    chatKeyOf(-100982, 46),
+    chatKeyOf(-100983, 45),
+    chatKeyOf(OWNER_ID, undefined, CODER_BOT_ID),
+    chatKeyOf(IVA_BOT_ID, undefined, CODER_BOT_ID),
+  ];
+  const critic = chatKeyOf(-100982, 45, CRITIC_BOT_ID);
+  for (const k of [...other, critic])
+    setChatStatus(k, { status: "running", sessionId: k, turnId: "turn-A" });
+  const cancels: string[] = [];
+  botApiCalls.length = 0;
+  await h.completeTurn(oldTurn, "busy", "turn-B", "запоздалый ответ", {
+    onStarted: async () => {
+      assert.equal(
+        await controlDiscussion(
+          stop,
+          [ivaBot, criticBot],
+          ({ sessionId, turnId }) => {
+            assert.equal(blockedByDiscussion(key, 83), true);
+            cancels.push(`${sessionId}/${turnId}`);
+            return Promise.resolve({ status: "accepted" });
+          },
+        ),
+        true,
+      );
+      assert.deepEqual(
+        cancels.sort(),
+        ["busy/turn-B", `${critic}/turn-A`].sort(),
+      );
+      for (const k of other)
+        assert.equal(getChatStatus(k)?.wasCancelled, undefined);
+      setChatStatus(critic, { status: "idle", sessionId: null, turnId: null });
+      assert.equal(
+        execFileSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import {blockedByDiscussion} from './agent/lib/telegram-discussion.ts';console.log(blockedByDiscussion('${key}',99))`,
+          ],
+          { encoding: "utf8" },
+        ).trim(),
+        "true",
+      );
+      const bridge = {
+        handleControlImpl: () =>
+          Promise.reject(new Error("ordinary command path")),
+        admitImpl: () => Promise.reject(new Error("ordinary queue")),
+        saveOffsetImpl: () => Promise.resolve(),
+      };
+      const copy = {
+        update_id: 30082,
+        message: stop,
+        iva_bot_id: CRITIC_BOT_ID,
+      };
+      assert.equal(
+        (await processTelegramUpdate(copy, 30082, bridge)).offset,
+        30083,
+      );
+      for (let id = 83; id <= 96; id++) {
+        const message =
+          id === 93
+            ? topicMessage(
+                93,
+                "@critic_bot @iva_main_bot Я же сказал топ разговор",
+              )
+            : peerMessage(id, `Новое уточнение ${id}`);
+        const update = { update_id: 30000 + id, message };
+        assert.equal(
+          await admitTelegramUpdate(update, {
+            enqueueImpl: () => Promise.reject(new Error("paused")),
+          }),
+          "terminal-drop",
+        );
+        const res = await h.postUpdate(addTelegramQueueReceipt(update));
+        assert.equal(res.headers.get("x-iva-telegram-acceptance"), "handled");
+      }
+      const last = topicMessage(
+        97,
+        "@iva_main_bot @critic_bot Я сказал Стоп разговоры. Все",
+      );
+      await processTelegramUpdate(
+        { update_id: 30097, message: last },
+        30097,
+        bridge,
+      );
+      assert.equal(h.sentTurns.length, 1);
+      assert.equal(blockedByDiscussion(discussionKey(-100982, 46), 81), false);
+      assert.equal(blockedByDiscussion(discussionKey(-100983, 45), 81), false);
+      assert.equal(
+        blockedByDiscussion(discussionKey(OWNER_ID, null), 81),
+        false,
+      );
+      await processTelegramUpdate(
+        {
+          update_id: 30098,
+          message: topicMessage(98, "продолжаем обсуждение"),
+        },
+        30098,
+        bridge,
+      );
+      await processTelegramUpdate(copy, 30082, bridge);
+      assert.equal(blockedByDiscussion(key, 99), false);
+      assert.equal(blockedByDiscussion(key, 96), true);
+    },
+  });
+  assert.deepEqual(
+    botApiCalls
+      .map((c) => c.method)
+      .filter((method) => method !== "sendChatAction"),
+    [],
+  );
+  const fresh = { update_id: 30099, message: peerMessage(99, "Новое решение") };
+  const qkey = chatKeyOf(-100982, 45);
+  let queue = enqueueItem(
+    emptyQueueDocument(),
+    qkey,
+    createQueueItem(old),
+  ).document;
+  queue = enqueueItem(queue, qkey, createQueueItem(fresh)).document;
+  const delivered: number[] = [];
+  const pass = () =>
+    drainReadyQueueHeads({
+      loadImpl: () => queue,
+      inFlight: new Map(),
+      pins: new Map(),
+      settleUntil: new Map(),
+      deliverImpl: (u) => {
+        delivered.push(u.update_id);
+        return "handled";
+      },
+      acknowledgeImpl: (k, ids) => {
+        queue = removeQueueItems(queue, k, ids).document;
+      },
+    });
+  await pass();
+  await pass();
+  assert.deepEqual(delivered, [30099]);
+  const ikey = inboxKeyFor(old)!;
+  let inbox = enqueueItem(
+    emptyQueueDocument(),
+    ikey,
+    createQueueItem(old),
+  ).document;
+  inbox = enqueueItem(inbox, ikey, createQueueItem(fresh)).document;
+  await promoteReadyInbox({
+    collectorOptions: { quietMs: 0 },
+    loadImpl: () => Promise.resolve(inbox),
+    routeImpl: (u) => {
+      delivered.push(u.update_id);
+      return Promise.resolve("delivered");
+    },
+    acknowledgeImpl: (k, ids) => {
+      inbox = removeQueueItems(inbox, k, ids).document;
+      return Promise.resolve();
+    },
+  });
+  assert.deepEqual(delivered, [30099, 30099]);
+  const batch = await processTelegramBatch(
+    [
+      { update: fresh },
+      { update: { update_id: 30100, message: topicMessage(100, "/stop") } },
+    ],
+    30099,
+    {
+      processImpl: (_u, offset) =>
+        Promise.resolve({ offset, ingressBlocked: true }),
+    },
+  );
+  assert.equal(batch.offset, 30099);
+  assert.equal(blockedByDiscussion(key, 101), true);
+  const { TURN_FIELDS_CLEARED } = await import("#lib/run-status.ts");
+  for (const k of other)
+    setChatStatus(k, { status: "idle", ...TURN_FIELDS_CLEARED });
+});
+
+test("peer topic: no private history or new authority, ignore empty back-and-forth, preserve roles and new ideas", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const post = (id: number, text: string, more: object = {}) =>
+    h.postUpdate(
+      addTelegramQueueReceipt({
+        update_id: 31000 + id,
+        message: { ...peerMessage(id, text), message_thread_id: 125, ...more },
+      }),
+    );
+  await post(10, "Приватная строка", {
+    ...topicMessage(10, "Приватная строка"),
+    chat: { id: OWNER_ID, type: "private" },
+    message_thread_id: undefined,
+  });
+  await post(11, "Иная тема", topicMessage(11, "Иная тема"));
+  const owner = {
+    ...topicMessage(12, "Обсудите только импорт"),
+    message_thread_id: 125,
+    reply_to_message: { text: "чужая цитата" },
+  };
+  await post(12, owner.text, owner);
+  const initial = h.sentTurns.length;
+  await post(13, "Нужна проверка формата");
+  const turn = h.sentTurns[initial];
+  assert.equal(
+    (turn.auth as { principalType: string }).principalType,
+    "service",
+  );
+  const context = turn.context!.join("\n");
+  assert.match(context, /Обсудите только импорт/u);
+  assert.doesNotMatch(context, /Приватная строка|Иная тема|чужая цитата/u);
+  await post(14, "Согласен!");
+  await post(15, "Нужна проверка формата!");
+  assert.equal(h.sentTurns.length, initial + 1);
+  await post(16, "@iva_main_bot уточни");
+  assert.match(h.sentTurns.at(-1)!.context!.join("\n"), /turn_role: executor/u);
+  for (let id = 17; id < 35; id++) await post(id, `Новый критерий ${id}`);
+  assert.equal(h.sentTurns.length, initial + 20);
+});
+
+test("first mention: missing/empty metadata and exact entity; never recover a quoted handle", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const handle = "@iva_main_bot";
+  const mention = { type: "mention", offset: 0, length: handle.length };
+  let id = 32000;
+  for (const entities of [
+    undefined,
+    [],
+    [mention],
+    [mention, { ...mention, type: "blockquote" }],
+  ]) {
+    const message = {
+      ...topicMessage(++id, `${handle} предложи три идеи`),
+      message_thread_id: 126,
+      entities,
+    };
+    const update = { update_id: id, message };
+    await h.postUpdate(update, CRITIC_BOT_ID);
+    await h.postUpdate(update);
+    const quoted = entities?.length === 2;
+    assert.match(
+      h.sentTurns.at(-2)!.context!.join("\n"),
+      quoted ? /turn_role: discussion/u : /turn_role: observer/u,
+    );
+    assert.match(
+      h.sentTurns.at(-1)!.context!.join("\n"),
+      quoted ? /turn_role: discussion/u : /turn_role: executor/u,
+    );
+  }
+});
+
+test("private assignment: a confirmed access restriction is terminal, no rerouting, no replay", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const id = "asg_abcd01020304";
+  const message = {
+    message_id: 1234,
+    date: 1700000000,
+    chat: { id: Number(IVA_BOT_ID), type: "private" },
+    from: { id: Number(IVA_BOT_ID), is_bot: true },
+    text: `Поручение [${id}]: оценить решение`,
+  };
+  await h.postUpdate({ update_id: 33001, message }, CRITIC_BOT_ID);
+  assert.equal(h.sentTurns.length, 1);
+  botApiCalls.length = 0;
+  botApiControl = () => ({
+    status: 400,
+    payload: {
+      ok: false,
+      error_code: 400,
+      description: "Bad Request: BOT_ACCESS_RESTRICTED",
+    },
+  });
+  await h.completeTurn(
+    h.sentTurns[0].state!,
+    "restricted",
+    "turn",
+    "закрытый ответ ".repeat(420),
+  );
+  assert.equal(botApiCalls.filter((c) => c.method === "sendMessage").length, 1);
+  assert.ok(
+    botApiCalls.every(
+      (c) => c.token === CRITIC_TOKEN && String(c.body.chat_id) === IVA_BOT_ID,
+    ),
+  );
+  const row = (await listColleagueAssignments()).find((r) => r.id === id);
+  assert.equal(row?.phase, "done");
+  assert.equal(row?.replyDelivery, "restricted");
+  assert.equal(JSON.stringify(row).includes("закрытый ответ"), false);
+  await h.postUpdate({ update_id: 33002, message }, CRITIC_BOT_ID);
+  assert.equal(h.sentTurns.length, 1);
 });

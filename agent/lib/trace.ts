@@ -593,6 +593,7 @@ export function traceRepeatGuard(
 // --- Швы Ивы ---
 
 type InboundMessageLike = {
+  readonly raw?: Record<string, unknown>;
   readonly chat: { readonly id: string; readonly type: string };
   readonly from?: { readonly id: string } | undefined;
   readonly messageId: string;
@@ -609,6 +610,9 @@ export function traceInboundReceived(message: InboundMessageLike): void {
   emit(() => {
     const userId = message.from?.id ?? "";
     const text = message.text || message.caption || "";
+    const entities = message.text
+      ? message.raw?.entities
+      : message.raw?.caption_entities;
     const turn = traceUpdateKey(message.chat.id, message.messageId);
     // С этого момента и до конца разбора апдейта известно, чей это ход: вердикт
     // inbound-Gate поедет с тем же ключом, хотя сам гейт про апдейты ничего не знает.
@@ -624,6 +628,25 @@ export function traceInboundReceived(message: InboundMessageLike): void {
         messageId: message.messageId,
         userId,
         allowlisted: allowedTelegramUsers().has(userId),
+        ...(message.chat.type === "group" || message.chat.type === "supergroup"
+          ? {
+              addressEntities: Array.isArray(entities)
+                ? entities
+                    .slice(0, 20)
+                    .map((e: unknown) =>
+                      isRecord(e) &&
+                      typeof e.type === "string" &&
+                      /^[a-z_]{1,32}$/u.test(e.type) &&
+                      typeof e.offset === "number" &&
+                      typeof e.length === "number"
+                        ? `${e.type}:${e.offset}:${e.length}`
+                        : "invalid",
+                    )
+                : entities === undefined
+                  ? "absent"
+                  : "invalid",
+            }
+          : {}),
       },
       content: { text },
     };

@@ -16,6 +16,10 @@ import {
   validTelegramBotId,
 } from "../../packages/telegram-bots/index.ts";
 import secretKeyInventory from "../skills/security-defense/outbound-sensitive-keys.json" with { type: "json" };
+import {
+  discussionKey,
+  blockedByDiscussion,
+} from "../lib/telegram-discussion.ts";
 import { redactNotice } from "../lib/outbox.ts";
 import { transformOutboundText } from "../lib/outbound-text.ts";
 import type { ReminderChat } from "../lib/reminder-store.ts";
@@ -196,6 +200,7 @@ type TelegramReply = {
 };
 
 type Delivery = {
+  readonly messageId?: unknown;
   readonly token: string;
   readonly chat: ReminderChat;
   readonly caption: string | undefined;
@@ -249,7 +254,10 @@ async function postToTelegram(
     form.append(
       "caption",
       redactNotice(
-        await transformOutboundText(caption, { path: "caption", mode: "plain" }),
+        await transformOutboundText(caption, {
+          path: "caption",
+          mode: "plain",
+        }),
       ),
     );
 
@@ -257,6 +265,13 @@ async function postToTelegram(
 
   const apiMethod = field === "photo" ? "sendPhoto" : "sendDocument";
   const url = `https://api.telegram.org/bot${token}/${apiMethod}`;
+  if (
+    blockedByDiscussion(
+      discussionKey(chat.id, chat.threadId),
+      delivery.messageId,
+    )
+  )
+    throw new Error("group discussion stopped");
   const response = await fetch(url, { method: "POST", body: form, signal });
   const json: Promise<unknown> = response.json();
   const body = await (field === "photo" ? json : json.catch(() => null));
@@ -303,10 +318,12 @@ export async function sendFile(
   input: SendFileInput,
   chat: ReminderChat | null,
   {
+    messageId,
     maxBytes = MAX_BYTES,
     signal,
     botId,
   }: {
+    readonly messageId?: unknown;
     readonly maxBytes?: number;
     readonly signal?: AbortSignal;
     readonly botId?: string | null;
@@ -339,7 +356,15 @@ export async function sendFile(
     );
 
   const asDocument = as === "document";
-  return deliver({ token, chat: target, caption, file, signal, asDocument });
+  return deliver({
+    token,
+    chat: target,
+    caption,
+    file,
+    signal,
+    asDocument,
+    messageId,
+  });
 }
 
 const PHOTO_MAX_MB = PHOTO_MAX_BYTES / 1024 / 1024;
@@ -370,6 +395,7 @@ export default defineTool({
       return await sendFile(input, chatOfTurn(ctx), {
         signal: ctx.abortSignal,
         botId: botIdOfTurn(ctx),
+        messageId: ctx.session?.auth?.current?.attributes?.message_id,
       });
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));

@@ -54,6 +54,8 @@ export interface ColleagueAssignmentRecord {
   readonly ownerNoticeAttempts?: number;
   /** Момент запланированного повтора строки владельцу после подтверждённого отказа Bot API. */
   readonly ownerNoticeRetryAt?: number;
+  // Acceptance (done) prevents replay; it is NOT proof of result delivery.
+  readonly replyDelivery?: "delivered" | "restricted" | "unconfirmed";
   readonly dmMessageId?: number;
   readonly ownerMessageId?: number;
   readonly error?: string;
@@ -166,6 +168,11 @@ function parseAssignmentRecord(
     ...(typeof value.ownerNoticeRetryAt === "number" &&
     Number.isFinite(value.ownerNoticeRetryAt)
       ? { ownerNoticeRetryAt: value.ownerNoticeRetryAt }
+      : {}),
+    ...(value.replyDelivery === "delivered" ||
+    value.replyDelivery === "restricted" ||
+    value.replyDelivery === "unconfirmed"
+      ? { replyDelivery: value.replyDelivery }
       : {}),
     ...(typeof value.dmMessageId === "number"
       ? { dmMessageId: value.dmMessageId }
@@ -894,4 +901,48 @@ export async function listColleagueAssignments(
   return Object.values(ledger.records).sort(
     (a, b) => a.createdAt - b.createdAt,
   );
+}
+
+// Only the authenticated private delivery path supplies these IDs. Never
+// infer a recipient from the most recent row, a model reply or a group quote.
+export async function recordPeerReply(
+  state: unknown,
+  answeringBotId: string,
+  result: { ok: boolean; error: string },
+) {
+  if (
+    !isRecord(state) ||
+    state.chatType !== "private" ||
+    !Array.isArray(state.peerAssignmentIds) ||
+    !state.peerAssignmentIds.length
+  )
+    return;
+  const ids = state.peerAssignmentIds.filter(
+    (id: unknown): id is string => typeof id === "string",
+  );
+  await withLedger(currentAssignmentsFile(), async (ledger, save) => {
+    const records = { ...ledger.records };
+    let changed = false;
+    for (const id of ids) {
+      const row = records[id];
+      if (
+        !row ||
+        row.fromBotId !== state.chatId ||
+        row.toBotId !== answeringBotId ||
+        row.replyDelivery === "delivered"
+      )
+        continue;
+      records[id] = {
+        ...row,
+        replyDelivery: result.ok
+          ? "delivered"
+          : result.error.endsWith("BOT_ACCESS_RESTRICTED")
+            ? "restricted"
+            : "unconfirmed",
+        updatedAt: Date.now(),
+      };
+      changed = true;
+    }
+    if (changed) await save({ ...ledger, records });
+  });
 }

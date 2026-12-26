@@ -825,3 +825,24 @@ await test("a button the model wrote without type reaches Telegram with the type
     /<tg-button type="callback_data" style="danger" data="Нет">/u,
   );
 });
+
+await test("a terminal rich refusal never falls back to HTML or plain", async () => {
+  const { sent, transport } = stub({
+    rich: () => ({
+      ok: false,
+      error: "BOT_ACCESS_RESTRICTED",
+      retryPlain: false,
+      stop: true,
+    }),
+  });
+  const result = await sendThroughOutbox(
+    "| a | b |\n|---|---|\n| 1 | 2 |",
+    transport,
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "BOT_ACCESS_RESTRICTED");
+  assert.deepEqual(
+    sent.map((s) => s.kind),
+    ["rich"],
+  );
+});

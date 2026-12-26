@@ -19,6 +19,7 @@ import type {
   TelegramQueueMessage,
   TelegramQueueUpdate,
 } from "../lib/telegram-queue.ts";
+import { staleGroupMessage } from "#lib/telegram-discussion.ts";
 import { join } from "node:path";
 import {
   joinUpdates,
@@ -404,6 +405,7 @@ export async function routeMessageUpdate(
     resetPendingImpl?: (chatKey: string) => boolean;
   } = {},
 ): Promise<RouteMessageResult> {
+  if (staleGroupMessage(update.message)) return "terminal-drop";
   const key = chatKeyImpl(update);
   const turnPolicy = turnPolicyImpl();
   const colleaguesEnabled = colleaguesEnabledImpl();
@@ -725,6 +727,11 @@ export async function drainReadyQueueHeads({
         log("queue head quarantine failed:", key, errorCode(error));
         continue;
       }
+      await acknowledgeImpl(key, [item.updateId]);
+      pins.delete(key);
+      continue;
+    }
+    if (staleGroupMessage(head.message)) {
       await acknowledgeImpl(key, [item.updateId]);
       pins.delete(key);
       continue;

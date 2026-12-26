@@ -31,6 +31,7 @@ import {
   tagUpdateWithBot,
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
+import { staleGroupMessage } from "#lib/telegram-discussion.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
 import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
@@ -322,6 +323,10 @@ export async function admitTelegramUpdate(
       });
   // Trace: мост принял апдейт или отбросил его своей политикой — первое звено цепочки
   // хода, и пишется оно из ПРОЦЕССА МОСТА в тот же дневной файл (ADR-0010).
+  if (decision.action === "own" && staleGroupMessage(tagged.message)) {
+    traceBridgeAdmission(tagged, "terminal-drop");
+    return "terminal-drop";
+  }
   if (decision.action !== "own") {
     traceBridgeAdmission(tagged, decision.action);
     return decision.action;
@@ -404,10 +409,11 @@ export async function promoteReadyInbox({
     // «до» и «после» не различает.
     const epoch = resetEpochImpl(inboxChatKey(key));
     const fresh = (item: TelegramQueueItem) =>
-      epoch === undefined ||
-      (item.resetFence !== undefined
-        ? item.resetFence >= epoch
-        : typeof item.enqueuedAt === "number" && item.enqueuedAt > epoch);
+      !staleGroupMessage(item.update?.message) &&
+      (epoch === undefined ||
+        (item.resetFence !== undefined
+          ? item.resetFence >= epoch
+          : typeof item.enqueuedAt === "number" && item.enqueuedAt > epoch));
     const firstFresh = undamaged.findIndex(fresh);
     const droppable = undamaged.slice(
       0,

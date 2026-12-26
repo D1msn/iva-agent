@@ -43,11 +43,13 @@ import {
   type ChatRecordExpected,
   type ChatRecordPatch,
 } from "#lib/run-status.ts";
+import { discussionPaused } from "#lib/telegram-discussion.ts";
 import { tr } from "#lib/i18n.ts";
 import { appendTrace, type TraceInput } from "#lib/trace.ts";
 import { DATA_DIR, SECRET, RESET_ROUTE, TOKEN, log } from "./config.ts";
 import {
   botIdFromUpdate,
+  groupCoordKeyOf,
   parseBotScopedKey,
   resolveTelegramBot,
 } from "../../packages/telegram-bots/index.ts";
@@ -1427,6 +1429,9 @@ export async function reapStaleRuns({
       safeLog(`stale run ${key} has no session id`);
     }
 
+    // A group stop must not be undone by crash recovery or a wake in a DM.
+    const group = groupCoordKeyOf(key);
+    if (group && (status.wasCancelled || discussionPaused(group))) continue;
     notifyInterruptedTurn(
       key,
       { ...status, restartRetryData },
