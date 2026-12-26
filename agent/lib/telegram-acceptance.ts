@@ -19,6 +19,7 @@ import { dataDir } from "./data-dir.ts";
 import { quarantineDamagedRecord } from "./damaged-record.ts";
 import { chatKeyOf, hasTelegramPendingInputRequests } from "./run-status.ts";
 import { traceInboundOutcome } from "./trace.ts";
+import { readTelegramMessageText } from "./telegram-rich-message.ts";
 import { TELEGRAM_QUEUE_RECEIPT_FIELD } from "./telegram-parts.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import {
@@ -57,7 +58,10 @@ export {
 };
 
 type ReceiptContext = { receipt: string | null; handled: boolean };
-type CompletedLedger = { botId: string; updates: number[] };
+// A saved mixed item has one Telegram id. Prefixes use a separate namespace;
+// the final slice records the ordinary id, covering all prefixes on replay.
+type CompletionId = number | `part:${number}:${number}`;
+type CompletedLedger = { botId: string; updates: CompletionId[] };
 type AcceptedWebhookOptions = {
   completedUpdatesFile?: string;
   assignmentsFile?: string;
@@ -79,6 +83,7 @@ type RequestMetadata = {
   receipt: string | null;
   reroute: TelegramReroute | null;
   updateId: number | null;
+  replayPart?: number;
   isBatchedPeerDm: boolean;
 };
 
@@ -102,7 +107,7 @@ function telegramReroute(
     message.replyToMessage.from.id !== receiver?.botId
   )
     return null;
-  const text = message.text || message.caption;
+  const text = readTelegramMessageText(message.raw).text;
   if (text.trim().length === 0 && message.attachments.length === 0) return null;
   const privateChat = message.chat.type === "private";
   return {
@@ -454,6 +459,14 @@ async function metadataFromRequest(
     return {
       botId,
       receipt: validReceipt(receipt) ? receipt : null,
+      replayPart:
+        validReceipt(receipt) &&
+        isRecord(body) &&
+        typeof body.iva_replay_part === "number" &&
+        Number.isSafeInteger(body.iva_replay_part) &&
+        body.iva_replay_part >= 0
+          ? body.iva_replay_part
+          : undefined,
       reroute: telegramReroute(body, resolveTelegramBot(botId, env)),
       updateId:
         isRecord(body) &&
@@ -498,7 +511,9 @@ async function loadCompletedLedger(
       await loadJsonStrict(file, { botId, updates: [] }),
     );
     const updates = ledger.updates.filter((id) => {
-      if (Number.isSafeInteger(id) && id >= 0) return true;
+      if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0)
+        return true;
+      if (typeof id === "string" && /^part:\d+:\d+$/u.test(id)) return true;
       quarantineDamagedRecord(file, {
         reason: "invalid update id",
         record: id,
@@ -543,18 +558,23 @@ async function hasCompletedUpdate(
   file: string,
   botId: string,
   updateId: number,
+  completionId: CompletionId,
 ): Promise<boolean> {
   return withCompletedLedger(file, async () => {
     const { ledger, recovered } = await loadCompletedLedger(file, botId);
     if (recovered) await saveJsonAtomic(file, ledger);
-    return ledger.botId === botId && ledger.updates.includes(updateId);
+    return (
+      ledger.botId === botId &&
+      (ledger.updates.includes(updateId) ||
+        ledger.updates.includes(completionId))
+    );
   });
 }
 
 async function recordCompletedUpdate(
   file: string,
   botId: string,
-  updateId: number,
+  updateId: CompletionId,
 ): Promise<void> {
   return withCompletedLedger(file, async () => {
     const { ledger, recovered } = await loadCompletedLedger(file, botId);
@@ -584,8 +604,13 @@ export async function handleAcceptedTelegramWebhook<TState>(
     receipt,
     reroute,
     updateId,
+    replayPart,
     isBatchedPeerDm,
   } = await metadataFromRequest(request, env);
+  const completionId: CompletionId | null =
+    updateId !== null && replayPart !== undefined
+      ? `part:${updateId}:${replayPart}`
+      : updateId;
   const authenticated = hasValidWebhookSecret(request, env);
   const resolvedBot = resolveTelegramBot(requestedBotId, env);
   if (requestedBotId !== null && authenticated && resolvedBot === null) {
@@ -616,9 +641,10 @@ export async function handleAcceptedTelegramWebhook<TState>(
   if (
     !isBatchedPeerDm &&
     updateId !== null &&
+    completionId !== null &&
     authenticated &&
     botId !== null &&
-    (await hasCompletedUpdate(completedFile, botId, updateId))
+    (await hasCompletedUpdate(completedFile, botId, updateId, completionId))
   ) {
     return new Response(null, {
       status: 204,
@@ -643,7 +669,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
   const effectiveRequest = prepared.request;
   const inFlightKey =
     updateId !== null && authenticated && botId !== null
-      ? `${botId}:${updateId}`
+      ? `${botId}:${completionId}`
       : null;
   const existing =
     inFlightKey === null ? undefined : inFlightUpdates.get(inFlightKey);
@@ -820,9 +846,9 @@ export async function handleAcceptedTelegramWebhook<TState>(
             }
           }
         }
-        if (updateId !== null && authenticated && botId !== null) {
+        if (completionId !== null && authenticated && botId !== null) {
           try {
-            await recordCompletedUpdate(completedFile, botId, updateId);
+            await recordCompletedUpdate(completedFile, botId, completionId);
           } catch (error) {
             // Ход уже принят: ошибка ledger не должна вернуть 5xx и запустить тот же ход снова.
             console.error(

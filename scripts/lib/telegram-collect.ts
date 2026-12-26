@@ -155,6 +155,48 @@ function sameAudience(
   );
 }
 
+// Before audience boundaries the inbox persisted mixed iva_parts under one
+// update_id. Reuse today's boundaries on the original parts, never on a
+// guessed sequence of Telegram update ids. Never promote a different sender,
+// bot, chat or topic out of an untrusted envelope.
+export function savedBatches(update: TelegramCollectUpdate) {
+  const carrier = update.message;
+  if (
+    !carrier?.iva_parts?.length ||
+    update.update_id < 0 ||
+    (carrier.chat?.type === "private" && carrier.from?.is_bot)
+  )
+    return [update];
+  const parts = updateParts(update).map((message) => ({ ...update, message }));
+  if (
+    parts.some(
+      ({ message }) =>
+        message.from?.id !== carrier.from?.id ||
+        message.from?.is_bot !== carrier.from?.is_bot ||
+        message.chat?.id !== carrier.chat?.id ||
+        message.chat?.type !== carrier.chat?.type ||
+        message.message_thread_id !== carrier.message_thread_id ||
+        botIdFromUpdate({ message }) !== botIdFromUpdate({ message: carrier }),
+    )
+  )
+    return [update];
+  const batches: TelegramCollectUpdate[] = [];
+  let start = 0;
+  for (let i = 1; i < parts.length; i++) {
+    if (
+      deliveredAlone(parts[start]) ||
+      deliveredAlone(parts[i]) ||
+      !sameAudience(parts.slice(start, i), parts[i])
+    ) {
+      batches.push(joinUpdates(parts.slice(start, i)));
+      start = i;
+    }
+  }
+  if (start === 0) return [update];
+  batches.push(joinUpdates(parts.slice(start)));
+  return batches;
+}
+
 /** Сколько элементов с головы очереди уходят одной пачкой; 0 — для пустого списка. */
 export function queueBatchLength(
   updates: readonly TelegramCollectUpdate[],
@@ -165,7 +207,7 @@ export function queueBatchLength(
 ): number {
   const [head] = updates;
   if (head === undefined) return 0;
-  if (deliveredAlone(head)) return 1;
+  if (deliveredAlone(head) || savedBatches(head).length > 1) return 1;
   let [parts, chars] = [0, 0];
   // Голова идёт всегда; дальше пропусков нет: первый одиночный, чужой или не влезший кончает пачку.
   const stop = updates.findIndex((next, index) => {
@@ -175,6 +217,7 @@ export function queueBatchLength(
     return (
       index > 0 &&
       (deliveredAlone(next) ||
+        savedBatches(next).length > 1 ||
         !sameAudience(updates.slice(0, index), next) ||
         parts > maxParts ||
         chars > maxChars)

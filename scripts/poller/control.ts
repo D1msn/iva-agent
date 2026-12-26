@@ -1162,15 +1162,11 @@ async function handleMessage(
     )
   )
     return true;
-  const text = messageText(msg);
+  const text = command?.text ?? (msg.text || "").trim();
   const captured = await capturePendingInput(msg, text);
   return captured === UNCLAIMED
     ? handleCommand(update, msg, text, io, command?.name)
     : captured;
-}
-
-function messageText(msg: TelegramMessage): string {
-  return (msg.text || "").trim();
 }
 
 // A pending flow (menu screen or /model wizard) awaiting input claims this user's next message

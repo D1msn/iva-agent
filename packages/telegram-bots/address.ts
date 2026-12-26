@@ -35,11 +35,120 @@ export function foreignButton(author: unknown, receiverId: string | null) {
   );
 }
 
+const excluded = new Set([
+  "pre",
+  "code",
+  "blockquote",
+  "expandable_blockquote",
+  "pullquote",
+]);
+
+// Read visible rich text, not the Markdown rendering (which also contains
+// quotes, code, link destinations and injected punctuation). Keep a non-space
+// boundary for excluded content: deleting it could manufacture a leading slash.
+function richAddressText(value: unknown): string | null {
+  const out: string[] = [];
+  let budget = 50_000;
+  let chars = 0;
+  function visit(node: unknown, depth: number) {
+    if (--budget < 0 || depth > 64 || chars > 400_000) {
+      budget = -1;
+      return;
+    }
+    if (typeof node === "string") {
+      chars += node.length;
+      out.push(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        visit(child, depth + 1);
+        if (budget < 0) break;
+      }
+      return;
+    }
+    if (!isRecord(node)) return;
+    const type = node.type;
+    if (
+      typeof type === "string" &&
+      (excluded.has(type) ||
+        type === "buttons" ||
+        type === "mathematical_expression" ||
+        type === "url")
+    ) {
+      out.push("\uFFFC");
+      return;
+    }
+    if (
+      type === "mention" &&
+      typeof node.username === "string" &&
+      /^@?\w{1,32}$/u.test(node.username)
+    ) {
+      const handle = `@${normalized(node.username)}`;
+      chars += handle.length;
+      out.push(handle);
+      return;
+    }
+    if (node.text !== undefined) visit(node.text, depth + 1);
+    // Only the body can carry commands. Captions are mention-only, just
+    // like a plain caption. Never descend into media or callback payloads.
+    for (const key of ["summary", "blocks", "items", "cells", "caption"]) {
+      if (node[key] === undefined) continue;
+      if (key !== "blocks") out.push("\uFFFC");
+      visit(node[key], depth + 1);
+    }
+    if (type === "paragraph" || type === "heading" || type === "footer")
+      out.push("\n");
+  }
+  visit(value, 0);
+  return budget < 0 || chars > 400_000 ? null : out.join("");
+}
+
+function addressText(message: Raw) {
+  if (typeof message.text === "string" && message.text.trim())
+    return { value: message.text, entities: message.entities };
+  if (typeof message.caption === "string" && message.caption.trim())
+    return {
+      value: message.caption,
+      entities: message.caption_entities,
+      caption: true,
+    };
+  const rich =
+    message.rich_message === undefined
+      ? ""
+      : richAddressText(message.rich_message);
+  return { value: rich ?? "", entities: undefined, uncertain: rich === null };
+}
+
+// Telegram permits nested entities in a blockquote. An inner mention or
+// bot_command is not an address, even when its own UTF-16 range is valid.
+function visibleEntities(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  const entities: unknown[] = value;
+  const hidden = entities.flatMap((e) =>
+    isRecord(e) &&
+    typeof e.type === "string" &&
+    excluded.has(e.type) &&
+    isSafeInteger(e.offset) &&
+    isSafeInteger(e.length)
+      ? [{ start: e.offset, end: e.offset + e.length }]
+      : [],
+  );
+  if (!hidden.length) return entities;
+  return entities.filter((e) => {
+    if (!isRecord(e) || !isSafeInteger(e.offset) || !isSafeInteger(e.length))
+      return false;
+    const start = e.offset;
+    const end = start + e.length;
+    return !hidden.some((h) => start < h.end && h.start < end);
+  });
+}
+
 export function mentionTokens(message: Raw): string[] {
-  const useText = typeof message.text === "string" && message.text.length > 0;
-  const value = useText ? message.text : message.caption;
-  if (typeof value !== "string") return [];
-  const entities = useText ? message.entities : message.caption_entities;
+  if (message.iva_button_tap === true) return [];
+  const source = addressText(message);
+  const value = source.value;
+  const entities = visibleEntities(source.entities);
   if (entities !== undefined && !Array.isArray(entities)) return [];
   const tokens = new Set<string>();
   const ranges = new Set<string>();
@@ -86,17 +195,18 @@ export const OUT_OF_BAND_COMMANDS = [
 
 export function telegramCommand(message: Raw) {
   if (
-    typeof message.text !== "string" ||
     message.forward_origin !== undefined ||
     message.forward_from !== undefined ||
     message.forward_from_chat !== undefined
   )
     return null;
-  const text = message.text.trimStart();
-  const offset = message.text.length - text.length;
+  const source = addressText(message);
+  if (source.caption) return null;
+  const text = source.value.trimStart();
+  const offset = source.value.length - text.length;
   const match = /^(\/[A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?(?=\s|$)/u.exec(text);
   if (!match) return null;
-  const entities = message.entities;
+  const entities = visibleEntities(source.entities);
   if (
     entities !== undefined &&
     !(
@@ -121,6 +231,7 @@ export function telegramCommand(message: Raw) {
     return null;
   return {
     name,
+    text: text.trimEnd(),
     target: match[2]?.toLowerCase(),
     control: (OUT_OF_BAND_COMMANDS as readonly string[]).includes(name),
   };
@@ -141,6 +252,18 @@ export function ownsCommand(
     );
   if (isRecord(message.chat) && message.chat.type === "private") return true;
   return reply ? reply === receiver.botId : receiver.isPrimary;
+}
+
+// Do not treat an incomplete rich projection as an unambiguous answer.
+export function canUseBotReply(
+  message: Raw,
+  address: { replyToSelf: boolean; role: TurnRole },
+) {
+  return (
+    address.replyToSelf &&
+    ((isRecord(message.chat) && message.chat.type === "private") ||
+      (address.role === "executor" && !addressText(message).uncertain))
+  );
 }
 
 export type TurnRole = "executor" | "observer" | "discussion";

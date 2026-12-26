@@ -807,3 +807,32 @@ await test("live address: neither a foreign reply nor an explicit redirect jumps
     assert.equal(await routing.routeMessageUpdate(reply, options), "queued");
   }
 });
+
+await test("live address: a rich redirect queues, a rich answer to our own question still bypasses", async () => {
+  const options = routeOptions({
+    colleaguesEnabledImpl: () => true,
+    loadQueueImpl: () => Promise.resolve(waiting),
+    shouldQueueImpl: undefined,
+  });
+  for (const [body, expected] of [
+    ["@other_bot check", "queued"],
+    [
+      Array.from({ length: 70 }).reduce<unknown>(
+        (text) => ({ type: "bold", text }),
+        "@other_bot check",
+      ),
+      "queued",
+    ],
+    [{ type: "mention", username: "other_bot", text: "Other" }, "queued"],
+    [{ type: "code", text: "@other_bot" }, "delivered"],
+    ["yes", "delivered"],
+  ] as const) {
+    const reply = text(106, "", {
+      chat: { id: -11, type: "group" },
+      rich_message: { blocks: [{ type: "paragraph", text: body }] },
+      reply_to_message: { message_id: 100, from: { id: 1, is_bot: true } },
+    });
+    delete reply.message!.text;
+    assert.equal(await routing.routeMessageUpdate(reply, options), expected);
+  }
+});

@@ -194,6 +194,8 @@ export interface TelegramInboundResultObject {
     readonly botUsername?: string;
     readonly isMentioned: boolean;
     readonly useBotReply: boolean;
+    readonly observer?: boolean;
+    readonly replyText?: string;
   };
   readonly auth: AuthPrincipal | SessionAuthContext | null;
   readonly context?: readonly string[];
@@ -952,7 +954,10 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
               const routing = inbound.routing;
               if (routing) {
                 mergedState.botUsername = routing.botUsername ?? null;
-                if (msg.chat.type !== "private" && msg.replyToMessage?.from?.isBot && !routing.useBotReply) {
+                // A question also retains the original human message as a
+                // continuation token. Never send an observer turn to that alias:
+                // the session would consume it as a freeform answer.
+                if (msg.chat.type !== "private" && (routing.observer || (msg.replyToMessage?.from?.isBot && !routing.useBotReply))) {
                   mergedState.conversationId = msg.messageId;
                 }
               }
@@ -973,7 +978,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                 username: msg.from?.username,
               });
               const fullContext = [contextBlock, ...(inbound.context ?? [])];
-              const replyText = msg.text || msg.caption;
+              const replyText = routing?.replyText ?? (msg.text || msg.caption);
               const replyInputResponses =
                 inbound.inputResponses && inbound.inputResponses.length > 0
                   ? inbound.inputResponses

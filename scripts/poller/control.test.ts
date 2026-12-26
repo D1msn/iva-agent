@@ -3360,3 +3360,43 @@ test("live address: foreign commands and foreign message buttons do not reach pr
   await handleControl(textUpdate(4105, "/help@IVA_bot"), deps);
   assert.equal(replies.length, 1);
 });
+
+test("live address: rich controls require an owned leading command outside quotes and code", async () => {
+  const { deps, replies } = recordingDeps();
+  const run = (block: object, extra: object = {}) =>
+    handleControl(
+      textUpdate(4111, undefined, {
+        rich_message: { blocks: [block] },
+        ...extra,
+      }),
+      deps,
+    );
+  const cmd = { type: "paragraph", text: "/help@iva_bot" };
+  assert.equal(await run({ ...cmd, text: "/help@other_bot" }), true);
+  assert.equal(await run({ type: "blockquote", blocks: [cmd] }), false);
+  assert.equal(await run({ type: "pre", text: cmd.text }), false);
+  assert.equal(
+    await run({ type: "photo", caption: { text: cmd.text } }),
+    false,
+  );
+  assert.equal(
+    await handleControl(
+      textUpdate(4112, cmd.text, {
+        entities: [
+          { type: "blockquote", offset: 0, length: cmd.text.length },
+          { type: "bot_command", offset: 0, length: cmd.text.length },
+        ],
+      }),
+      deps,
+    ),
+    false,
+  );
+  assert.equal(
+    await run({ ...cmd, text: { type: "code", text: cmd.text } }),
+    false,
+  );
+  assert.equal(await run(cmd, { forward_origin: { type: "user" } }), false);
+  assert.equal(replies.length, 0);
+  assert.equal(await run(cmd), true);
+  assert.equal(replies.length, 1);
+});

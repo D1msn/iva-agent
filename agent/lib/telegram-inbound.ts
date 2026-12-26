@@ -6,6 +6,7 @@
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
 import {
+  canUseBotReply,
   ownsCommand,
   resolveAddress,
   telegramCommand,
@@ -95,6 +96,8 @@ export type TelegramInboundTurn = {
     botUsername?: string;
     isMentioned: boolean;
     useBotReply: boolean;
+    observer: boolean;
+    replyText?: string;
   };
   context?: string[];
 };
@@ -640,15 +643,8 @@ export async function runTelegramInbound(
     const cmd = telegramCommand(part);
     if (cmd && (cmd.control || !ownsCommand(part, receiver, cmd))) return null;
   }
-  const addressParts = partsRaw.map((part, index) =>
-    readings[index].rich ? { ...part, caption: readings[index].text } : part,
-  );
-  const address = resolveAddress(addressParts, receiver, team);
-  const useBotReply =
-    !command &&
-    !peerOrigin &&
-    address.replyToSelf &&
-    (!isGroupChat || address.role === "executor");
+  const address = resolveAddress(partsRaw, receiver, team);
+  const useBotReply = !command && !peerOrigin && canUseBotReply(raw, address);
   const recordDaily = effects.botId === undefined && peerOrigin === null;
   const singleLocationContext =
     partsRaw.length === 1 ? telegramLocationContext(raw) : null;
@@ -672,8 +668,7 @@ export async function runTelegramInbound(
         message.chat.type === "private" ||
         (isGroupChat &&
           (colleaguesEnabled ||
-            resolveAddress([addressParts[index]], receiver, []).role ===
-              "executor"))
+            resolveAddress([part], receiver, []).role === "executor"))
       );
     });
   if (!shouldDispatchAny) {
@@ -831,6 +826,10 @@ export async function runTelegramInbound(
       botUsername: effects.botUsername,
       isMentioned: address.isMentioned,
       useBotReply,
+      observer: isGroupChat && address.role === "observer",
+      ...(useBotReply && singleReading?.rich
+        ? { replyText: singleReading.text }
+        : {}),
     },
     ...(preContext.length
       ? { context: [...preContext, ...(res.context ?? [])] }
@@ -840,7 +839,7 @@ export async function runTelegramInbound(
   // 1b. Команды, которые роутятся в модель (/help, /restart, /new — обрабатывает поллер-мост
   //     out-of-band и сюда НЕ доставляет; здесь — только те, что нужны модели).
   if (command && !peerOrigin) {
-    const cmdText = message.text.trim();
+    const cmdText = command.text;
     const cmd = command.name;
     const rest = cmdText.slice(cmdText.split(/\s+/)[0].length).trim();
     if (cmd === "/task") {

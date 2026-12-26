@@ -1,4 +1,6 @@
 import {
+  canUseBotReply,
+  ownsCommand,
   resolveAddress,
   telegramCommand,
 } from "../../packages/telegram-bots/address.ts";
@@ -18,7 +20,11 @@ import type {
   TelegramQueueUpdate,
 } from "../lib/telegram-queue.ts";
 import { join } from "node:path";
-import { joinUpdates, queueBatchLength } from "../lib/telegram-collect.ts";
+import {
+  joinUpdates,
+  queueBatchLength,
+  savedBatches,
+} from "../lib/telegram-collect.ts";
 import {
   chatBusy,
   chatHeld,
@@ -427,10 +433,7 @@ export async function routeMessageUpdate(
       { botId: receiverBotId, username, isPrimary: !colleagueId },
       colleaguesEnabled ? telegramTeam(env, readColleaguesConfig()) : [],
     );
-    return (
-      address.replyToSelf &&
-      (message.chat?.type === "private" || address.role === "executor")
-    );
+    return canUseBotReply(message, address);
   };
   if (
     update.message &&
@@ -511,6 +514,33 @@ export async function routeMessageUpdate(
   });
 }
 
+// One pass still starts at most one turn. A pin is stable until durable ack;
+// after a restart the receiver's ledger skips already accepted prefixes.
+const replayCursor = new WeakMap<readonly number[], number>();
+
+function replaySlices(head: TelegramQueueUpdate) {
+  const slices = savedBatches(head);
+  if (slices.length === 1) return [];
+  const id = botIdFromUpdate(head);
+  const bot = resolveTelegramBot(id, liveTelegramEnv(process.env));
+  const receiver = {
+    botId: id ?? bot?.botId ?? null,
+    isPrimary: !id,
+    username:
+      bot?.username ?? (id ? readColleague(id)?.username : BOT_USERNAME),
+  };
+  // Number before filtering: a command addressed to another bot must not
+  // shift the deduplication key of any later part.
+  return slices.flatMap((slice, part) => {
+    const message = slice.message;
+    if (!message) return [];
+    const cmd = telegramCommand(message);
+    return cmd && (cmd.control || !ownsCommand(message, receiver, cmd))
+      ? []
+      : [{ slice, part }];
+  });
+}
+
 // Пачка с головы очереди: закреп (queueBatchPins), пока его id с головы, иначе queueBatchLength.
 // Закреп — одна доставка: остаток, который сброс /new оставил от неё (id не обязаны
 // расти), идёт под её же update_id, и ledger eve ответит handled, а не вторым ходом.
@@ -531,6 +561,22 @@ function queueBatch(
     count = queueBatchLength([head, ...rest]);
     pin = replayable.slice(0, count).map((item) => item.updateId);
     pins.set(key, pin);
+  }
+  if (count === 1 && pin.length === 1) {
+    const slices = replaySlices(head);
+    const cursor = replayCursor.get(pin) ?? 0;
+    const next = slices.find(({ part }) => part >= cursor);
+    // If all commands were foreign, let Channel issue the normal handled
+    // receipt. Only the last slice completes the original update_id.
+    if (next) {
+      const { slice, part } = next;
+      const more = next !== slices.at(-1);
+      return {
+        updateIds: [head.update_id],
+        update: more ? { ...slice, iva_replay_part: part } : slice,
+        advance: more ? () => replayCursor.set(pin, part + 1) : undefined,
+      };
+    }
   }
   const batch = replayable.slice(0, count);
   const copies = batch
@@ -675,7 +721,12 @@ export async function drainReadyQueueHeads({
       pins.delete(key);
       continue;
     }
-    const { updateIds, update } = queueBatch(snapshot, key, head, pins);
+    const { updateIds, update, advance } = queueBatch(
+      snapshot,
+      key,
+      head,
+      pins,
+    );
     const timeoutMs = Math.max(
       1,
       Math.min(deliveryTimeoutMs, deadline - now()),
@@ -724,6 +775,10 @@ export async function drainReadyQueueHeads({
           acceptedAt: now(),
         });
       }
+    }
+    if (advance) {
+      advance();
+      continue;
     }
     // Keep a just-accepted batch pinned until its removal is itself durable. If this
     // write fails, the next pass deliberately replays the same batch (at-least-once).

@@ -1440,3 +1440,334 @@ test("live address: UTF-16 caption mentions select two bots; discussion, DMs and
   );
   assert.equal(h.sentTurns.length, 5);
 });
+
+const liveGroup = {
+  date: 1700000000,
+  chat: { id: -100880, type: "supergroup" },
+  from: { id: OWNER_ID, is_bot: false },
+  message_thread_id: 45,
+};
+const rich = (text: unknown) => ({ blocks: [{ type: "paragraph", text }] });
+
+test("live address: replay a saved mixed queue, retry after lost receipt, acknowledge only after the last turn", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const { enqueueQueueFile, loadQueueFile, acknowledgeQueueItems } =
+    await import("./lib/telegram-queue.ts");
+  const key = "-100880:45";
+  const file = join(root, "mixed.json");
+  const saved = (id: number, ...texts: string[]) =>
+    joinUpdates(
+      texts.map((text, i) => ({
+        update_id: id + i,
+        message: { ...liveGroup, message_id: id + i, text },
+      })),
+    );
+  const task = "@iva_main_bot объясни схему";
+  const other = "/tasks@critic_bot";
+  const first = saved(14001, task, other);
+  const second = saved(
+    14003,
+    other,
+    task,
+    "/digest@iva_main_bot",
+    "@critic_bot verify",
+  );
+  await enqueueQueueFile(file, key, first);
+  await enqueueQueueFile(file, key, second);
+  const acks: number[][] = [];
+  let lost = true;
+  let generation = 0;
+  let pins = new Map<string, readonly number[]>();
+  const pass = () =>
+    drainReadyQueueHeads({
+      loadImpl: async () =>
+        (await loadQueueFile(file, { strict: true })).document,
+      runningImpl: () => false,
+      statusImpl: () => ({ status: "idle", generation }),
+      listStatusesImpl: () => [],
+      inFlight: new Map(),
+      pins,
+      settleUntil: new Map(),
+      deliverImpl: async (update) => {
+        const response = await h.postUpdate(addTelegramQueueReceipt(update));
+        if (response.status !== 204) return false;
+        if (response.headers.get("x-iva-telegram-acceptance") === "handled")
+          return "handled";
+        generation += 2;
+        if (lost) {
+          lost = false;
+          return false;
+        }
+        return true;
+      },
+      acknowledgeImpl: async (k, ids) => {
+        acks.push([...ids]);
+        await acknowledgeQueueItems(file, k, ids);
+      },
+    });
+  assert.equal(await pass(), 2);
+  assert.deepEqual(
+    h.sentTurns.map((t) => t.message),
+    [task],
+  );
+  assert.deepEqual(acks, []);
+  assert.equal(await pass(), 1);
+  assert.deepEqual(acks, [[14002]]);
+  lost = true;
+  assert.equal(await pass(), 1);
+  pins = new Map(); // restart after losing the first prefix receipt
+  for (let i = 0; i < 10 && (await pass()) > 0; i++)
+    assert.deepEqual(acks, [[14002]]);
+  assert.deepEqual(acks, [[14002], [14006]]);
+  assert.deepEqual(
+    h.sentTurns.map((t) => t.message),
+    [task, task, "/digest@iva_main_bot", "@critic_bot verify"],
+  );
+  assert.match(
+    h.sentTurns[2].context?.join("\n") ?? "",
+    /только открытые задачи/u,
+  );
+  assert.match(
+    h.sentTurns[3].context?.join("\n") ?? "",
+    /turn_role: observer/u,
+  );
+  await enqueueQueueFile(file, key, second);
+  for (let i = 0; i < 3; i++) await pass();
+  assert.equal(acks.length, 3);
+  assert.equal(h.sentTurns.length, 4);
+});
+
+test("live address: rich commands have one receiver, the group digest restriction and private task arguments", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const message = {
+    ...liveGroup,
+    message_id: 15001,
+    rich_message: rich("/digest@critic_bot"),
+  };
+  const u = { update_id: 15001, message };
+  const enqueueImpl = async () => {};
+  assert.equal(
+    await admitTelegramUpdate(u, { bot: ivaBot, enqueueImpl }),
+    "terminal-drop",
+  );
+  assert.equal(
+    await admitTelegramUpdate(u, { bot: criticBot, enqueueImpl }),
+    "owned",
+  );
+  await h.postUpdate(addTelegramQueueReceipt(u));
+  await h.postUpdate(addTelegramQueueReceipt(u), CRITIC_BOT_ID);
+  assert.equal(h.sentTurns.length, 1);
+  assert.match(
+    h.sentTurns[0].context?.join("\n") ?? "",
+    /только открытые задачи/u,
+  );
+  assert.match(
+    h.sentTurns[0].context?.join("\n") ?? "",
+    /turn_role: executor/u,
+  );
+  for (const [i, text] of ["/tasks", "/task купить молоко"].entries()) {
+    await h.postUpdate({
+      update_id: 15002 + i,
+      message: {
+        ...message,
+        chat: { id: OWNER_ID, type: "private" },
+        message_id: 15002 + i,
+        rich_message: rich({ type: "bold", text }),
+      },
+    });
+  }
+  assert.match(
+    h.sentTurns[1].context?.join("\n") ?? "",
+    /Покажи мой список задач/u,
+  );
+  assert.match(
+    h.sentTurns[2].context?.join("\n") ?? "",
+    /Добавь в список задач: купить молоко/u,
+  );
+});
+
+test("live address: code, quotes and link destinations are not rich addressees", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const text = "@critic_bot";
+  for (const [i, rich_message] of [
+    { blocks: [{ type: "pre", text }] },
+    { blocks: [{ type: "blockquote", ...rich(text) }] },
+    { blocks: [{ type: "pullquote", text }] },
+    rich({ type: "code", text }),
+    rich({ type: "url", text: "label", url: `https://example.test/${text}` }),
+  ].entries()) {
+    await h.postUpdate(
+      {
+        update_id: 16001 + i,
+        message: { ...liveGroup, message_id: 16001 + i, rich_message },
+      },
+      CRITIC_BOT_ID,
+    );
+    assert.match(
+      h.sentTurns[i].context?.join("\n") ?? "",
+      /turn_role: discussion/u,
+    );
+  }
+  await h.postUpdate(
+    {
+      update_id: 16009,
+      message: {
+        ...liveGroup,
+        message_id: 16009,
+        text,
+        entities: [
+          { type: "blockquote", offset: 0, length: text.length },
+          { type: "mention", offset: 0, length: text.length },
+        ],
+      },
+    },
+    CRITIC_BOT_ID,
+  );
+  assert.match(
+    h.sentTurns.at(-1)?.context?.join("\n") ?? "",
+    /turn_role: discussion/u,
+  );
+  await h.postUpdate(
+    {
+      update_id: 16010,
+      message: {
+        ...liveGroup,
+        message_id: 16010,
+        rich_message: rich([
+          { type: "mention", username: "critic_bot", text: "Критик" },
+          { type: "code", text: "@iva_main_bot" },
+        ]),
+      },
+    },
+    CRITIC_BOT_ID,
+  );
+  assert.match(
+    h.sentTurns.at(-1)?.context?.join("\n") ?? "",
+    new RegExp(`target_bot_ids: ${CRITIC_BOT_ID}\\n`),
+  );
+});
+
+test("live address: a pending question ignores a redirected reply to its human anchor but accepts a real answer", async () => {
+  writeTeamSettings(true);
+  const { startIvaServer } = await import("eve/core/server");
+  const { pathToFileURL } = await import("node:url");
+  const local = join(root, "question");
+  mkdirSync(join(local, "agent/channels"), { recursive: true });
+  writeFileSync(
+    join(local, "agent/agent.ts"),
+    `
+    import {MockLanguageModelV4,convertArrayToReadableStream} from "${import.meta.resolve("ai/test")}";
+    export default {model:new MockLanguageModelV4({doStream:async()=>({
+      stream:convertArrayToReadableStream([
+        {type:"text-start",id:"1"},{type:"text-delta",id:"1",delta:"<!-- iva:none -->"},{type:"text-end",id:"1"},
+        {type:"finish",finishReason:{unified:"stop",raw:"stop"},usage:{inputTokens:{total:1},outputTokens:{total:1}}}
+      ])
+    })})};`,
+  );
+  const channelUrl = pathToFileURL(
+    join(process.cwd(), "agent/channels/telegram.ts"),
+  ).href;
+  writeFileSync(
+    join(local, "agent/channels/telegram.ts"),
+    `import {createTelegramChannel} from '${channelUrl}'; export default createTelegramChannel({api:{apiBaseUrl:'${botApiBaseUrl}'}});`,
+  );
+  const core = await startIvaServer({
+    rootDir: local,
+    host: "127.0.0.1",
+    port: 0,
+  });
+  try {
+    const record = core.sessions.create({
+      channelKind: "channel:telegram",
+      channelState: {
+        chatId: "-100880",
+        chatType: "supergroup",
+        messageThreadId: 45,
+        conversationId: "17002",
+        pendingFreeformReplies: { 17002: "R1", 17003: "R2" },
+      },
+      continuationToken: "-100880:45:17001",
+    });
+    core.sessions.rekeyContinuation(record.id, "-100880:45:17002");
+    // Two questions keep the session parked without running a model after one answer.
+    record.pendingInputs = ["R1", "R2"].map((requestId) => ({
+      requestId,
+      batchId: "t:0",
+      turnId: "t",
+      stepIndex: 0,
+      callId: requestId,
+      toolName: "ask_question",
+      prompt: "Pick",
+      input: {},
+      createdAt: new Date().toISOString(),
+    }));
+    record.status = "waiting";
+    core.sessions.save(record);
+    const send = async (id: number, content: object) => {
+      const message = {
+        ...liveGroup,
+        message_id: id,
+        ...content,
+        reply_to_message: { ...liveGroup, message_id: 17001, text: "Вопрос" },
+      };
+      const result = await fetch(
+        `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+          },
+          body: JSON.stringify(
+            addTelegramQueueReceipt({ update_id: id, message }),
+          ),
+        },
+      );
+      assert.equal(result.status, 204);
+      assert.equal(result.headers.get("x-iva-telegram-acceptance"), "turn");
+    };
+    await send(17004, { text: "@critic_bot проверь" });
+    assert.equal(record.pendingInputs[0].response, undefined);
+    const observer = core.sessions.resolveByToken("-100880:45:17004");
+    assert.ok(observer);
+    assert.notEqual(observer.id, record.id);
+    await send(17005, { rich_message: rich("@critic_bot проверь") });
+    assert.equal(record.pendingInputs[0].response, undefined);
+    await send(17006, { text: "Да" });
+    assert.deepEqual(record.pendingInputs[0].response, {
+      requestId: "R1",
+      text: "Да",
+    });
+    assert.equal(record.pendingInputs[1].response, undefined);
+  } finally {
+    await core.close();
+  }
+});
+
+test("live address: a private button keeps its quoted context but cannot mention a bot", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const { applyTelegramButtonTap } = await import("./poller/control.ts");
+  const cb = {
+    id: "tap-1",
+    data: "Continue",
+    message: {
+      message_id: 18001,
+      chat: { type: "private", id: OWNER_ID },
+      from: { id: Number(IVA_BOT_ID), is_bot: true },
+      text: "Ask @iva_main_bot?",
+    },
+    from: liveGroup.from,
+  };
+  const u = { update_id: 18001, callback_query: cb };
+  assert.ok(applyTelegramButtonTap(u, cb));
+  await h.postUpdate(addTelegramQueueReceipt(u));
+  assert.match(String(h.sentTurns[0].message), /@iva_main_bot/u);
+  assert.match(
+    h.sentTurns[0].context?.join("\n") ?? "",
+    /is_mentioned: false/u,
+  );
+});
