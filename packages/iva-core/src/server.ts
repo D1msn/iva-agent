@@ -1828,7 +1828,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     userMessage: string | ModelMessage,
     opts: SessionSendOptions = {},
   ): string | undefined => {
-    const freeformAnswer = freeformAnswerForMessage(record, userMessage);
+    const freeformAnswer = opts.allowFreeformAnswer === false ? null : freeformAnswerForMessage(record, userMessage);
     if (
       freeformAnswer !== null &&
       acceptInputResponses(record, [freeformAnswer], opts.auth)

@@ -115,6 +115,8 @@ export interface ChannelContinuationOps {
 }
 
 export interface SessionSendOptions {
+  /** A separate command or service turn must not answer a pending prompt. */
+  readonly allowFreeformAnswer?: boolean;
   readonly auth?: SessionAuthContext | AuthPrincipal | null;
   readonly context?: readonly string[];
   readonly state?: unknown;

@@ -1162,8 +1162,11 @@ async function handleMessage(
     )
   )
     return true;
-  const text = command?.text ?? (msg.text || "").trim();
-  const captured = await capturePendingInput(msg, text);
+  const text = (
+    command ? readTelegramMessageText(msg).text : msg.text || ""
+  ).trim();
+  // A bold slash token still cancels the wizard; never offer Markdown as a secret.
+  const captured = await capturePendingInput(msg, command?.token ?? text);
   return captured === UNCLAIMED
     ? handleCommand(update, msg, text, io, command?.name)
     : captured;

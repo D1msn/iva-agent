@@ -10,7 +10,15 @@
 //         по времени благодаря сериализации очереди группы).
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1588,6 +1596,43 @@ test("live address: rich commands have one receiver, the group digest restrictio
   );
 });
 
+test("live address: rich /task keeps code and link in the turn and actual daily file", async () => {
+  writeTeamSettings(true);
+  const h = makeHarness();
+  const args = [
+    "проверить ",
+    { type: "code", text: "src/foo.ts" },
+    " и открыть ",
+    { type: "url", text: "пример", url: "https://example.test/guide" },
+  ];
+  const expected =
+    "проверить `src/foo.ts` и открыть [пример](https://example.test/guide)";
+  for (const [i, text] of [
+    ["/task ", ...args],
+    [{ type: "bold", text: "/task@iva_main_bot" }, " ", ...args],
+  ].entries()) {
+    await h.postUpdate({
+      update_id: 15100 + i,
+      message: {
+        ...liveGroup,
+        chat: { id: OWNER_ID, type: "private" },
+        message_id: 15100 + i,
+        rich_message: rich(text),
+      },
+    });
+    assert.ok(
+      h.sentTurns[i].context?.includes(`Добавь в список задач: ${expected}`),
+      h.sentTurns[i].context?.join("\n"),
+    );
+  }
+  const dir = join(vaultPath, "daily");
+  const daily = readdirSync(dir)
+    .map((name) => readFileSync(join(dir, name), "utf8"))
+    .join("\n");
+  assert.ok(daily.includes(`/task ${expected}`));
+  assert.ok(daily.includes(`**/task@iva_main_bot** ${expected}`));
+});
+
 test("live address: code, quotes and link destinations are not rich addressees", async () => {
   writeTeamSettings(true);
   const h = makeHarness();
@@ -1710,8 +1755,8 @@ test("live address: a pending question ignores a redirected reply to its human a
       const message = {
         ...liveGroup,
         message_id: id,
-        ...content,
         reply_to_message: { ...liveGroup, message_id: 17001, text: "Вопрос" },
+        ...content,
       };
       const result = await fetch(
         `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
@@ -1736,6 +1781,50 @@ test("live address: a pending question ignores a redirected reply to its human a
     assert.notEqual(observer.id, record.id);
     await send(17005, { rich_message: rich("@critic_bot проверь") });
     assert.equal(record.pendingInputs[0].response, undefined);
+    for (const [id, content] of [
+      [
+        17007,
+        {
+          text: "Согласен",
+          from: {
+            is_bot: true,
+            id: Number(CRITIC_BOT_ID),
+            username: "critic_bot",
+          },
+        },
+      ],
+      [17008, { text: "/tasks@iva_main_bot" }],
+      [17009, { rich_message: rich("/digest@iva_main_bot") }],
+    ] as const) {
+      await send(id, content);
+      assert.equal(record.pendingInputs[0].response, undefined);
+      const independent = core.sessions.resolveByToken(`-100880:45:${id}`);
+      assert.ok(independent);
+      assert.notEqual(independent.id, record.id);
+    }
+    await send(17010, { message_thread_id: 46, text: "Другая тема" });
+    assert.equal(record.pendingInputs[0].response, undefined);
+    const dm = core.sessions.create({
+      channelKind: "channel:telegram",
+      channelState: { chatId: "42", chatType: "private" },
+      continuationToken: "42::",
+    });
+    dm.pendingInputs = structuredClone(record.pendingInputs);
+    dm.status = "waiting";
+    core.sessions.save(dm);
+    const privateChat = {
+      chat: { id: 42, type: "private" },
+      message_thread_id: undefined,
+      reply_to_message: undefined,
+    };
+    await send(17011, { ...privateChat, text: "/tasks" });
+    assert.equal(dm.pendingInputs[0].response, undefined);
+    assert.equal(dm.pendingTurns?.[0].message, "/tasks");
+    await send(17012, { ...privateChat, text: "Ответ" });
+    assert.deepEqual(dm.pendingInputs[0].response, {
+      requestId: "R1",
+      text: "Ответ",
+    });
     await send(17006, { text: "Да" });
     assert.deepEqual(record.pendingInputs[0].response, {
       requestId: "R1",
@@ -1770,4 +1859,124 @@ test("live address: a private button keeps its quoted context but cannot mention
     h.sentTurns[0].context?.join("\n") ?? "",
     /is_mentioned: false/u,
   );
+});
+
+// ba0e87db wrote one numeric completion for two durable items. The last id
+// can also belong to a singleton, so the two histories must stay distinct.
+test("live address: replay only a proven legacy prefix, never infer it from the tail receipt", async () => {
+  const { traceInboundReceived, traceInboundOutcome } =
+    await import("#lib/trace.ts");
+  const { enqueueQueueFile, loadQueueFile, acknowledgeQueueItems } =
+    await import("./lib/telegram-queue.ts");
+  const h = makeHarness();
+  const key = "-100880:45";
+  const file = join(root, "upgrade.json");
+  const ledger = join(dataPath, "completed-updates.json");
+  const saved = existsSync(ledger) ? readFileSync(ledger, "utf8") : null;
+  try {
+    for (const [i, scenario] of [
+      "joined",
+      "last alone",
+      "different context",
+      "suffix only",
+      "failed batch then singleton",
+      "other topic",
+      "other bot",
+      "new queue",
+      "no receipt",
+    ].entries()) {
+      const id = 19000 + i * 10;
+      const texts = [
+        "@iva_main_bot plan",
+        "@critic_bot test",
+        "@iva_main_bot later",
+      ];
+      const updates = texts.map((text, n) => ({
+        update_id: id + n,
+        message: { ...liveGroup, message_id: id + 100 + n, text },
+      }));
+      for (const u of updates)
+        await enqueueQueueFile(file, key, u, {
+          itemFields: scenario === "new queue" ? { addressed: true } : {},
+        });
+      writeFileSync(
+        ledger,
+        JSON.stringify({
+          botId: IVA_BOT_ID,
+          updates: scenario === "no receipt" ? [] : [id + 1],
+        }),
+      );
+      const carrier = {
+        chat: { id: "-100880", type: "supergroup" },
+        from: { id: "42" },
+        messageId: String(id + 100),
+        text: texts[0],
+        caption: "",
+      };
+      if (scenario !== "last alone") {
+        traceInboundReceived(carrier);
+        traceInboundOutcome(
+          carrier,
+          scenario === "other topic"
+            ? "-100880:46"
+            : scenario === "other bot"
+              ? `bot:${CRITIC_BOT_ID}:${key}`
+              : key,
+          scenario === "suffix only"
+            ? ["not a preface", texts[1]]
+            : [
+                scenario === "different context"
+                  ? "@critic_bot news"
+                  : texts[1],
+              ],
+          true,
+        );
+      }
+      if (scenario === "failed batch then singleton")
+        traceInboundOutcome(
+          { ...carrier, messageId: String(id + 101), text: texts[1] },
+          key,
+          [],
+          true,
+        );
+      const start = h.sentTurns.length;
+      const acks: number[][] = [];
+      for (let j = 0; j < 3; j++) {
+        const left = await drainReadyQueueHeads({
+          loadImpl: async () =>
+            (await loadQueueFile(file, { strict: true })).document,
+          runningImpl: () => false,
+          statusImpl: () => null,
+          listStatusesImpl: () => [],
+          inFlight: new Map(),
+          pins: new Map(),
+          settleUntil: new Map(),
+          deliverImpl: async (u) => {
+            const res = await h.postUpdate(addTelegramQueueReceipt(u));
+            return res.headers.get("x-iva-telegram-acceptance") === "handled"
+              ? "handled"
+              : res.status === 204;
+          },
+          acknowledgeImpl: async (k, ids) => {
+            acks.push([...ids]);
+            await acknowledgeQueueItems(file, k, ids);
+          },
+        });
+        if (!left) break;
+      }
+      assert.deepEqual(
+        h.sentTurns.slice(start).map((t) => t.message),
+        scenario === "joined"
+          ? [texts[2]]
+          : scenario === "no receipt"
+            ? texts
+            : [texts[0], texts[2]],
+        scenario,
+      );
+      assert.deepEqual(acks.flat(), [id, id + 1, id + 2]);
+    }
+  } finally {
+    if (saved === null) rmSync(ledger, { force: true });
+    else writeFileSync(ledger, saved);
+  }
 });

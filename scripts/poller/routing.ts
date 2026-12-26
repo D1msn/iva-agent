@@ -67,6 +67,7 @@ import {
   log,
 } from "./config.ts";
 import { chatKey } from "./offset.ts";
+import { completedLegacyPrefix } from "./legacy-batch.ts";
 import { pacedDeliver, type DeliverOptions } from "./deliver.ts";
 import {
   acknowledgeTelegramQueueItems,
@@ -559,6 +560,13 @@ function queueBatch(
   if (count === 0) {
     const rest = replayable.slice(1).flatMap((item) => item.update ?? []);
     count = queueBatchLength([head, ...rest]);
+    const completed = completedLegacyPrefix(key, replayable, count);
+    if (completed) {
+      return {
+        updateIds: replayable.slice(0, completed).map((item) => item.updateId),
+        update: null,
+      };
+    }
     pin = replayable.slice(0, count).map((item) => item.updateId);
     pins.set(key, pin);
   }
@@ -736,7 +744,8 @@ export async function drainReadyQueueHeads({
     inFlight.set(key, { state: "delivering", baselineGeneration });
     let accepted: DeliveryResult = false;
     try {
-      accepted = await deliverImpl(update, { timeoutMs });
+      accepted =
+        update === null ? "handled" : await deliverImpl(update, { timeoutMs });
     } catch (error) {
       log(
         `queued updates ${updateIds.join(",")} delivery failed:`,

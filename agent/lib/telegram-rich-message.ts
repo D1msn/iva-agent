@@ -299,7 +299,10 @@ const INLINE_MARKS: Record<string, string> = {
   strikethrough: "~~",
 };
 
-export function readRichMessage(value: unknown): RichMessageReading {
+export function readRichMessage(
+  value: unknown,
+  commandToken = "",
+): RichMessageReading {
   const media: TelegramRawMedia[] = [];
   const frames: { parts: string[]; sep: string; wrap: Wrap }[] = [
     { parts: [], sep: BLOCK_SEP, wrap: plainWrap },
@@ -468,8 +471,20 @@ export function readRichMessage(value: unknown): RichMessageReading {
   }
 
   function handleText(node: unknown, mode: Mode): void {
-    if (typeof node === "string")
-      return emit(mode === "code" ? node : escapeLeaf(node));
+    if (typeof node === "string") {
+      // Strip only the already recognised slash token, before applying
+      // Markdown. Its letters can span several formatted text leaves.
+      let text = node;
+      if (commandToken) {
+        text = text.trimStart();
+        const n = Math.min(text.length, commandToken.length);
+        if (text.slice(0, n) === commandToken.slice(0, n)) {
+          commandToken = commandToken.slice(n);
+          text = text.slice(n);
+        } else commandToken = "";
+      }
+      return emit(mode === "code" ? text : escapeLeaf(text));
+    }
     if (Array.isArray(node))
       return run(each(node, (child) => [textTask(child, mode)]));
     if (!isRecord(node)) return;

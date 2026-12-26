@@ -3400,3 +3400,55 @@ test("live address: rich controls require an owned leading command outside quote
   assert.equal(await run(cmd), true);
   assert.equal(replies.length, 1);
 });
+
+test("live address: rich non-text nodes cannot synthesize /new or clear the private queue", async () => {
+  const { enqueueQueueFile, loadQueueFile } =
+    await import("../lib/telegram-queue.ts");
+  const file = join(dataDir, "telegram-queue.json");
+  const queued = {
+    update_id: 4199,
+    message: { chat, from: trustedFrom, message_id: 4199, text: "waiting" },
+  };
+  await enqueueQueueFile(file, "7:", queued);
+  const pending = async () =>
+    (await loadQueueFile(file, { strict: true })).document.queues["7:"]?.map(
+      (item) => item.update,
+    ) ?? [];
+  const gift = {
+    type: "custom_emoji",
+    custom_emoji_id: "12345",
+    alternative_text: "🎁",
+  };
+  let resets = 0;
+  const run = (text: unknown) =>
+    handleControl(
+      textUpdate(4200, undefined, {
+        rich_message: { blocks: [{ type: "paragraph", text }] },
+      }),
+      {
+        replyImpl: async () => null,
+        performResetImpl: (key, target, options) =>
+          queue.performScopedReset(key, target, {
+            ...options,
+            requestResetImpl: async () => {
+              resets++;
+              return { status: "reset" };
+            },
+          }),
+      },
+    );
+  for (const text of [
+    ["/ne", gift, "w"],
+    [gift, "/new"],
+    [{ type: "unknown" }, "/new"],
+    ["/new", gift],
+  ]) {
+    const claimed = await run(text);
+    assert.deepEqual(await pending(), [queued]);
+    assert.equal(resets, 0);
+    assert.equal(claimed, false);
+  }
+  assert.equal(await run("/new"), true);
+  assert.equal(resets, 1);
+  assert.deepEqual(await pending(), []);
+});

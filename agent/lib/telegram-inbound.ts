@@ -45,6 +45,7 @@ import { appendDaily } from "./vault-daily.ts";
 import { buildTelegramReplyContext } from "./telegram-reply-context.ts";
 import {
   asText,
+  readRichMessage,
   readTelegramMessageText,
   type RichMessageReading,
   type TelegramMessageTextReading,
@@ -96,7 +97,7 @@ export type TelegramInboundTurn = {
     botUsername?: string;
     isMentioned: boolean;
     useBotReply: boolean;
-    observer: boolean;
+    separateTurn: boolean;
     replyText?: string;
   };
   context?: string[];
@@ -826,7 +827,10 @@ export async function runTelegramInbound(
       botUsername: effects.botUsername,
       isMentioned: address.isMentioned,
       useBotReply,
-      observer: isGroupChat && address.role === "observer",
+      separateTurn:
+        !!command ||
+        !!peerOrigin ||
+        (isGroupChat && address.role === "observer"),
       ...(useBotReply && singleReading?.rich
         ? { replyText: singleReading.text }
         : {}),
@@ -839,10 +843,12 @@ export async function runTelegramInbound(
   // 1b. Команды, которые роутятся в модель (/help, /restart, /new — обрабатывает поллер-мост
   //     out-of-band и сюда НЕ доставляет; здесь — только те, что нужны модели).
   if (command && !peerOrigin) {
-    const cmdText = command.text;
+    const cmdText = carrierReading.text.trim();
     const cmd = command.name;
-    const rest = cmdText.slice(cmdText.split(/\s+/)[0].length).trim();
     if (cmd === "/task") {
+      const rest = carrierReading.rich
+        ? readRichMessage(raw.rich_message, command.token).text.trim()
+        : cmdText.slice(command.token.length).trim();
       if (recordDaily) appendDaily("[text]", dailyMessageText(cmdText, raw));
       await startTypingIfAddressed();
       return withPre({

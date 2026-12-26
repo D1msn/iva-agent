@@ -73,6 +73,7 @@ function richAddressText(value: unknown): string | null {
       typeof type === "string" &&
       (excluded.has(type) ||
         type === "buttons" ||
+        type === "custom_emoji" ||
         type === "mathematical_expression" ||
         type === "url")
     ) {
@@ -89,7 +90,10 @@ function richAddressText(value: unknown): string | null {
       out.push(handle);
       return;
     }
+    // A visible leaf without text (including future Bot API types) is not
+    // transparent: neither 🎁/new nor /ne🎁w is a control command.
     if (node.text !== undefined) visit(node.text, depth + 1);
+    else if (node.blocks === undefined) out.push("\uFFFC");
     // Only the body can carry commands. Captions are mention-only, just
     // like a plain caption. Never descend into media or callback payloads.
     for (const key of ["summary", "blocks", "items", "cells", "caption"]) {
@@ -231,7 +235,7 @@ export function telegramCommand(message: Raw) {
     return null;
   return {
     name,
-    text: text.trimEnd(),
+    token: match[0],
     target: match[2]?.toLowerCase(),
     control: (OUT_OF_BAND_COMMANDS as readonly string[]).includes(name),
   };

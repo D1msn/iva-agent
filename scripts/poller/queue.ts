@@ -412,7 +412,8 @@ export const enqueueTelegramQueueUpdate = (
     return enqueueImpl(QUEUE_FILE, chatKey, update, {
       strict: true,
       ...(enqueuedAt === undefined ? {} : { now: () => enqueuedAt }),
-      ...(fields === undefined ? {} : { itemFields: fields }),
+      // Only pre-addressing records need the one-off beta receipt check.
+      itemFields: { ...fields, addressed: true },
     });
   });
 
