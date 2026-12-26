@@ -1,3 +1,4 @@
+import type { PublicPost } from "./telegram-topic.ts";
 import type { LanguageModel, ModelMessage } from "ai";
 import type { TurnStepPolicy } from "./step-ceiling.ts";
 import type { McpToolExecutor, ToolExecutor } from "./tool-broker.ts";
@@ -109,12 +110,14 @@ export interface DisabledToolSentinel {
 export type TurnPolicy = "cancel" | "queue" | "steer" | "reject";
 
 export interface ChannelContinuationOps {
+  readonly publishPost?: (post: PublicPost) => void;
   readonly continuation?: {
     rekey(token: string): void;
   };
 }
 
 export interface SessionSendOptions {
+  readonly publicPosts?: readonly PublicPost[];
   /** A separate command or service turn must not answer a pending prompt. */
   readonly allowFreeformAnswer?: boolean;
   readonly auth?: SessionAuthContext | AuthPrincipal | null;
@@ -127,6 +130,7 @@ export interface SessionSendOptions {
 }
 
 export interface SessionRespondOptions {
+  readonly publicPosts?: readonly PublicPost[];
   readonly auth?: SessionAuthContext | AuthPrincipal | null;
   readonly context?: readonly string[];
   readonly state?: unknown;

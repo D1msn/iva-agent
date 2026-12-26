@@ -146,6 +146,8 @@ export interface ToolLoopStepModel {
 }
 
 export interface RunToolLoopInput {
+  /** Read-only public context, never a worker message or part of its checkpoint. */
+  readonly publicHistory?: ModelMessage[];
   readonly sessionId: string;
   readonly turnId: string;
   readonly messages: ModelMessage[];
@@ -614,7 +616,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
   let lastStepInputTokens = 0;
   let lastStepCacheReadTokens = 0;
 
-  const systemTokens = Math.ceil(input.systemPrompt.length / 4);
+  const systemTokens = Math.ceil(input.systemPrompt.length / 4) + estimateTokens(input.publicHistory ?? []);
   const beforeInitialApplyLen = messages.length;
   messages = applyPendingBackgroundCheckpoint(
     messages,
@@ -856,7 +858,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
             const stream = streamText({
               model: stepModel.model,
               system: input.systemPrompt,
-              messages: callMessages,
+              messages: input.publicHistory?.length ? [...input.publicHistory, ...callMessages] : callMessages,
               tools: aiTools,
               toolChoice: protectionStep && keepSchemas ? "none" : "auto",
               maxRetries: 0,
@@ -1067,6 +1069,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
         failedAttemptInputTokens: compaction.failedAttemptInputTokens,
       };
       if (
+        !input.publicHistory &&
         !preStepCompactionFailed &&
         !compaction.pendingSummary &&
         !compaction.backgroundInFlight &&

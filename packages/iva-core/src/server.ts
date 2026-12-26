@@ -54,6 +54,7 @@ import {
 import { createMcpConnectionClient } from "./mcp-client.ts";
 import { SessionManager, type PendingInputRequest, type StoredSessionRecord } from "./sessions.ts";
 import { ToolBroker } from "./tool-broker.ts";
+import { TelegramTopics, topicKey, topicRule, type PublicPost } from "./telegram-topic.ts";
 import { resolveTelegramInputResponses } from "./telegram.ts";
 import { defaultTurnStepPolicy, legacyTurnStepPolicy, sanitizeTurnStepPolicy } from "./step-ceiling.ts";
 import {
@@ -419,6 +420,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   }
 
   const sessions = new SessionManager(join(dataDir, "sessions"));
+  const topics = new TelegramTopics(sessions);
+  const publicKey = (rec: StoredSessionRecord) => rec.channelKind === "channel:telegram" ? topicKey(rec.channelState) : undefined;
   const broker = new ToolBroker({
     spillDir: join(dataDir, "tool-outputs"),
     mcpToolExecutor: app.agentConfig.mcpToolExecutor,
@@ -456,6 +459,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     const eventsRecord = channel?.events;
     const handler = eventsRecord?.[event.type];
     if (!channel || typeof handler !== "function") return;
+    const key = publicKey(record);
     const sessionHandle = {
       id: record.id,
       auth: record.auth ?? undefined,
@@ -478,7 +482,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     try {
       await (handler as (data: unknown, ch: unknown, c: unknown) => Promise<void>)(
         event.data,
-        { ...(channelCtx as Record<string, unknown>), continuation: sessionHandle.continuation },
+        { continuation: sessionHandle.continuation, ...(channelCtx as Record<string, unknown>),
+          ...(key ? { publishPost: (post: PublicPost) => topics.append(key, [post]) } : {}) },
         ctx,
       );
       sessions.save(record);
@@ -1195,6 +1200,13 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         record.channelState = { ...record.channelState, ...(request.opts.state as Record<string, unknown>) };
       }
     }
+    if (publicKey(record) && !first.continuation) {
+      // Private scratch is valid only inside a single job (including HITL).
+      record.auth = normalizeSessionAuth(first.opts.auth);
+      if (first.opts.state) record.channelState = { ...(first.opts.state as Record<string, unknown>) };
+      record.messages = [];
+      record.compaction = { compactionEpoch: record.compaction.compactionEpoch + 1 };
+    }
     const abortController = new AbortController();
     let brokerToken = "";
     const turnId = sessions.beginTurn(record.id, abortController, () => {
@@ -1212,6 +1224,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       );
     } finally {
       if (brokerToken) broker.revokeGrant(brokerToken);
+      if (publicKey(record)) await deliveries.get(record.id);
       sessions.endTurn(record.id, turnId);
       if (first.inputBatchId !== undefined) finishInputContinuation(record, first.inputBatchId);
     }
@@ -1338,6 +1351,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           .join("\n");
         instructionParts.push(`## Available skills (call load_skill before applying)\n${catalog}`);
       }
+      const key = publicKey(record);
+      if (key) instructionParts.push(topicRule);
       const systemPrompt = instructionParts.join("\n\n");
 
       const grant = broker.issueGrant({
@@ -1400,13 +1415,18 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         fallbackStepPolicy,
       );
 
+      const firstStep = key ? await resolveModelForSession(turnId, 0, hookCtx) : undefined;
+      const publicHistory = key && firstStep ? await topics.history(key,
+        record.channelState.currentPostIds as number[] ?? [], firstStep,
+        Math.ceil(systemPrompt.length / 4) + estimateTokens(record.messages), abortController.signal) : undefined;
       const resolveStepModel = (stepIndex: number): Promise<ToolLoopStepModel> =>
-        resolveModelForSession(turnId, stepIndex, hookCtx);
+        stepIndex === 0 && firstStep ? Promise.resolve(firstStep) : resolveModelForSession(turnId, stepIndex, hookCtx);
 
       const result = await runToolLoop({
         sessionId: record.id,
         turnId,
         messages: record.messages,
+        publicHistory,
         systemPrompt,
         broker,
         grant,
@@ -1609,7 +1629,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   };
 
   const canCoalesceSessionTurn = (item: SessionQueueItem): item is SessionTurnQueueItem =>
-    item.kind === "turn" && item.userMessage !== null && !item.continuation;
+    item.kind === "turn" && item.userMessage !== null && !item.continuation && !publicKey(item.record);
 
   const estimateQueueItemTokens = (item: SessionTurnQueueItem): number => {
     if (item.userMessage === null) return 0;
@@ -1828,7 +1848,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     userMessage: string | ModelMessage,
     opts: SessionSendOptions = {},
   ): string | undefined => {
-    const freeformAnswer = opts.allowFreeformAnswer === false ? null : freeformAnswerForMessage(record, userMessage);
+    if (record.channelKind === "telegram-public") throw new Error("Not a runnable session");
+    const freeformAnswer = publicKey(record) || opts.allowFreeformAnswer === false ? null : freeformAnswerForMessage(record, userMessage);
     if (
       freeformAnswer !== null &&
       acceptInputResponses(record, [freeformAnswer], opts.auth)
@@ -1910,7 +1931,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
   const compactSessionNow = (sessionId: string): Promise<CompactSessionResult> => {
     const existing = sessions.get(sessionId);
-    if (!existing) return Promise.resolve({ status: "no_active_session" });
+    if (!existing || existing.channelKind === "telegram-public") return Promise.resolve({ status: "no_active_session" });
 
     return enqueueSessionCompactOp(sessionId, async (): Promise<CompactSessionResult> => {
       const record = sessions.get(sessionId);
@@ -2204,8 +2225,14 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     from: (token) => ({
       send: (msg, opts) => {
         const normalizedAuth = normalizeSessionAuth(opts?.auth);
+        const state = opts?.state as Record<string, unknown> | undefined;
+        const key = channelName === "telegram" ? topicKey(state) : undefined;
+        if (key) topics.append(key, opts?.publicPosts ?? []);
+        const existing = sessions.resolveByToken(token);
+        // A parked question keeps its own aliases and private scratch; an
+        // unrelated turn must neither consume it nor block the group queue.
         const rec =
-          sessions.resolveByToken(token) ??
+          (key && existing?.pendingInputs?.length ? null : existing) ??
           sessions.create({
             channelKind: `channel:${channelName}`,
             auth: normalizedAuth,
@@ -2217,13 +2244,42 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       },
       respond: (responses, opts) => {
         const existing = sessions.resolveByToken(token);
+        const state = opts?.state as Record<string, unknown> | undefined;
+        const key = channelName === "telegram" ? topicKey(state) : undefined;
+        if (key) topics.append(key, opts?.publicPosts ?? []);
         if (!existing) {
           return Promise.resolve({
             ...makeSessionApi(""),
             status: "no_active_session",
           });
         }
-        const accepted = acceptInputResponses(existing, responses, opts?.auth);
+        const current = normalizeSessionAuth(opts?.auth)?.current;
+        let resolved = responses;
+        let eligible = true;
+        if (key || publicKey(existing)) {
+          const previous = existing.channelState;
+          const callback = typeof state?.conversationId === "string" &&
+            Array.isArray(previous.questionMessageIds) && previous.questionMessageIds.includes(state.conversationId);
+          eligible = current?.principalType === "user" &&
+            (previous.triggeringUserId == null || previous.triggeringUserId === current.attributes.user_id) &&
+            (key ? ((previous.topicFence ?? 0) === state?.topicFence && (!previous.publicTopic || publicKey(existing) === key)) : callback);
+          const anchor = responses[0];
+          if (anchor?.requestId.startsWith("telegram_anchor:")) {
+            const pending = existing.pendingInputs?.find((p) => !p.response);
+            if (typeof previous.triggeringMessageId === "string" && anchor.requestId !== `telegram_anchor:${previous.triggeringMessageId}`) eligible = false;
+            resolved = pending ? [{...anchor, requestId: pending.requestId}] : [];
+          }
+        }
+        // The continuation already includes these answers as tool results.
+        const previousIds = existing.channelState.currentPostIds as number[] | undefined;
+        if (eligible && key && existing.pendingInputs?.length) {
+          existing.channelState.currentPostIds = [...(previousIds ?? []), ...(opts?.publicPosts ?? []).map((p) => p.id)];
+        }
+        const accepted = eligible && acceptInputResponses(existing, resolved, opts?.auth);
+        if (!accepted && eligible && key && existing.channelState.currentPostIds !== previousIds) {
+          existing.channelState.currentPostIds = previousIds;
+          sessions.save(existing);
+        }
         return Promise.resolve({
           ...makeSessionApi(existing.id),
           status: accepted ? "accepted" : "ignored",

@@ -1,3 +1,4 @@
+import type { PublicPost } from "./telegram-topic.ts";
 import { timingSafeEqual } from "node:crypto";
 import type { ModelMessage } from "ai";
 import { defineChannel, POST } from "./definitions.ts";
@@ -146,6 +147,10 @@ export interface TelegramChannelState extends TelegramHitlState {
   triggeringUserId?: string | null;
   // Immutable origin, unlike conversationId which follows replies and rekeys.
   triggeringMessageId?: string;
+  publicTopic?: boolean;
+  topicFence?: number;
+  currentPostIds?: number[];
+  questionMessageIds?: string[];
   pendingAuthMessageIds?: Record<string, string>;
 }
 
@@ -197,6 +202,8 @@ export interface TelegramInboundResultObject {
     readonly isMentioned: boolean;
     readonly useBotReply: boolean;
     readonly separateTurn?: boolean;
+    readonly topicFence?: number;
+    readonly publicPosts?: readonly PublicPost[];
     readonly replyText?: string;
   };
   readonly auth: AuthPrincipal | SessionAuthContext | null;
@@ -788,7 +795,7 @@ function buildHandle(
       if (!first) first = posted;
       if (posted.id && (state.chatType === "group" || state.chatType === "supergroup") && state.chatId) {
         state.conversationId = posted.id;
-        session?.continuation?.rekey(
+        if (!state.publicTopic || body.reply_markup) session?.continuation?.rekey(
           telegramContinuationToken({
             chatId: state.chatId,
             conversationId: posted.id,
@@ -964,6 +971,13 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                   mergedState.conversationId = msg.messageId;
                 }
               }
+              const shared = routing?.topicFence !== undefined &&
+                (msg.chat.type === "group" || msg.chat.type === "supergroup");
+              if (shared) {
+                mergedState.publicTopic = true;
+                mergedState.topicFence = routing.topicFence;
+                mergedState.currentPostIds = routing.publicPosts?.map((post) => post.id) ?? [];
+              }
               const token = telegramContinuationToken({
                 chatId: mergedState.chatId ?? msg.chat.id,
                 conversationId: mergedState.conversationId ?? undefined,
@@ -993,8 +1007,14 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                         }),
                       ]
                     : undefined;
-              if (replyInputResponses && replyInputResponses.length > 0) {
-                const result = await from(token).respond(replyInputResponses, {
+              // A reply to the *initiating* human post may answer a pending
+              // question. It is not a freeform answer to an arbitrary topic turn.
+              const responses = replyInputResponses ?? (shared && !routing.separateTurn &&
+                msg.replyToMessage && !msg.replyToMessage.from?.isBot && replyText.trim()
+                ? [{ requestId: `telegram_anchor:${msg.replyToMessage.messageId}`, text: replyText }] : undefined);
+              if (responses && responses.length > 0) {
+                const result = await from(token).respond(responses, {
+                  ...(shared ? {publicPosts: routing.publicPosts} : {}),
                   auth: inbound.auth,
                   context: fullContext,
                   state: mergedState,
@@ -1002,8 +1022,12 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                 if (result.status !== "ignored" && result.status !== "no_active_session") return;
               }
               const outboundMessage = inbound.message ?? replyText;
-              await from(token).send(outboundMessage, {
-                ...(routing?.separateTurn ? { allowFreeformAnswer: false } : {}),
+              const worker = shared ? telegramContinuationToken({
+                chatId: msg.chat.id, messageThreadId: msg.messageThreadId,
+              }) : token;
+              await from(worker).send(outboundMessage, {
+                ...(shared ? { publicPosts: routing.publicPosts } : {}),
+                ...(shared || routing?.separateTurn ? { allowFreeformAnswer: false } : {}),
                 auth: inbound.auth,
                 context: fullContext,
                 state: mergedState,
