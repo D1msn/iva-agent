@@ -57,6 +57,7 @@ const SYSTEM_PATHS: Readonly<Record<string, PathClass>> = {
   "agent/channels/telegram.ts": "model",
   "agent/lib/model-auth-alert.ts": "unreachable",
   "agent/lib/outbox.ts": "transport",
+  "agent/lib/telegram-acceptance.ts": "screen", // static choice, before session dispatch
   "agent/lib/telegram-question.ts": "model",
   "packages/alert-state/index.ts": "transport",
   "packages/iva-core/src/telegram.ts": "transport",

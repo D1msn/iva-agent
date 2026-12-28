@@ -1,0 +1,282 @@
+import { rememberPrivatePost, routePrivateTopic } from "#lib/private-topics.ts";
+import { processTelegramUpdate } from "./main.ts";
+import { admitTelegramUpdate } from "./inbox.ts";
+import { applyTelegramButtonTap } from "./control.ts";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { dataDir } from "#lib/data-dir.ts";
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  parseTelegramUpdate,
+  telegramContinuationToken,
+} from "eve/channels/telegram";
+import { preparePeerBotWebhookRequest } from "#lib/telegram-acceptance.ts";
+import type { TelegramQueueUpdate } from "../lib/telegram-queue.ts";
+import { chatKey } from "./offset.ts";
+import { inboxKeyFor } from "./inbox.ts";
+
+const env = { TELEGRAM_ALLOWED_USER_IDS: "41,42" };
+const bot = {
+  botId: "70",
+  token: "test",
+  isPrimary: true,
+  username: "sample_bot",
+};
+const chat = { type: "private", id: 41 };
+const owner = { id: 41, is_bot: false, first_name: "User" };
+const author = { id: 70, is_bot: true, first_name: "Bot" };
+const original = {
+  chat,
+  from: author,
+  message_id: 7,
+  message_thread_id: 83,
+  is_topic_message: true,
+  date: 1,
+  text: "first",
+};
+const incoming = (
+  fields: Record<string, unknown> = {},
+): TelegramQueueUpdate => ({
+  update_id: 27,
+  message: {
+    chat,
+    from: owner,
+    message_id: 9,
+    date: 2,
+    text: "next",
+    ...fields,
+  },
+});
+const request = (body: unknown) =>
+  new Request("https://example.invalid/", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+void test("authenticated Reply without outer topic keeps original through webhook, inbox and continuation", async () => {
+  const prepared = await preparePeerBotWebhookRequest(
+    request(incoming({ reply_to_message: original })),
+    { env, resolvedBot: bot, authenticated: true },
+  );
+  const update = (await prepared.request.json()) as TelegramQueueUpdate;
+  assert.equal(inboxKeyFor(update), "41:83:41");
+  assert.equal(chatKey(update), "41:83");
+  const parsed = parseTelegramUpdate(update);
+  assert.ok(parsed?.kind === "message");
+  assert.equal(
+    telegramContinuationToken({
+      chatId: parsed.message.chat.id,
+      messageThreadId: parsed.message.messageThreadId,
+    }),
+    "41:83:",
+  );
+});
+
+void test("primary owner: explicit topic wins, General is not a fabricated topic, no guessing from activity", async () => {
+  for (const [fields, want] of [
+    [
+      {
+        message_thread_id: 101,
+        is_topic_message: true,
+        reply_to_message: original,
+      },
+      "41:101",
+    ],
+    [{ message_thread_id: 1, reply_to_message: original }, "41:83"],
+    [
+      { message_thread_id: original.message_id, reply_to_message: original },
+      "41:83",
+    ],
+    [{ message_thread_id: 1 }, "41:"],
+    [{ is_topic_message: false }, "41:"],
+  ] as const) {
+    const u = incoming(fields);
+    assert.equal(await routePrivateTopic(u, bot, env), undefined);
+    assert.equal(chatKey(u), want);
+  }
+  for (const fields of [
+    {},
+    { message_thread_id: -2 },
+    { reply_to_message: { ...original, from: { ...author, id: 80 } } },
+    { reply_to_message: { ...original, chat: { ...chat, id: 42 } } },
+    { reply_to_message: { ...original, forward_origin: {} } },
+    {
+      reply_to_message: {
+        ...original,
+        message_id: 990,
+        message_thread_id: undefined,
+      },
+    },
+    { external_reply: {}, reply_to_message: original },
+  ]) {
+    const u = incoming(fields);
+    const q = await routePrivateTopic(u, bot, env);
+    assert.match(q?.text ?? "", /В какой теме/u);
+    assert.doesNotMatch(q!.text, /next|first/u);
+  }
+});
+
+void test("confirmed posts, not guesses: same IDs scoped to bot, owner, root and topic; no text in storage", async () => {
+  const p = { ...bot, botId: "75" };
+  const ids = [100, 101, 102];
+  await Promise.all(
+    ids.map((id, i) =>
+      rememberPrivatePost(
+        p,
+        "41",
+        [null, 92, 93][i],
+        { ok: true, result: { message_id: id, chat, text: "do not persist" } },
+        env,
+      ),
+    ),
+  );
+  await rememberPrivatePost(
+    p,
+    "41",
+    777,
+    { ok: false, result: { message_id: 103 } },
+    env,
+  );
+  const contents = await readFile(
+    join(dataDir(), "private-topics", "75-41.json"),
+    "utf8",
+  );
+  assert.doesNotMatch(contents, /do not persist|777/u);
+  const reply = (id: number) =>
+    incoming({
+      reply_to_message: { chat, from: { ...author, id: 75 }, message_id: id },
+    });
+  for (const [i, want] of ["41:", "41:92", "41:93"].entries()) {
+    const u = reply(ids[i]);
+    assert.equal(await routePrivateTopic(u, p, env), undefined);
+    assert.equal(chatKey(u), want);
+  }
+  assert.ok(await routePrivateTopic(reply(103), p, env));
+  const conflict = reply(101);
+  conflict.message!.reply_to_message!.message_thread_id = 93;
+  assert.ok(await routePrivateTopic(conflict, p, env));
+  for (const u of [
+    incoming({
+      chat: { id: 42, type: "private" },
+      from: { ...owner, id: 42 },
+      reply_to_message: original,
+    }),
+    incoming({
+      chat: { id: -41, type: "supergroup" },
+      reply_to_message: original,
+    }),
+    incoming({ from: author, reply_to_message: original }),
+    { ...reply(101), update_id: 2 ** 52 },
+    { ...reply(101), iva_bot_id: "75" },
+  ]) {
+    const before = structuredClone(u);
+    assert.equal(await routePrivateTopic(u, p, env), undefined);
+    assert.deepEqual(u, before);
+  }
+  const other = reply(101);
+  assert.ok(
+    await routePrivateTopic(
+      other,
+      { ...bot, botId: "76" },
+      { ...env, TELEGRAM_PRIVATE_TOPICS: "on" },
+    ),
+  );
+  const cb = {
+    update_id: 71,
+    callback_query: {
+      id: "b",
+      from: owner,
+      data: "ok",
+      message: { message_id: 102, chat, from: { ...author, id: 75 } },
+    },
+  };
+  const tap: TelegramQueueUpdate = structuredClone(cb);
+  assert.equal(await routePrivateTopic(tap, p, env), undefined);
+  assert.equal(inboxKeyFor(tap), "callback:41:93");
+  assert.ok(
+    applyTelegramButtonTap(
+      tap,
+      tap.callback_query! as Parameters<typeof applyTelegramButtonTap>[1],
+    ),
+  );
+  assert.equal(inboxKeyFor(tap), "41:93:41");
+  cb.callback_query.message.message_id = 401;
+  assert.equal((await routePrivateTopic(cb, p, env))?.callbackId, "b");
+});
+
+void test("poller resolves before control and enqueue; choice never enters either conversation", async (t) => {
+  t.mock.method(globalThis, "fetch", () => {
+    throw new Error("network forbidden");
+  });
+  const old = process.env.TELEGRAM_ALLOWED_USER_IDS;
+  process.env.TELEGRAM_ALLOWED_USER_IDS = "41";
+  t.after(() => {
+    if (old === undefined) delete process.env.TELEGRAM_ALLOWED_USER_IDS;
+    else process.env.TELEGRAM_ALLOWED_USER_IDS = old;
+  });
+  const seen: string[] = [];
+  for (const [idx, u] of [
+    incoming({ reply_to_message: original }),
+    incoming({ message_thread_id: 84 }),
+    incoming(),
+    incoming({ message_thread_id: 1 }),
+  ].entries()) {
+    u.update_id += idx;
+    u.message!.message_id = 201 + idx;
+    const result = await processTelegramUpdate(u, 27 + idx, {
+      topicBot: bot,
+      saveOffsetImpl: async () => {},
+      askTopicImpl: (pick) => {
+        assert.match(pick.text, /sample_bot\/83/u);
+        seen.push("ask");
+        return Promise.resolve();
+      },
+      handleControlImpl: (up) => {
+        seen.push(`control:${chatKey(up)}`);
+        return Promise.resolve(false);
+      },
+      admitImpl: (up) =>
+        admitTelegramUpdate(up, {
+          bot,
+          allowedUserIds: new Set(["41"]),
+          enqueueImpl: (key, candidate) => {
+            seen.push(key);
+            assert.equal(chatKey(candidate), chatKey(up));
+            return Promise.resolve();
+          },
+        }),
+    });
+    assert.equal(result.offset, u.update_id + 1);
+  }
+  assert.deepEqual(seen, [
+    "control:41:83",
+    "41:83:41",
+    "control:41:84",
+    "41:84:41",
+    "ask",
+    "control:41:",
+    "41::41",
+  ]);
+});
+
+void test("webhook: no routing from unverified or colleague payloads, and no rebinding a queued envelope", async () => {
+  for (const [authenticated, b, queued] of [
+    [false, bot, false],
+    [true, { ...bot, isPrimary: false }, false],
+    [true, bot, true],
+  ] as const) {
+    const req = request(incoming({ reply_to_message: original }));
+    if (queued) req.headers.set("x-iva-queued-address", "1");
+    const prepared = await preparePeerBotWebhookRequest(req, {
+      env,
+      resolvedBot: b,
+      authenticated,
+    });
+    assert.equal(
+      chatKey((await prepared.request.json()) as TelegramQueueUpdate),
+      "41:",
+    );
+  }
+});

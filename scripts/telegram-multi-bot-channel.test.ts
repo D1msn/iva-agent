@@ -650,3 +650,82 @@ void test("send_file and outboxTransport sendWidget use the recipient colleague 
     globalThis.fetch = savedFetch;
   }
 });
+
+void test("private Reply from All and subsequent Reply to the confirmed answer reuse the topic, never root", async () => {
+  const { calls, stubFetch } = createStubBotApi();
+  const channel = createTelegramChannel({
+    api: { fetch: stubFetch },
+    env: () => process.env,
+  });
+  const route = channel.routes.find(
+    (r) =>
+      r.transport !== "websocket" &&
+      r.method === "POST" &&
+      r.path === TELEGRAM_ACCEPTANCE_ROUTE,
+  );
+  assert.ok(route && route.transport !== "websocket");
+  const { args, byAddress } = createRouteHarness();
+  const chat = { type: "private", id: 42 };
+  const from = { id: 42, is_bot: false, first_name: "Owner" };
+  const send = async (id: number, extra: Record<string, unknown>) => {
+    const res = await route.handler(
+      webhookRequest(TELEGRAM_ACCEPTANCE_ROUTE, {
+        update_id: id,
+        message: {
+          date: 1700000000,
+          message_id: id,
+          chat,
+          from,
+          text: "question",
+          ...extra,
+        },
+      }),
+      args,
+    );
+    assert.equal(res.status, 204);
+  };
+  await send(860, { message_thread_id: 61, is_topic_message: true });
+  const session = byAddress.get("42:61:");
+  assert.ok(session);
+  await send(861, {
+    reply_to_message: { chat, from, message_id: 860, text: "question" },
+  });
+  const adapter = (channel as unknown as { adapter: RuntimeAdapter }).adapter;
+  await runChannelEvent(
+    adapter,
+    "message.completed",
+    session.id,
+    session.state,
+    {
+      turnId: "turn-topic",
+      stepIndex: 0,
+      finishReason: "stop",
+      message: "Topic answer",
+    },
+  );
+  const sent = calls.find(
+    (c) => c.method === "sendMessage" || c.method === "sendRichMessage",
+  );
+  assert.ok(sent);
+  assert.equal(sent.token, IVA_TOKEN);
+  assert.equal(sent.body.message_thread_id, 61);
+  const postedId = 101 + calls.indexOf(sent);
+  await send(862, {
+    reply_to_message: {
+      chat,
+      from: { id: Number(IVA_BOT_ID), is_bot: true, first_name: "Bot" },
+      message_id: postedId,
+      text: "Topic answer",
+    },
+  });
+  assert.deepEqual([...byAddress.keys()], ["42:61:"]);
+  assert.equal(
+    calls.filter(
+      (c) => c.method === "sendMessage" || c.method === "sendRichMessage",
+    ).length,
+    1,
+  );
+  await send(863, {});
+  assert.deepEqual([...byAddress.keys()], ["42:61:"]);
+  assert.match(String(calls.at(-1)?.body.text), /В какой теме/u);
+});

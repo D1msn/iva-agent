@@ -1,3 +1,8 @@
+import {
+  routePrivateTopic,
+  rememberPrivatePost,
+  type TopicChoice,
+} from "#lib/private-topics.ts";
 import { reconcileDeferred } from "../lib/deferred-command.ts";
 import { chatHeld, chatState, listChatStatuses } from "#lib/run-status.ts";
 import { launchIvaCommand } from "./update-flow.ts";
@@ -222,17 +227,40 @@ export async function handleControlSafely(
   }
 }
 
+async function askPrivateTopic(pick: TopicChoice) {
+  if (pick.callbackId) {
+    await tg("answerCallbackQuery", {
+      callback_query_id: pick.callbackId,
+      text: pick.text,
+      show_alert: true,
+    });
+    return;
+  }
+  const result = await reply(pick.chatId, pick.text);
+  if (!result) throw new Error("topic clarification failed");
+  await rememberPrivatePost(
+    BOTS.find((b) => b.isPrimary) ?? null,
+    pick.chatId,
+    null,
+    { ok: true, result },
+  );
+}
+
 export async function processTelegramUpdate(
   update: Parameters<typeof handleControl>[0],
   offset: number,
   {
     handleControlImpl = handleControl,
     admitImpl = admitTelegramUpdate,
+    topicBot = BOTS.find((b) => b.isPrimary) ?? null,
+    askTopicImpl = askPrivateTopic,
     saveOffsetImpl = saveOffset,
     logImpl = log,
   }: {
     handleControlImpl?: typeof handleControl;
     admitImpl?: typeof admitTelegramUpdate;
+    topicBot?: TelegramBotConfig | null;
+    askTopicImpl?: typeof askPrivateTopic;
     saveOffsetImpl?: (offset: number) => Promise<void>;
     logImpl?: (...args: unknown[]) => void;
   } = {},
@@ -241,11 +269,32 @@ export async function processTelegramUpdate(
   // not fall through to a model or the ordinary control retry/release policy.
   let consumed = false;
   try {
-    if (update.message && !update.callback_query && update.update_id >= 0)
+    // Secret collection and bridge-only flows keep their existing priority.
+    if (
+      topicBot?.isPrimary &&
+      !(
+        update.message?.chat?.type === "private" &&
+        control.hasPendingPrivateInput(update.message)
+      )
+    ) {
+      const pick = await routePrivateTopic(update, topicBot);
+      if (pick) {
+        consumed = true;
+        await askTopicImpl(pick).catch(() =>
+          logImpl("private topic clarification unavailable"),
+        );
+      }
+    }
+    if (
+      !consumed &&
+      update.message &&
+      !update.callback_query &&
+      update.update_id >= 0
+    )
       consumed = await groupIngress(update.message);
   } catch (error) {
     logImpl(
-      "group ingress failed; retaining update",
+      "Telegram ingress failed; retaining update",
       update.update_id,
       errorMessage(error),
     );
@@ -502,6 +551,7 @@ export async function runBotPollLoop({
     ((update: TelegramQueueUpdate, currentOffset: number) => {
       const tagged = tagUpdateWithBot(update, bot);
       return processTelegramUpdate(tagged, currentOffset, {
+        topicBot: bot,
         handleControlImpl: bot.isPrimary
           ? handleControlImpl
           : () => Promise.resolve(false),

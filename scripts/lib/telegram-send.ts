@@ -19,6 +19,7 @@
 //   • НИКОГДА не бросает — на любую ошибку возвращает { ok:false, error }.
 // Возвращает { ok, fellBack, error } — вызывающий cron-скрипт по fellBack даёт агенту
 // обратную связь в ту же сессию, чтобы он переформатировал следующий отчёт.
+import { rememberPrivatePost } from "#lib/private-topics.ts";
 import {
   redactNotice,
   sendThroughOutbox,
@@ -28,7 +29,10 @@ import {
 import { traceOutbox, type TraceScope } from "../../agent/lib/trace.ts";
 import { parseTelegramDelivery } from "../../agent/lib/telegram-delivery.ts";
 import { rememberBackgroundMessage } from "../../agent/lib/telegram-background.ts";
-import { botIdFromToken } from "../../packages/telegram-bots/index.ts";
+import {
+  botIdFromToken,
+  resolveTelegramBot,
+} from "../../packages/telegram-bots/index.ts";
 import { TELEGRAM_WIDGETS } from "../../agent/lib/telegram-widget.ts";
 import { classifyDeliverStatus } from "./deliver-policy.ts";
 import { screenPayload } from "./telegram-buttons.ts";
@@ -367,6 +371,14 @@ export async function sendTelegramHtml(
         messageIds.push(ack.messageId);
         const origin = trace?.source;
         const botId = botIdFromToken(bot);
+        const primary = resolveTelegramBot(null);
+        if (primary && botId === primary.botId)
+          await rememberPrivatePost(
+            primary,
+            chat,
+            threadId ? Number(threadId) : null,
+            { ok: true, result: { message_id: ack.messageId } },
+          );
         if (
           botId &&
           trace?.turn &&

@@ -1,3 +1,4 @@
+import { rememberPrivatePost } from "../lib/private-topics.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { allowedTelegramUsers } from "../lib/telegram-allowlist.ts";
 import { readTelegramMessageText } from "../lib/telegram-rich-message.ts";
@@ -193,14 +194,19 @@ function stopped(state: TelegramChannelState) {
 // Stop всего хвоста — при остановке обсуждения или явном запрете Telegram.
 // При TELEGRAM_RICH_REPLIES=never ключа sendRich в транспорте нет вовсе, и шов
 // (agent/lib/outbox.ts) сам уходит HTML-путём.
-type ConfirmedPost = (raw: unknown, fallback: string) => void;
+type ConfirmedPost = (raw: unknown, fallback: string) => void | Promise<void>;
 
 // Capture only the successfully delivered part, after Outbox redaction and
 // rendering. Never turn a history write error into another Bot API attempt.
 function publisher(
   channel: TelegramEventContext,
-  botId?: string | null,
+  bot: TelegramBotConfig | null,
+  env: NodeJS.ProcessEnv,
 ): ConfirmedPost | undefined {
+  const botId = bot?.botId;
+  const { chatType, chatId, messageThreadId } = channel.state;
+  if (chatType === "private" && chatId && bot?.isPrimary)
+    return (raw) => rememberPrivatePost(bot, chatId, messageThreadId, raw, env);
   const publish = channel.publishPost;
   if (!publish || !botId || !channel.state.publicTopic) return;
   return (raw, fallback) => {
@@ -257,7 +263,7 @@ export function outboxTransport(
           parse_mode: "HTML",
           ...(silent ? { disable_notification: true } : {}),
         } as TelegramMessageBody & { parse_mode: "HTML" });
-        confirmed?.(sent.raw, html);
+        await confirmed?.(sent.raw, html);
         return { ok: true };
       } catch (err) {
         if (accessRestricted(err)) return restricted;
@@ -276,7 +282,7 @@ export function outboxTransport(
         const sent = await tg.post(
           silent ? { text, disable_notification: true } : text,
         );
-        confirmed?.(sent.raw, text);
+        await confirmed?.(sent.raw, text);
         return { ok: true };
       } catch (e2) {
         if (accessRestricted(e2)) return restricted;
@@ -301,7 +307,7 @@ export function outboxTransport(
         ...(silent ? { disable_notification: true } : {}),
       });
       if (res.ok) {
-        confirmed?.(res.body, markdown);
+        await confirmed?.(res.body, markdown);
         return { ok: true };
       }
       if (
@@ -473,8 +479,8 @@ async function sendWidget(
       }),
     });
     if (res.ok) {
-      if (confirmed && caption)
-        confirmed(await res.json().catch(() => null), caption);
+      if (confirmed)
+        await confirmed(await res.json().catch(() => null), caption);
       return { ok: true };
     }
     const body = (await res.json().catch(() => null)) as {
@@ -811,7 +817,7 @@ export function createTelegramChannel(
               await postTelegramQuestion(request, channel.state, tg, {
                 rich: TELEGRAM_RICH_REPLIES === "auto",
                 continuation: channel.continuation,
-                confirmed: publisher(channel, _bot?.botId),
+                confirmed: publisher(channel, _bot, getEnv()),
               });
             }
           },
@@ -1105,7 +1111,7 @@ export function createTelegramChannel(
                     silent,
                     bot?.token,
                     () => stopped(channel.state),
-                    publisher(channel, bot?.botId),
+                    publisher(channel, bot, getEnv()),
                   ),
                 ),
             );
@@ -1362,7 +1368,7 @@ export function createTelegramChannel(
       apiBaseUrl: options.api?.apiBaseUrl,
       fetchImpl: options.api?.fetch,
     });
-    if (prepared.duplicateAssignment) {
+    if (prepared.duplicateAssignment || prepared.topicHandled) {
       return new Response(null, { status: 204 });
     }
     const scopedArgs = scopeWebhookArgs(args, bot, prepared.assignmentIds);

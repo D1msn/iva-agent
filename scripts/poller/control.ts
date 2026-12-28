@@ -1229,6 +1229,9 @@ function pendingInput(msg: TelegramMessage, text: string): PendingInput | null {
     : null;
 }
 
+export function hasPendingPrivateInput(msg: TelegramMessage): boolean {
+  return pendingInput(msg, "") !== null;
+}
 function privatePending(msg: TelegramMessage): WizardPending | null {
   if (!msg.from || !isPrivateTelegramChat(msg.chat)) return null;
   return getWizard(chatIdOf(msg), String(msg.from.id));

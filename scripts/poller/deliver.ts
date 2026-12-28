@@ -100,6 +100,8 @@ async function deliver(
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          // Queue ownership and reset fences already refer to this exact address.
+          "X-Iva-Queued-Address": "1",
           "X-Telegram-Bot-Api-Secret-Token": SECRET as string,
           ...(botId !== null ? { [TELEGRAM_BOT_ID_HEADER]: botId } : {}),
         },

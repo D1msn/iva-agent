@@ -8,7 +8,8 @@ import type {
   TelegramInboundResultOrPromise,
   TelegramMessage,
 } from "eve/channels/telegram";
-import { parseTelegramUpdate } from "eve/channels/telegram";
+import { rememberPrivatePost, routePrivateTopic } from "./private-topics.ts";
+import { callTelegramApi, parseTelegramUpdate } from "eve/channels/telegram";
 import type { ChannelSource, RouteHandlerArgs } from "eve/channels";
 import {
   acquireLock,
@@ -156,6 +157,7 @@ export interface PreparedPeerBotWebhookRequest {
   readonly assignmentId: string | null;
   readonly assignmentIds: readonly string[];
   readonly duplicateAssignment: boolean;
+  readonly topicHandled?: boolean;
 }
 
 function stripPeerField(msg: Record<string, unknown>): {
@@ -229,6 +231,62 @@ export async function preparePeerBotWebhookRequest(
       assignmentIds: [],
       duplicateAssignment: false,
     };
+  }
+  // A queued update is already bound to a FIFO / stop key. Never reevaluate
+  // it using newer observations (including a later switch to topic mode).
+  if (
+    authenticated &&
+    options.resolvedBot?.isPrimary &&
+    isRecord(body) &&
+    !(
+      isRecord(body.message) &&
+      validReceipt(body.message[TELEGRAM_QUEUE_RECEIPT_FIELD])
+    ) &&
+    request.headers.get("x-iva-queued-address") !== "1"
+  ) {
+    const bot = options.resolvedBot;
+    const message = isRecord(body.callback_query)
+      ? body.callback_query.message
+      : body.message;
+    const before = isRecord(message) ? message.message_thread_id : undefined;
+    const pick = await routePrivateTopic(body, bot, env);
+    if (pick) {
+      try {
+        const response = await callTelegramApi({
+          apiBaseUrl: options.apiBaseUrl,
+          botToken: bot.token,
+          fetch: (url, init) =>
+            (options.fetchImpl ?? fetch)(url, {
+              ...init,
+              signal: AbortSignal.timeout(10000),
+            }),
+          method: pick.callbackId ? "answerCallbackQuery" : "sendMessage",
+          body: pick.callbackId
+            ? {
+                callback_query_id: pick.callbackId,
+                text: pick.text,
+                show_alert: true,
+              }
+            : { chat_id: pick.chatId, text: pick.text },
+        });
+        if (!pick.callbackId && response.ok)
+          await rememberPrivatePost(bot, pick.chatId, null, response.body, env);
+      } catch {
+        console.warn("[telegram] private clarification unavailable");
+      }
+      return {
+        request,
+        peerBot: null,
+        assignmentId: null,
+        assignmentIds: [],
+        duplicateAssignment: false,
+        topicHandled: true,
+      };
+    }
+    if (isRecord(message) && before !== message.message_thread_id) {
+      // Continue through normal peer-field sanitation below.
+      request = rebuildJsonRequest(request, body);
+    }
   }
   if (!isRecord(body) || !isRecord(body.message)) {
     const callback = isRecord(body) ? body.callback_query : null;
@@ -620,7 +678,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
   const {
     botId: requestedBotId,
     receipt,
-    reroute,
+    reroute: originalReroute,
     updateId,
     replayPart,
     isBatchedPeerDm,
@@ -678,13 +736,20 @@ export async function handleAcceptedTelegramWebhook<TState>(
     apiBaseUrl: options.apiBaseUrl,
     fetchImpl: options.fetchImpl,
   });
-  if (prepared.duplicateAssignment) {
+  if (prepared.duplicateAssignment || prepared.topicHandled) {
     return new Response(null, {
       status: 204,
       headers: { [TELEGRAM_ACCEPTANCE_KIND_HEADER]: "handled" },
     });
   }
   const effectiveRequest = prepared.request;
+  const reroute =
+    originalReroute &&
+    effectiveRequest !== request &&
+    resolvedBot?.isPrimary &&
+    originalReroute.state.chatType === "private"
+      ? telegramReroute(await effectiveRequest.clone().json(), resolvedBot)
+      : originalReroute;
   const inFlightKey =
     updateId !== null && authenticated && botId !== null
       ? `${botId}:${completionId}`

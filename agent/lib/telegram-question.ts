@@ -301,7 +301,7 @@ function rememberPreview(
 }
 
 export type QuestionOptions = {
-  readonly confirmed?: (raw: unknown, text: string) => void;
+  readonly confirmed?: (raw: unknown, text: string) => void | Promise<void>;
   readonly rich?: boolean;
   readonly continuation?: Continuation;
 };
@@ -351,7 +351,7 @@ export async function postTelegramQuestion(
       }),
     );
   }
-  options.confirmed?.(
+  await options.confirmed?.(
     { ok: true, result: { message_id: posted.messageId } },
     prompt,
   );

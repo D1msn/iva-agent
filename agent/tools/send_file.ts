@@ -1,4 +1,5 @@
 import type { Stats } from "node:fs";
+import { rememberPrivatePost } from "../lib/private-topics.ts";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, relative, sep } from "node:path";
@@ -356,7 +357,7 @@ export async function sendFile(
     );
 
   const asDocument = as === "document";
-  return deliver({
+  const result = await deliver({
     token,
     chat: target,
     caption,
@@ -365,6 +366,15 @@ export async function sendFile(
     asDocument,
     messageId,
   });
+  if (result.ok && result.message_id)
+    await rememberPrivatePost(
+      bot,
+      target.id,
+      target.threadId === null ? null : Number(target.threadId),
+      { ok: true, result: { message_id: result.message_id } },
+      liveEnv,
+    );
+  return result;
 }
 
 const PHOTO_MAX_MB = PHOTO_MAX_BYTES / 1024 / 1024;
