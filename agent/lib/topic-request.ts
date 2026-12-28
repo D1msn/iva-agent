@@ -1,3 +1,8 @@
+import {
+  hasInboundAttackSignal,
+  sanitizeInbound,
+  scanOutbound,
+} from "./security-gate.ts";
 import { z } from "zod";
 import { isRecord } from "../../packages/guards/index.ts";
 import { named, positive, safeLabel, validIcon } from "./private-topic-book.ts";
@@ -10,9 +15,36 @@ const textSchema = z
     const text = safeLabel(value);
     return text !== undefined && [...text].length <= 128;
   });
+// No links/markup, invisible instructions, transcripts or multiple lines in a preview.
+const sentence = z
+  .string()
+  .min(1)
+  .max(300)
+  .refine((value) => {
+    const clean = sanitizeInbound(value);
+    return (
+      value.trim() === value &&
+      !/[\p{C}\p{Zl}\p{Zp}<>`*~[\]\\]|:\/\//u.test(value) &&
+      !clean.blocked &&
+      !hasInboundAttackSignal(clean) &&
+      clean.text === value &&
+      scanOutbound(value).clean
+    );
+  });
+export const handoffNote = z.strictObject({
+  goal: sentence,
+  decisions: sentence,
+  next: sentence,
+});
+export function noteText(note: z.infer<typeof handoffNote>) {
+  return `Цель: ${note.goal}\nРешения: ${note.decisions}\nСледующий шаг: ${note.next}`;
+}
 // One flat schema on the provider wire. Reject unrelated fields before any IO.
 const fields = {
   list: ["query", "archive", "page"],
+  link: ["query", "id"],
+  bind: ["id", "project"],
+  handoff: ["id", "note"],
   icons: [],
   create: ["name", "project"],
   rename: ["items"],
@@ -24,6 +56,9 @@ export const topicInput = z
   .strictObject({
     action: z.enum([
       "list",
+      "link",
+      "bind",
+      "handoff",
       "icons",
       "create",
       "rename",
@@ -32,6 +67,7 @@ export const topicInput = z
       "restore",
     ]),
     query: textSchema.optional(),
+    note: handoffNote.optional(),
     archive: z.boolean().optional(),
     page: z.number().int().min(1).max(999999).optional(),
     id: idSchema.optional(),
@@ -58,6 +94,9 @@ export const topicInput = z
     const allowed: readonly string[] = fields[v.action];
     if (Object.keys(v).some((k) => k !== "action" && !allowed.includes(k)))
       return false;
+    if (v.action === "link") return !!v.id !== !!v.query;
+    if (v.action === "bind") return !!v.id && !!v.project;
+    if (v.action === "handoff") return !!v.id && !!v.note;
     if (v.action === "rename")
       return (
         !!v.items && new Set(v.items.map((i) => i.id)).size === v.items.length
@@ -169,6 +208,10 @@ export function sourceKey(
 // Always present the full validated batch; never approve a truncated preview.
 export function topicPreview(input: TopicInput) {
   switch (input.action) {
+    case "bind":
+      return `Привязать тему ${input.id} к проекту «${input.project}» без переименования и переноса контекста?`;
+    case "handoff":
+      return `Передать в тему ${input.id} только эту записку для продолжения?\n\n${noteText(input.note!)}`;
     case "create":
       return `Создать тему «${input.name}» (проект «${input.project ?? input.name}»), если её ещё нет?`;
     case "rename":

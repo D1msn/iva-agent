@@ -24,10 +24,20 @@ void test("private topic requests through the poller and a reused live session",
     TELEGRAM_BOT_USERNAME: "fixture_bot",
     IVA_HEALTH_PROBE: "1",
   });
-  for (const sub of ["agent/channels", "agent/tools", "vault", "data"])
+  for (const sub of [
+    "agent/channels",
+    "agent/tools",
+    "agent/instructions",
+    "vault",
+    "data",
+  ])
     mkdirSync(join(root, sub), { recursive: true });
   symlinkSync(join(process.cwd(), "node_modules"), join(root, "node_modules"));
-  for (const file of ["channels/telegram", "tools/topics"])
+  for (const file of [
+    "channels/telegram",
+    "tools/topics",
+    "instructions/42-topic-handoff",
+  ])
     writeFileSync(
       join(root, "agent", `${file}.ts`),
       `export {default} from ${JSON.stringify(join(process.cwd(), "agent", `${file}.ts`))};`,
@@ -86,6 +96,7 @@ void test("private topic requests through the poller and a reused live session",
   const real = globalThis.fetch;
   const methods: string[] = [];
   const creations: Raw[] = [];
+  const transfers: Raw[] = [];
   let post = 800;
   let host = "";
   t.mock.method(
@@ -100,6 +111,12 @@ void test("private topic requests through the poller and a reused live session",
       assert.ok(typeof init?.body === "string");
       const body = JSON.parse(init.body) as Raw;
       if (method === "createForumTopic") creations.push(body);
+      if (
+        method === "sendMessage" &&
+        body.message_thread_id === 101 &&
+        String(body.text).startsWith("Цель:")
+      )
+        transfers.push(body);
       const result =
         method === "createForumTopic"
           ? { message_thread_id: 101, name: body.name }
@@ -134,6 +151,9 @@ void test("private topic requests through the poller and a reused live session",
     "restore",
     "rename",
     "uncertain",
+    "link",
+    "bind",
+    "handoff",
   ])
     assert.ok(compact?.description.includes(action));
   host = `http://127.0.0.1:${srv.port}`;
@@ -363,5 +383,70 @@ void test("private topic requests through the poller and a reused live session",
     } else await send({ text: "Да" }, proposed, thread);
     await until(() => !session.pendingInputs && session.status !== "running");
     assert.equal(creations.length, 1);
+  }
+
+  // Continue an existing conversation in the other private session. A link
+  // alone transfers nothing. Only a tap on the complete note can post it.
+  const note = {
+    goal: "Finish the sample",
+    decisions: "Use cobalt",
+    next: "Check the swatch",
+  };
+  const handoff = { action: "handoff", id: 101, note };
+  const before = prompts.length;
+  const target = await send(
+    { text: "Открой ветку про озеро" },
+    { action: "link", query: "Lake" },
+    101,
+  );
+  await until(
+    () => prompts.length >= before + 2 && target.status !== "running",
+  );
+  assert.notEqual(target.id, session.id);
+  assert.ok(!prompts.at(-1)?.includes("cobalt"));
+  await send({ text: "Давай дальше про образцы там, в Lake" }, handoff, thread);
+  await until(
+    () =>
+      !!session.pendingInputs?.length &&
+      !!(session.channelState.questionPreviews as Record<string, unknown>)?.[
+        session.pendingInputs[0].requestId
+      ] &&
+      session.status !== "running",
+  );
+  const approval = session.pendingInputs![0];
+  for (const value of Object.values(note))
+    assert.ok(approval.prompt.includes(value));
+  const ref = (
+    session.channelState.questionPreviews as Record<
+      string,
+      { messageId: number }
+    >
+  )[approval.requestId];
+  const apply = Object.entries(
+    session.channelState.hitlCallbacks as Record<string, { optionId: string }>,
+  ).find(([, r]) => r.optionId === "apply")![0];
+  assert.deepEqual(transfers, []);
+  plans.push({ ...handoff, id: thread }, handoff, handoff);
+  assert.equal(await tap(Number(ref.messageId), apply), true);
+  await until(() => !session.pendingInputs && session.status !== "running");
+  assert.deepEqual(transfers, [
+    {
+      chat_id: "42",
+      message_thread_id: 101,
+      text: "Цель: Finish the sample\nРешения: Use cobalt\nСледующий шаг: Check the swatch",
+    },
+  ]);
+  seq = post + 10;
+  for (const dest of [undefined, 87, 101, 101]) {
+    const index = prompts.length;
+    const s = await send({ text: "Продолжай" }, list, dest);
+    await until(() => prompts.length >= index + 2 && s.status !== "running");
+    const prompt = prompts[index];
+    assert.equal(prompt.includes("cobalt"), dest === 101);
+    assert.equal(
+      prompt.split("One-time topic handoff").length - 1,
+      dest === 101 ? 1 : 0,
+    );
+    assert.ok(!prompt.includes("Давай дальше про образцы там"));
   }
 });

@@ -585,6 +585,8 @@ export interface SandboxHandleLike {
 }
 
 export interface HookContext {
+  /** One authenticated input, not merged messages or a parked continuation. */
+  readonly singleMessage?: boolean;
   readonly session: {
     readonly id: string;
     readonly turn?: TurnRef;

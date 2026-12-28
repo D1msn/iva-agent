@@ -33,6 +33,7 @@ export type Label = {
   icon?: string;
   iconEvent?: number;
   project?: string;
+  projectEvent?: number;
   archived?: boolean;
   archiveEvent?: number;
   createdBy?: number;
@@ -93,6 +94,8 @@ function validRow(v: unknown) {
       ? v.icon === undefined
       : positive(v.iconEvent) && validIcon(v.icon)) &&
     (v.project === undefined || validText(v.project)) &&
+    (v.projectEvent === undefined ||
+      (positive(v.projectEvent) && validText(v.project))) &&
     (v.createdBy === undefined || positive(v.createdBy)) &&
     (v.archiveEvent === undefined
       ? v.archived === undefined

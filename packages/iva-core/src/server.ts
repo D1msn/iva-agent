@@ -1278,6 +1278,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     const check = () => checkFence(record, abortController);
 
     const hookCtx: HookContext = {
+      singleMessage: requests.length === 1 && !continuation && !!first.opts.auth,
       session: { id: record.id, turn: { id: turnId }, auth: record.auth ?? undefined },
       channel: { kind: record.channelKind },
       getSandbox: () => Promise.reject(new Error("Sandbox not initialized")),
@@ -1397,7 +1398,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         ? record.pendingInputs?.find(p => p.batchId === first.inputBatchId && p.response?.optionId === "apply")?.approval
         : undefined;
       const grant = broker.issueGrant({
-        singleMessage: requests.length === 1 && !continuation && !!first.opts.auth,
+        singleMessage: hookCtx.singleMessage,
         approval: approved,
         ...(publicKey(record) ? { checkFence: check } : {}),
         sessionId: record.id,
