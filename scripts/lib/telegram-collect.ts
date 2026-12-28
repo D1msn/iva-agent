@@ -114,7 +114,13 @@ export function updateParts(
 
 /** Отдельной доставкой идёт то, чей смысл держится на «первое и единственное» (ADR-0011). */
 export function deliveredAlone(update: TelegramCollectUpdate): boolean {
-  if (update.message?.from?.id === undefined || update.update_id < 0)
+  // Wake and outcome IDs also carry their own auth semantics. Never merge
+  // them with a human message in the same topic, even within the quiet window.
+  if (
+    update.message?.from?.id === undefined ||
+    update.update_id < 0 ||
+    update.update_id >= 2 ** 52
+  )
     return true;
   return updateParts(update).some(
     (part) =>

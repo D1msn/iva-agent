@@ -219,3 +219,133 @@ void test("a tap keeps its snapshotted question after a literal old-version take
   assert.ok(update.message?.text?.includes("original question"));
   assert.ok(!update.message?.text?.includes("new question after rollback"));
 });
+
+void test("reaping a private topic writes a durable bot + chat + topic destination, not a group label", async () => {
+  const fx = await interrupted("result", false, false, false, "81");
+  assert.match(fx.wake.where, /^Chat /u);
+  assert.deepEqual(fx.wake.telegramOrigin, {
+    chatId: String(fx.id),
+    threadId: 81,
+    botId: "424242",
+    isPrimary: true,
+  });
+});
+
+void test("persist, reload, retry and enqueue in the exact private topic; no fallback to another bot, owner or group", async () => {
+  const { admitAgentWake } = await import("./poller/main.ts");
+  const { wakeAgent, listAgentWakes, drainAgentWakes } =
+    await import("../agent/lib/agent-wake-store.ts");
+  const { admitTelegramUpdate } = await import("./poller/inbox.ts");
+  const { turnFailureWake } =
+    await import("../agent/lib/telegram-failure-notice.ts");
+  const at = 100000;
+  const input = queue.interruptedTurnWake("42:81", {
+    status: "running",
+    sessionId: "old",
+    receivingBotId: "424242",
+    turnQuestion: "summary",
+  });
+  assert.ok(wakeAgent(input, { dir, now: at }));
+  const row = listAgentWakes(dir).find((r) => r.key === input.key)!;
+  assert.ok(row);
+  assert.deepEqual(row.telegramOrigin, input.telegramOrigin);
+  const routes: string[] = [];
+  const admit: typeof admitTelegramUpdate = (update, options) =>
+    admitTelegramUpdate(update, {
+      ...options,
+      allowedUserIds: new Set(["42"]),
+      colleaguesEnabledImpl: () => true,
+      enqueueImpl: (key) => {
+        routes.push(key);
+        return Promise.resolve();
+      },
+    });
+  assert.notEqual(
+    await admitAgentWake({ ...row, telegramOrigin: undefined }, "test", admit),
+    "owned",
+  );
+  assert.notEqual(
+    await admitAgentWake(
+      { ...row, telegramOrigin: { ...row.telegramOrigin!, threadId: 82 } },
+      "test",
+      admit,
+    ),
+    "owned",
+  );
+  const unconfigured = queue.interruptedTurnWake("bot:888:42:81", {
+    status: "running",
+    sessionId: "other",
+  });
+  assert.notEqual(
+    await admitAgentWake(
+      { ...row, ...unconfigured, step: null, done: null },
+      "test",
+      admit,
+    ),
+    "owned",
+  );
+  const other = queue.interruptedTurnWake("43:81", {
+    status: "running",
+    sessionId: "other",
+  });
+  assert.notEqual(
+    await admitAgentWake(
+      { ...row, ...other, step: null, done: null },
+      "test",
+      admit,
+    ),
+    "owned",
+  );
+  assert.equal(
+    queue.interruptedTurnWake("-42:81", {
+      status: "running",
+      sessionId: "group",
+    }).telegramOrigin,
+    undefined,
+  );
+  const retry = await drainAgentWakes({
+    dir,
+    now: () => at,
+    tr: (en) => en,
+    admit: () => Promise.resolve("write-failed"),
+    log: () => {},
+  });
+  assert.equal(retry.retried, 1);
+  const after = listAgentWakes(dir)[0];
+  assert.deepEqual(after.telegramOrigin, input.telegramOrigin);
+  const drain = () =>
+    drainAgentWakes({
+      dir,
+      now: () => after.nextAttemptAt,
+      tr: (en) => en,
+      admit: (r, text) => admitAgentWake(r, text, admit),
+    });
+  assert.equal((await drain()).admitted, 1);
+  assert.equal((await drain()).admitted, 0);
+  const failure = turnFailureWake("s", "t", {
+    chatId: "42",
+    telegramOrigin: input.telegramOrigin,
+    message: "temporary",
+  });
+  assert.equal(
+    await admitAgentWake(
+      { ...row, ...failure, step: null, done: null },
+      "test",
+      admit,
+    ),
+    "owned",
+  );
+  const general = queue.interruptedTurnWake("42:", {
+    status: "running",
+    sessionId: "root",
+  });
+  assert.equal(
+    await admitAgentWake(
+      { ...row, ...general, step: null, done: null },
+      "test",
+      admit,
+    ),
+    "owned",
+  );
+  assert.deepEqual(routes, ["42:81:42", "42:81:42", "42::42"]);
+});

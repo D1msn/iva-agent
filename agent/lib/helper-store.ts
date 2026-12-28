@@ -141,7 +141,12 @@ export class HelperStoreError extends Error {}
 const file = () => join(dataDir(), "helpers.json");
 const root = () => join(dataDir(), "helpers");
 export const sameChat = (a: HelperChat, b: HelperChat) =>
-  a.id === b.id && a.threadId === b.threadId;
+  a.id === b.id &&
+  a.threadId === b.threadId &&
+  (a.receiver && b.receiver
+    ? a.receiver.botId === b.receiver.botId &&
+      a.receiver.isPrimary === b.receiver.isPrimary
+    : (a.receiver ?? b.receiver)?.isPrimary !== false);
 export const ready = (r: HelperRow) =>
   r.status === "finished" && r.deliveredAt === null;
 const running = (r: HelperRow, firedAt: number) =>

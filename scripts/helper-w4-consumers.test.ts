@@ -470,3 +470,53 @@ test("v7 outcome envelope redacts installed secret values in summary and reason"
   assert.ok(!raw.includes(secret));
   assert.match(raw, /REDACTED/);
 });
+
+test("helper address survives disk and separates owner topics, primary and colleague even with the same IDs", async (t) => {
+  await fresh();
+  const prev = process.env.TELEGRAM_COLLEAGUE_BOT_TOKENS;
+  process.env.TELEGRAM_COLLEAGUE_BOT_TOKENS = "sample_bot=73003:sample-token";
+  t.after(() => {
+    if (prev === undefined) delete process.env.TELEGRAM_COLLEAGUE_BOT_TOKENS;
+    else process.env.TELEGRAM_COLLEAGUE_BOT_TOKENS = prev;
+  });
+  const { helperAuth } = await import("../agent/lib/helper-tool.ts");
+  const { admitTelegramUpdate } = await import("./poller/inbox.ts");
+  const { deliveredAlone } = await import("./lib/telegram-collect.ts");
+  const attr = (botId?: string, topic = "82") => ({
+    ...auth,
+    attributes: {
+      ...auth.attributes,
+      message_thread_id: topic,
+      ...(botId ? { bot_id: botId } : {}),
+    },
+  });
+  const context = (a: ReturnType<typeof attr>, b = a) => ({
+    session: { auth: { initiator: a, current: b } },
+  });
+  const primary = helperAuth(context(attr())),
+    peer = helperAuth(context(attr("73003")));
+  assert.ok(primary && peer);
+  assert.equal(s.sameChat(primary, peer), false);
+  assert.equal(helperAuth(context(attr("73003"), attr())), null);
+  assert.equal(helperAuth(context(attr(), attr(undefined, "83"))), null);
+  assert.equal(helperAuth(context(attr("9999"))), null);
+  const added = await s.addHelper({ task: "check", may: "", chat: peer }, 1000);
+  assert.ok(added.ok);
+  const scan = createHelperOutcomeScan();
+  await scan();
+  await finish(added.row.id);
+  assert.equal((await s.showHelper(added.row.id, primary)).ok, false);
+  const keys: string[] = [];
+  await scan((update, opts) => {
+    assert.ok(deliveredAlone(update));
+    return admitTelegramUpdate(update, {
+      ...opts,
+      allowedUserIds: new Set(["41"]),
+      colleaguesEnabledImpl: () => true,
+      enqueueImpl: async (key) => {
+        keys.push(key);
+      },
+    });
+  });
+  assert.deepEqual(keys, ["bot:73003:41:82:41"]);
+});

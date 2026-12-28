@@ -58,6 +58,7 @@ import {
 import {
   configuredTelegramBots,
   liveTelegramEnv,
+  resolveTelegramBot,
   tagUpdateWithBot,
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
@@ -73,6 +74,9 @@ import * as updateFlow from "./update-flow.ts";
 import * as control from "./control.ts";
 import * as wizards from "./wizards.ts";
 import {
+  type AgentWakeRow,
+  type TelegramOrigin,
+  validTelegramOrigin,
   agentWakeUpdateId,
   drainAgentWakes,
   wakeAgent,
@@ -710,19 +714,60 @@ function wakeOnConflict(key: string): boolean {
 async function admitOwnerSystemMessage(
   updateId: number,
   text: string,
+  origin?: TelegramOrigin,
+  admit = admitTelegramUpdate,
 ): Promise<string> {
   const owner = ownerChat();
   if (!owner) return "owner chat is missing";
-  return admitTelegramUpdate({
-    update_id: updateId,
-    message: {
-      message_id: updateId,
-      date: Math.floor(Date.now() / 1000),
-      from: { id: Number(owner), is_bot: false, first_name: "Owner" },
-      chat: { id: Number(owner), type: "private" },
-      text,
+  const bot =
+    origin && resolveTelegramBot(origin.botId, liveTelegramEnv(process.env));
+  if (
+    origin !== undefined &&
+    (!validTelegramOrigin(origin) ||
+      owner !== origin.chatId ||
+      !bot ||
+      bot.isPrimary !== origin.isPrimary)
+  )
+    return "unavailable private Telegram destination";
+  return admit(
+    {
+      update_id: updateId,
+      message: {
+        message_id: updateId,
+        date: Math.floor(Date.now() / 1000),
+        from: { id: Number(owner), is_bot: false, first_name: "Owner" },
+        chat: { id: Number(owner), type: "private" },
+        ...(origin?.threadId != null
+          ? { message_thread_id: origin.threadId }
+          : {}),
+        text,
+      },
     },
-  });
+    bot ? { bot } : {},
+  );
+}
+
+export function admitAgentWake(
+  row: AgentWakeRow,
+  text: string,
+  admit = admitTelegramUpdate,
+): Promise<string> {
+  const dest = row.telegramOrigin;
+  if (row.source === "interrupted") {
+    // This is a machine key, unlike the natural-language diagnostics. An
+    // unaddressable old private topic must not silently become a root wake.
+    const key = row.key.slice("interrupted:".length);
+    if (dest) {
+      const expected = `${dest.isPrimary ? "" : `bot:${dest.botId}:`}${dest.chatId}:${dest.threadId ?? ""}`;
+      if (row.key !== `interrupted:${expected}`)
+        return Promise.resolve("conflicting Telegram destination");
+    } else if (
+      !/^(?:bot:[1-9]\d*:)?-\d+:\d*$/u.test(key) &&
+      key !== `${ownerChat()}:`
+    )
+      return Promise.resolve("missing private Telegram destination");
+  }
+  return admitOwnerSystemMessage(agentWakeUpdateId(row.id), text, dest, admit);
 }
 
 function createWakeSignal(): {
@@ -1007,8 +1052,7 @@ export async function main({
     // системным сообщением в личном чате владельца, ответ пишет модель.
     scheduleBridgeTask("agent-wakes", async () => {
       await drainAgentWakes({
-        admit: (row, text) =>
-          admitOwnerSystemMessage(agentWakeUpdateId(row.id), text),
+        admit: admitAgentWake,
         tr,
         log,
       });

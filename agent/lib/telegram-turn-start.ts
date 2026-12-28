@@ -32,6 +32,7 @@ export interface PublishTelegramEarlyStatusOptions {
 }
 
 export interface PublishTelegramTurnStartedOptions {
+  receivingBotId?: string | null;
   chatKey: string;
   sessionId: string;
   turnId: string;
@@ -328,6 +329,7 @@ export function publishTelegramEarlyStatus({
 }
 
 export async function publishTelegramTurnStarted({
+  receivingBotId,
   chatKey,
   sessionId,
   turnId,
@@ -373,6 +375,7 @@ export async function publishTelegramTurnStarted({
           : { generation: current?.generation },
         {
           status: "running",
+          receivingBotId: receivingBotId ?? null,
           sessionId,
           turnId,
           draftId,

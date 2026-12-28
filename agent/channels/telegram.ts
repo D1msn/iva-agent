@@ -529,8 +529,9 @@ function chatQuestion(
     telegram: Pick<TelegramHandle, "chatId" | "messageThreadId">;
     state: Pick<TelegramChannelState, "chatType">;
   },
-  botId: string | null = null,
+  bot: TelegramBotConfig | null,
 ): {
+  telegramOrigin?: import("../lib/agent-wake-store.ts").TelegramOrigin;
   question?: string;
   media?: boolean;
   group: boolean;
@@ -539,11 +540,27 @@ function chatQuestion(
   const tg = channel.telegram;
   const group = channel.state.chatType !== "private";
   const asked = tg.chatId
-    ? turnQuestion(chatKeyOf(tg.chatId, tg.messageThreadId, botId))
+    ? turnQuestion(
+        chatKeyOf(tg.chatId, tg.messageThreadId, colleagueBotIdOf(bot)),
+      )
     : undefined;
-  return asked === undefined
-    ? { group, chatId: tg.chatId }
-    : { question: asked.text, media: asked.media, group, chatId: tg.chatId };
+  return {
+    group,
+    chatId: tg.chatId,
+    ...(!group && bot?.botId && tg.chatId
+      ? {
+          telegramOrigin: {
+            botId: bot.botId,
+            isPrimary: bot.isPrimary,
+            chatId: tg.chatId,
+            threadId: tg.messageThreadId ?? null,
+          },
+        }
+      : {}),
+    ...(asked === undefined
+      ? {}
+      : { question: asked.text, media: asked.media }),
+  };
 }
 
 // Сообщение о сбое хода. Простой текст уходит одним sendMessage, как раньше; текст с кнопкой
@@ -857,6 +874,7 @@ export function createTelegramChannel(
             );
             const draftId = randomInt(1, 2 ** 31);
             const published = await publishTelegramTurnStarted({
+              receivingBotId: bot?.botId,
               chatKey: key,
               sessionId: ctx.session.id,
               turnId: data.turnId,
@@ -1137,7 +1155,7 @@ export function createTelegramChannel(
         await runWithState(
           channel.state,
           channel.telegram,
-          async (bot, colleagueId, tg) => {
+          async (bot, _colleagueId, tg) => {
             await rememberPeerTurn(
               channel.state,
               bot,
@@ -1159,7 +1177,7 @@ export function createTelegramChannel(
             await notifyTelegramFailure(
               ctx.session.id,
               data.turnId,
-              { ...data, ...chatQuestion(channel, colleagueId) },
+              { ...data, ...chatQuestion(channel, bot) },
               failureSender(tg, bot?.token, () => stopped(channel.state)),
             );
           },
@@ -1196,7 +1214,7 @@ export function createTelegramChannel(
             await notifyTelegramFailure(
               data.sessionId,
               null,
-              { ...data, ...chatQuestion(channel, colleagueId) },
+              { ...data, ...chatQuestion(channel, bot) },
               failureSender(tg, bot?.token, () => stopped(channel.state)),
             );
           },

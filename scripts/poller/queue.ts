@@ -49,6 +49,7 @@ import { appendTrace, type TraceInput } from "#lib/trace.ts";
 import { DATA_DIR, SECRET, RESET_ROUTE, TOKEN, log } from "./config.ts";
 import {
   botIdFromUpdate,
+  botIdFromToken,
   groupCoordKeyOf,
   parseBotScopedKey,
   resolveTelegramBot,
@@ -1307,10 +1308,24 @@ export function interruptedTurnWake(
     typeof status.turnQuestion === "string"
       ? status.turnQuestion.replace(/\s+/gu, " ").trim()
       : "";
+  const target = telegramTargetOf(key);
+  const personal = target && !target.chat_id.startsWith("-");
+  // Legacy runs have no receivingBotId, but retain the scoped chat key.
+  const botId = status.receivingBotId ?? target?.botId ?? botIdFromToken(TOKEN);
   return {
+    ...(personal && botId
+      ? {
+          telegramOrigin: {
+            chatId: target.chat_id,
+            threadId: target.message_thread_id ?? null,
+            botId,
+            isPrimary: target.botId === undefined,
+          },
+        }
+      : {}),
     key: `interrupted:${key}`,
     source: "interrupted",
-    where: `${/^\d+:$/u.test(key) ? "Chat" : "Group chat"} ${key}${typeof status.sessionId === "string" ? `, session ${status.sessionId}` : ""}`,
+    where: `${personal ? "Chat" : "Group chat"} ${key}${typeof status.sessionId === "string" ? `, session ${status.sessionId}` : ""}`,
     reason:
       "the turn was interrupted (the agent process restarted or stopped answering); its session was reset",
     step:

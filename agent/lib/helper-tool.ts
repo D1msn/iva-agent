@@ -1,3 +1,7 @@
+import {
+  resolveTelegramBot,
+  validTelegramBotId,
+} from "../../packages/telegram-bots/index.ts";
 import { z } from "zod";
 import { isHelperTurn } from "./eve-auth.ts";
 import { traceHelper } from "./trace.ts";
@@ -41,9 +45,29 @@ export function helperAuth(ctx: {
     return null;
   const id = init.attributes.chat_id,
     threadId = init.attributes.message_thread_id;
-  return typeof id === "string" && id.length > 0
-    ? { id, threadId: typeof threadId === "string" ? threadId : null }
-    : null;
+  const colleague = init.attributes.bot_id;
+  if (
+    typeof id !== "string" ||
+    !id ||
+    current.attributes.chat_id !== id ||
+    current.attributes.message_thread_id !== threadId ||
+    current.attributes.bot_id !== colleague ||
+    (colleague !== undefined && !validTelegramBotId(colleague)) ||
+    (threadId !== undefined &&
+      (typeof threadId !== "string" ||
+        !/^[1-9]\d*$/u.test(threadId) ||
+        !Number.isSafeInteger(Number(threadId))))
+  )
+    return null;
+  const bot = resolveTelegramBot(colleague);
+  if (colleague !== undefined && (!bot || bot.isPrimary)) return null;
+  return {
+    id,
+    threadId: threadId ?? null,
+    ...(bot?.botId
+      ? { receiver: { botId: bot.botId, isPrimary: bot.isPrimary } }
+      : {}),
+  };
 }
 export async function helperExecute(
   input: unknown,
@@ -54,7 +78,16 @@ export async function helperExecute(
   } = {},
 ): Promise<string> {
   const chat = helperAuth(ctx);
-  if (!chat) return "helper доступен только из личного хода владельца.";
+  if (!chat) {
+    if (
+      ctx.session.auth.initiator?.attributes?.chat_id !==
+        ctx.session.auth.current?.attributes?.chat_id &&
+      ctx.session.auth.initiator?.authenticator === "telegram-webhook" &&
+      ctx.session.auth.current?.authenticator === "telegram-webhook"
+    )
+      return "Helper belongs to another chat.";
+    return "helper доступен только из личного хода владельца.";
+  }
   const parsed = helperInputSchema.safeParse(input);
   if (!parsed.success) return parsed.error.message;
   const v = parsed.data,

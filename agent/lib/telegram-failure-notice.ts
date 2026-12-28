@@ -36,6 +36,7 @@ import {
 } from "../../packages/alert-state/index.ts";
 
 export type TelegramFailureData = {
+  telegramOrigin?: AgentWakeInput["telegramOrigin"];
   message: string;
   chatId?: string | number | undefined;
   details?: unknown;
@@ -125,7 +126,10 @@ export function turnFailureWake(
   const chat = String(data.chatId ?? "unknown");
   const question = (data.question ?? "").replace(/\s+/gu, " ").trim();
   return {
-    key: `turn:${chat}`,
+    ...(data.telegramOrigin ? { telegramOrigin: data.telegramOrigin } : {}),
+    key: data.telegramOrigin
+      ? `turn:${data.telegramOrigin.botId}:${chat}:${data.telegramOrigin.threadId ?? ""}`
+      : `turn:${chat}`,
     source: "turn",
     where: `${data.group === true ? "Group chat" : "Chat"} ${chat}, session ${sessionId}${turnId ? `, turn ${turnId}` : ""}`,
     reason: failureEvidence(data) || "the turn failed without a message",

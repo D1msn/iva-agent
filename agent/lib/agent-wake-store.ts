@@ -42,13 +42,38 @@ import {
   allTelegramBotTokens,
   liveTelegramEnv,
 } from "../../packages/telegram-bots/index.ts";
+import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
 import { dataDir } from "./data-dir.ts";
 import { appendTrace } from "./trace.ts";
 
 export type Translate = (english: string, russian: string) => string;
 
+// Delivery metadata is not model text: never parse an address out of where,
+// reason, step or a turn summary. Null is an explicit root, not a lost topic.
+export type TelegramOrigin = {
+  readonly chatId: string;
+  readonly threadId: number | null;
+  readonly botId: string;
+  readonly isPrimary: boolean;
+};
+export function validTelegramOrigin(value: unknown): value is TelegramOrigin {
+  return (
+    isRecord(value) &&
+    typeof value.chatId === "string" &&
+    /^[1-9]\d*$/u.test(value.chatId) &&
+    isSafeInteger(Number(value.chatId)) &&
+    typeof value.botId === "string" &&
+    /^[1-9]\d*$/u.test(value.botId) &&
+    isSafeInteger(Number(value.botId)) &&
+    typeof value.isPrimary === "boolean" &&
+    (value.threadId === null ||
+      (isSafeInteger(value.threadId) && value.threadId > 0))
+  );
+}
+
 /** Что знает место ошибки. Всё, кроме ключа и источника, идёт модели словами. */
 export type AgentWakeInput = {
+  readonly telegramOrigin?: TelegramOrigin;
   /** Ключ повторов: одна и та же беда — один ключ (`reminder:r-19bedf`, `turn:<chat>`). */
   readonly key: string;
   /** Кто упал: reminder, signal, turn, interrupted, brief, insight, watch, schedule, alert… */
@@ -69,6 +94,7 @@ export type AgentWakeInput = {
 };
 
 export type AgentWakeRow = {
+  readonly telegramOrigin?: TelegramOrigin;
   readonly id: string;
   readonly key: string;
   readonly source: string;
@@ -163,6 +189,9 @@ export function wakeAgent(
 ): string | null {
   const id = `${String(now).padStart(14, "0")}-${randomUUID().slice(0, 8)}`;
   const row: AgentWakeRow = {
+    ...(input.telegramOrigin === undefined
+      ? {}
+      : { telegramOrigin: input.telegramOrigin }),
     id,
     key: cap(input.key, 200),
     source: cap(input.source, 40),
@@ -232,7 +261,10 @@ export function wakeOnScreenFailure(
     pending = listAgentWakes(dir).find((row) => row.key === key);
     spent = pending === undefined && screenWakeSpent(screen, { dir, now });
   } catch (error) {
-    console.error("[agent-wake] screen wake check failed, writing the row:", error);
+    console.error(
+      "[agent-wake] screen wake check failed, writing the row:",
+      error,
+    );
   }
   if (pending !== undefined) return pending.id;
   if (spent) {
@@ -308,6 +340,8 @@ function isRow(value: unknown): value is AgentWakeRow {
   if (typeof value !== "object" || value === null) return false;
   const row = value as Record<string, unknown>;
   return (
+    (row.telegramOrigin === undefined ||
+      validTelegramOrigin(row.telegramOrigin)) &&
     typeof row.id === "string" &&
     typeof row.key === "string" &&
     typeof row.source === "string" &&

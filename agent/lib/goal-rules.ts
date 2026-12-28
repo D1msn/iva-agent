@@ -22,6 +22,13 @@ export const goalSchema = z.strictObject({
   chat: z.strictObject({
     id: z.string().min(1),
     threadId: z.string().min(1).nullable(),
+    // Legacy rows predate bot scope and belong only to the primary bot.
+    receiver: z
+      .strictObject({
+        botId: z.string().regex(/^[1-9]\d*$/u),
+        isPrimary: z.boolean(),
+      })
+      .optional(),
   }),
   createdAt: ms,
   status: z.enum(["active", "proposed", "paused"]),

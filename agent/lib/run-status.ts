@@ -56,6 +56,7 @@ const retirement = (v: unknown): v is TelegramSessionRetirement =>
 
 /** Поля хода: заполнены, только пока чат держит ход или принятый вход. */
 const turnFields = {
+  receivingBotId: text,
   ingressId: text,
   ingressAt: num,
   sessionId: text,
@@ -430,6 +431,7 @@ export const QUEUED_STATUS_CLEARED = {
 // Освобождение чата снимает все поля хода одним патчем (TurnFieldsOnlyWhenBusy,
 // specs/ChatRecord.tla): писатель, перечисляющий поля сам, забывает одно из них.
 export const TURN_FIELDS_CLEARED = {
+  receivingBotId: null,
   ingressId: null,
   ingressAt: null,
   sessionId: null,
