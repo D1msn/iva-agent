@@ -2251,7 +2251,7 @@ await test("arrival snapshot survives completion during acceptance; Stop takes p
   }
 });
 
-await test("private topics: only a direct single owner text may propose; confirmation binds the full batch", async () => {
+await test("private topics: only a direct single owner text can rename the full batch", async () => {
   const { topicsExecute } = await import("./topics-tool.ts");
   const { routePrivateTopic } = await import("./private-topics.ts");
   const { effects } = harness({ selfBotId: "66" });
@@ -2317,7 +2317,11 @@ await test("private topics: only a direct single owner text may propose; confirm
       { id: 57, name: "River" },
     ],
   };
-  const approved = {
+  const direct = {
+    ...ctx,
+    session: { ...ctx.session, auth: { initiator: auth, current: auth } },
+  };
+  const stale = {
     ...ctx,
     approval: {
       tool: "topics",
@@ -2325,29 +2329,21 @@ await test("private topics: only a direct single owner text may propose; confirm
       args: JSON.stringify(input),
     },
   };
-  assert.equal((await topicsExecute(input, ctx, { env, fetchImpl })).ok, false);
-  assert.equal(
-    (
-      await topicsExecute({ ...input, items: input.items.slice(1) }, approved, {
-        env,
-        fetchImpl,
-      })
-    ).ok,
-    false,
+  for (const invalid of [ctx, stale])
+    assert.equal(
+      (await topicsExecute(input, invalid, { env, fetchImpl })).ok,
+      false,
+    );
+  assert.deepEqual(calls, []);
+  const result = await topicsExecute(input, direct, { env, fetchImpl });
+  assert.ok(result.ok && "results" in result);
+  assert.deepEqual(
+    result.results.map((r) => r.id),
+    [56, 57],
   );
-  assert.equal(
-    (
-      await topicsExecute(
-        { ...input, items: [...input.items].reverse() },
-        approved,
-        { env, fetchImpl },
-      )
-    ).ok,
-    false,
-  );
-  assert.equal(
-    (await topicsExecute(input, approved, { env, fetchImpl })).ok,
-    true,
+  assert.deepEqual(
+    await topicsExecute(input, direct, { env, fetchImpl }),
+    result,
   );
   assert.deepEqual(calls, [
     { chat_id: "42", message_thread_id: 56, name: "Meadow" },

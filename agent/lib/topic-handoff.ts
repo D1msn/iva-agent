@@ -52,9 +52,15 @@ async function update<T>(
     releaseLock(lock, held);
   }
 }
-export function reserveNote(address: Address, id: number, request: number) {
+export function reserveNote(
+  address: Address,
+  id: number,
+  request: number,
+  replay: boolean,
+) {
   return update<"send" | "conflict" | Slot["status"]>(address, id, (old) => {
     if (old?.request === request) return { result: old.status };
+    if (replay) return { result: "uncertain" };
     if (old && (old.request > request || old.status === "ready"))
       return { result: "conflict" };
     return { save: { request, status: "uncertain" }, result: "send" };

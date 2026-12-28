@@ -107,9 +107,7 @@ export interface TurnBrokerGrant {
   readonly emit: (event: MessageStreamEvent) => void;
   readonly onProgress?: (progress: BrokerProgressEvent) => void;
   readonly singleMessage?: boolean;
-  readonly approval?: ToolContext["approval"];
   readonly onAskQuestion?: (input: {
-    readonly approval?: ToolContext["approval"];
     readonly prompt: string;
     readonly options?: readonly { readonly id: string; readonly label: string }[];
     readonly input: Record<string, unknown>;
@@ -893,11 +891,14 @@ export class ToolBroker {
           signal: grant.abortController.signal,
           // Intermediate tool results stay intact inside the sandbox so the script can
           // filter large payloads; the final codemode output itself is capped at 12 KB.
+          // A script cannot act as the owner's direct topic request.
           executeTool: (innerName, innerArgs, innerSignal) =>
-            this.executeTool(grant, innerName, innerArgs, undefined, {
-              skipSpill: true,
-              signal: innerSignal,
-            }),
+            innerName === "topics"
+              ? Promise.resolve({ isError: true, output: { error: "Call topics directly, not via codemode." } })
+              : this.executeTool(grant, innerName, innerArgs, undefined, {
+                  skipSpill: true,
+                  signal: innerSignal,
+                }),
         },
       );
     }
@@ -1002,7 +1003,7 @@ export class ToolBroker {
     const tool = this.tools.get(toolName);
     if (!tool) throw new Error(`Unknown tool: ${toolName}`);
     const validated = await validateToolInput(tool.inputSchema, rawArgs);
-    if (toolName === "topics" && !grant.singleMessage && !grant.approval)
+    if (toolName === "topics" && !grant.singleMessage)
       return { ok: false, error: "Нужна отдельная просьба владельца, не связка сообщений или продолжение." };
     const ctx: ToolContext = {
       abortSignal: grant.abortController.signal,
@@ -1013,16 +1014,6 @@ export class ToolBroker {
         auth: grant.auth ?? { initiator: null, current: null },
       },
       channel: { kind: grant.channelKind },
-      ...(grant.approval?.tool === toolName ? { approval: grant.approval } : {}),
-      ...(toolName === "topics" && grant.singleMessage && grant.onAskQuestion ? {
-        requestApproval: (source: string, prompt: string) => {
-          const options = [{ id: "apply", label: "Подтвердить" }, { id: "cancel", label: "Отмена" }];
-          return grant.onAskQuestion!({
-            prompt, options, callId: randomUUID(), input: { prompt, options },
-            approval: { tool: toolName, source, args: JSON.stringify(validated) },
-          });
-        },
-      } : {}),
     };
     const invoke = () => {
       grant.checkFence?.();

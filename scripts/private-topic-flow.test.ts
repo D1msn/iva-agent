@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startIvaServer } from "eve/core/server";
+import { getActiveBrokerEnv } from "../packages/iva-core/src/tool-loop.ts";
+import { createBrokerToolsDispatcher } from "./iva-acp-tools-mcp.ts";
 import { tempDir } from "./fixtures/temp-dir.ts";
 import type { TelegramQueueUpdate } from "./lib/telegram-queue.ts";
 
@@ -45,6 +47,7 @@ void test("private topic requests through the poller and a reused live session",
   type Raw = Record<string, unknown>;
   const plans: Raw[] = [];
   const prompts: string[] = [];
+  const acpResults: string[] = [];
   const usage = {
     inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
     outputTokens: { total: 3, text: 3, reasoning: 0 },
@@ -54,16 +57,29 @@ void test("private topic requests through the poller and a reused live session",
     provider: "fixture",
     modelId: "fixture",
     supportedUrls: {},
-    doStream(opts: { prompt: unknown }) {
+    async doStream(opts: { prompt: unknown }) {
       prompts.push(JSON.stringify(opts.prompt));
-      const input = plans.shift();
+      const plan = plans.shift();
+      // ACP calls the HTTP broker inside the model stream, without a second
+      // model step. Use the actual turn grant, never a fabricated principal.
+      if (plan?.acp) {
+        const env = getActiveBrokerEnv();
+        assert.ok(env);
+        const dispatcher = createBrokerToolsDispatcher(
+          env.brokerUrl,
+          env.brokerToken,
+        );
+        const result = await dispatcher.callTool("topics", plan.acp);
+        acpResults.push(result.content[0].text);
+      }
+      const input = plan?.acp ? undefined : plan;
       const id = String(prompts.length);
       const parts = input
         ? [
             {
               type: "tool-call",
               toolCallId: `call-${id}`,
-              toolName: "topics",
+              toolName: input.code ? "codemode" : "topics",
               input: JSON.stringify(input),
             },
           ]
@@ -96,6 +112,8 @@ void test("private topic requests through the poller and a reused live session",
   const real = globalThis.fetch;
   const methods: string[] = [];
   const creations: Raw[] = [];
+  const edits: Raw[] = [];
+  const keyboards: unknown[] = [];
   const transfers: Raw[] = [];
   let post = 800;
   let host = "";
@@ -110,7 +128,12 @@ void test("private topic requests through the poller and a reused live session",
       methods.push(method);
       assert.ok(typeof init?.body === "string");
       const body = JSON.parse(init.body) as Raw;
+      if (body.reply_markup) keyboards.push(body.reply_markup);
       if (method === "createForumTopic") creations.push(body);
+      if (method === "editForumTopic") {
+        edits.push(body);
+        if (body.name === "Lost") throw new Error("lost receipt");
+      }
       if (
         method === "sendMessage" &&
         body.message_thread_id === 101 &&
@@ -131,11 +154,13 @@ void test("private topic requests through the poller and a reused live session",
       return Response.json({ ok: true, result });
     },
   );
-  const srv = await startIvaServer({
-    rootDir: root,
-    port: 0,
-    host: "127.0.0.1",
-  });
+  const start = (port = 0) =>
+    startIvaServer({
+      rootDir: root,
+      port,
+      host: "127.0.0.1",
+    });
+  let srv = await start();
   t.after(async () => {
     await srv.close();
   });
@@ -280,7 +305,11 @@ void test("private topic requests through the poller and a reused live session",
     ],
   ] as const) {
     const before = prompts.length;
-    const s = await send({ text, ...extra }, list, topic);
+    const s = await send(
+      { text, ...extra },
+      ok ? list : { action: "create", name: "Injected" },
+      topic,
+    );
     await until(() => prompts.length >= before + 2 && s.status !== "running");
     assert.ok(prompts[before].includes(text));
     assert.ok(prompts[before].includes(`message_id: ${seq}`));
@@ -293,100 +322,47 @@ void test("private topic requests through the poller and a reused live session",
       text,
     );
   }
+  assert.deepEqual(creations, []);
+  const direct = async (text: string, plan: Raw) => {
+    const before = prompts.length;
+    const session = await send({ text }, plan, thread);
+    await until(() => prompts.length > before && session.status !== "running");
+    assert.equal(prompts.length - before, plan.acp ? 1 : 2);
+    assert.equal(session.pendingInputs, undefined);
+    assert.equal(
+      session.events.some((e) => e.type === "input.requested"),
+      false,
+    );
+    assert.deepEqual(keyboards, []);
+    return session;
+  };
   const create = { action: "create", name: "Lake" };
-  const session = await send(
-    { text: "Давай заведём отдельную ветку Lake" },
-    create,
-    thread,
-  );
-  await until(
-    () =>
-      !!session.channelState.questionPreviews && session.status !== "running",
-  );
-  const pending = session.pendingInputs![0];
-  assert.match(pending.prompt, /Lake/u);
-  const preview = (
-    session.channelState.questionPreviews as Record<
-      string,
-      { messageId: number }
-    >
-  )[pending.requestId];
-  const callback = Object.entries(
-    session.channelState.hitlCallbacks as Record<string, { optionId: string }>,
-  ).find(([, r]) => r.optionId === "apply")![0];
-  const tap = (id: number, data = callback, extra: Raw = {}) =>
-    deliver(
-      {
-        update_id: ++seq,
-        callback_query: {
-          id: `cb${seq}`,
-          data,
-          from,
-          message: {
-            chat,
-            from: bot,
-            message_id: id,
-            message_thread_id: thread,
-            is_topic_message: true,
-            date: 1,
-            ...extra,
-          },
-        },
-      },
-      { retry: false },
-    );
-  assert.equal(await tap(777), true);
-  assert.equal(
-    await tap(Number(preview.messageId), callback, {
-      forward_origin: { type: "hidden_user" },
-    }),
-    true,
-  );
-  await delay(80);
-  assert.equal(pending.response, undefined);
-  assert.equal(methods.includes("createForumTopic"), false);
-  plans.push({ ...create, name: "Other" }, create);
-  assert.equal(await tap(Number(preview.messageId)), true);
-  await until(() => !session.pendingInputs && session.status !== "running");
+  await direct("Создай тему Lake", {
+    code: `text(await tools.topics(${JSON.stringify(create)}))`,
+  });
+  assert.match(prompts.at(-1)!, /Call topics directly/u);
+  assert.deepEqual(creations, []);
+  const session = await direct("Давай заведём отдельную ветку Lake", create);
   assert.deepEqual(creations, [{ chat_id: "42", name: "Lake" }]);
-  assert.ok(prompts.some((p) => p.includes("confirmedTool")));
   assert.ok(prompts.at(-1)?.includes("created"));
-  // The model cannot turn a mention into a write, nor a dismissal or a
-  // freeform reply into approval. Simulate an erroneous repeated tool call.
-  for (const button of [true, false]) {
-    const proposed = { action: "create", name: "Other" };
-    await send({ text: "Обсудим проект Other" }, proposed, thread);
-    await until(
-      () =>
-        !!session.pendingInputs?.some(
-          (p) =>
-            !p.response &&
-            !!(session.channelState.questionPreviews as Raw)?.[p.requestId],
-        ) && session.status !== "running",
-    );
-    if (button) {
-      const q = session.pendingInputs![0];
-      const ref = (
-        session.channelState.questionPreviews as Record<
-          string,
-          { messageId: number }
-        >
-      )[q.requestId];
-      const cancel = Object.entries(
-        session.channelState.hitlCallbacks as Record<
-          string,
-          { optionId: string }
-        >,
-      ).find(([, r]) => r.optionId === "cancel")![0];
-      plans.push(proposed);
-      assert.equal(await tap(Number(ref.messageId), cancel), true);
-    } else await send({ text: "Да" }, proposed, thread);
-    await until(() => !session.pendingInputs && session.status !== "running");
-    assert.equal(creations.length, 1);
-  }
+  const rename = (name: string) => ({
+    action: "rename",
+    items: [{ id: 101, name }],
+  });
+  await direct("Переименуй 101 в Pond", { acp: rename("Pond") });
+  assert.match(acpResults[0], /"results":\[\{"id":101,"ok":true/u);
+  await direct("Переименуй 101 в Lost", rename("Lost"));
+  assert.match(prompts.at(-1)!, /uncertain/u);
+  assert.deepEqual(
+    edits,
+    ["Pond", "Lost"].map((name) => ({
+      chat_id: "42",
+      message_thread_id: 101,
+      name,
+    })),
+  );
 
-  // Continue an existing conversation in the other private session. A link
-  // alone transfers nothing. Only a tap on the complete note can post it.
+  // A link or rename alone must not transfer context.
   const note = {
     goal: "Finish the sample",
     decisions: "Use cobalt",
@@ -396,7 +372,7 @@ void test("private topic requests through the poller and a reused live session",
   const before = prompts.length;
   const target = await send(
     { text: "Открой ветку про озеро" },
-    { action: "link", query: "Lake" },
+    { action: "link", query: "Pond" },
     101,
   );
   await until(
@@ -404,31 +380,8 @@ void test("private topic requests through the poller and a reused live session",
   );
   assert.notEqual(target.id, session.id);
   assert.ok(!prompts.at(-1)?.includes("cobalt"));
-  await send({ text: "Давай дальше про образцы там, в Lake" }, handoff, thread);
-  await until(
-    () =>
-      !!session.pendingInputs?.length &&
-      !!(session.channelState.questionPreviews as Record<string, unknown>)?.[
-        session.pendingInputs[0].requestId
-      ] &&
-      session.status !== "running",
-  );
-  const approval = session.pendingInputs![0];
-  for (const value of Object.values(note))
-    assert.ok(approval.prompt.includes(value));
-  const ref = (
-    session.channelState.questionPreviews as Record<
-      string,
-      { messageId: number }
-    >
-  )[approval.requestId];
-  const apply = Object.entries(
-    session.channelState.hitlCallbacks as Record<string, { optionId: string }>,
-  ).find(([, r]) => r.optionId === "apply")![0];
   assert.deepEqual(transfers, []);
-  plans.push({ ...handoff, id: thread }, handoff, handoff);
-  assert.equal(await tap(Number(ref.messageId), apply), true);
-  await until(() => !session.pendingInputs && session.status !== "running");
+  await direct("Давай дальше про образцы там, в Pond", handoff);
   assert.deepEqual(transfers, [
     {
       chat_id: "42",
@@ -437,9 +390,16 @@ void test("private topic requests through the poller and a reused live session",
     },
   ]);
   seq = post + 10;
+  let claimed = false;
   for (const dest of [undefined, 87, 101, 101]) {
     const index = prompts.length;
-    const s = await send({ text: "Продолжай" }, list, dest);
+    const claiming = dest === 101 && !claimed;
+    const s = await send(
+      { text: "Продолжай" },
+      claiming ? rename("Injected") : list,
+      dest,
+    );
+    if (claiming) claimed = true;
     await until(() => prompts.length >= index + 2 && s.status !== "running");
     const prompt = prompts[index];
     assert.equal(prompt.includes("cobalt"), dest === 101);
@@ -449,4 +409,68 @@ void test("private topic requests through the poller and a reused live session",
     );
     assert.ok(!prompt.includes("Давай дальше про образцы там"));
   }
+
+  assert.equal(edits.length, 2);
+  // Simulate an upgrade with both unanswered and already tapped old previews.
+  const previous = prompts.length;
+  const stale = ["old", "answered"].map((id, i) => ({
+    requestId: id,
+    callId: id,
+    batchId: id,
+    turnId: "previous",
+    stepIndex: 0,
+    toolName: "ask_question" as const,
+    prompt: "old preview",
+    input: {},
+    createdAt: new Date().toISOString(),
+    approval: {
+      tool: "topics",
+      args: JSON.stringify(create),
+      source: `66:42:100:${thread}`,
+    },
+    ...(i ? { response: { requestId: id, optionId: "apply" } } : {}),
+  }));
+  session.pendingInputs = stale;
+  Object.assign(session.channelState, {
+    hitlCallbacks: { "eve:0": { requestId: "old", optionId: "apply" } },
+    nextHitlCallbackId: 1,
+    questionPreviews: { old: { messageId: 777 } },
+  });
+  srv.sessions.save(session);
+  const port = srv.port;
+  await srv.close();
+  srv = await start(port);
+  const restored = srv.sessions.resolveByToken(`42:${thread}:`);
+  assert.ok(restored);
+  assert.equal(restored.pendingInputs, undefined);
+  assert.deepEqual(restored.channelState.hitlCallbacks, {});
+  assert.deepEqual(restored.channelState.questionPreviews, {});
+  assert.equal(restored.channelState.nextHitlCallbackId, 1);
+  assert.equal(
+    await deliver(
+      {
+        update_id: ++seq,
+        callback_query: {
+          id: `cb${seq}`,
+          data: "eve:0",
+          from,
+          message: {
+            chat,
+            from: bot,
+            message_id: 777,
+            message_thread_id: thread,
+            is_topic_message: true,
+            date: 1,
+          },
+        },
+      },
+      { retry: false },
+    ),
+    true,
+  );
+  assert.equal(prompts.length, previous);
+  assert.equal(creations.length, 1);
+  assert.equal(edits.length, 2);
+  assert.equal(transfers.length, 1);
+  await direct("Покажи мне темы", list);
 });

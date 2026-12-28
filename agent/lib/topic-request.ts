@@ -15,7 +15,7 @@ const textSchema = z
     const text = safeLabel(value);
     return text !== undefined && [...text].length <= 128;
   });
-// No links/markup, invisible instructions, transcripts or multiple lines in a preview.
+// No links/markup, invisible instructions, transcripts or multiple lines in a handoff.
 const sentence = z
   .string()
   .min(1)
@@ -107,7 +107,7 @@ export const topicInput = z
   });
 export type TopicInput = z.infer<typeof topicInput>;
 
-// A direct carrier can read or propose an operation, never authorize a write.
+// Establish provenance, never infer intent from wording or nested content.
 // A topic root attached by Telegram has no quoted user content. It must
 // identify this exact private thread, not merely have a plausible message ID.
 type Raw = Record<string, unknown>;
@@ -203,36 +203,4 @@ export function sourceKey(
   thread?: string,
 ) {
   return [bot, owner, message, thread].join(":");
-}
-
-// Always present the full validated batch; never approve a truncated preview.
-export function topicPreview(input: TopicInput) {
-  switch (input.action) {
-    case "bind":
-      return `Привязать тему ${input.id} к проекту «${input.project}» без переименования и переноса контекста?`;
-    case "handoff":
-      return `Передать в тему ${input.id} только эту записку для продолжения?\n\n${noteText(input.note!)}`;
-    case "create":
-      return `Создать тему «${input.name}» (проект «${input.project ?? input.name}»), если её ещё нет?`;
-    case "rename":
-      return (
-        "Переименовать темы?\n" +
-        input
-          .items!.map(
-            ({ id, name, project }) =>
-              `${id} → «${name}»${project ? ` · проект «${project}»` : ""}`,
-          )
-          .join("\n")
-      );
-    case "icon":
-      return input.icon
-        ? `Установить значок ${input.icon} для темы ${input.id}?`
-        : `Убрать значок темы ${input.id}?`;
-    case "archive":
-      return `Скрыть тему ${input.id} в каталоге Ивы?`;
-    case "restore":
-      return `Вернуть тему ${input.id} из архива Ивы?`;
-    default:
-      return "";
-  }
 }

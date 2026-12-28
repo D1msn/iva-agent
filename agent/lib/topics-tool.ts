@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { callTelegramApi } from "eve/channels/telegram";
@@ -34,27 +35,25 @@ import {
 import type { ToolContext } from "eve/tools";
 import { noticeSender } from "./outbox.ts";
 import { reserveNote, settleNote, consumeNote } from "./topic-handoff.ts";
-import { scanOutbound } from "./security-gate.ts";
 import {
   noteText,
   sourceKey,
-  topicPreview,
   topicInput,
   type TopicInput,
 } from "./topic-request.ts";
 
 type TopicTurn = TurnContextLike &
-  Pick<ToolContext, "channel" | "approval" | "requestApproval"> & {
+  Pick<ToolContext, "channel"> & {
     abortSignal?: AbortSignal;
   };
 type Receiver = {
   bot: TelegramBotConfig;
   address: Address;
   message: number;
-  source: string;
   thread?: number;
   fetchImpl: typeof fetch;
 };
+type Mutation = Receiver & { replay: boolean };
 const denied = {
   ok: false,
   error:
@@ -78,7 +77,6 @@ const conflict = {
 } as const;
 
 function receiver(
-  input: TopicInput,
   ctx: TopicTurn,
   env: NodeJS.ProcessEnv,
   fetchImpl: typeof fetch,
@@ -110,21 +108,7 @@ function receiver(
         String(Number(thread)) !== thread))
   )
     return;
-  const approval = ctx.approval;
-  const message = approval ? approval.source.split(":")[2] : msg;
-  if (!positive(Number(message)) || String(Number(message)) !== message) return;
-  const source = sourceKey(address.botId, address.chatId, message, thread);
-  if (
-    approval &&
-    (approval.tool !== "topics" ||
-      approval.source !== source ||
-      approval.args !== JSON.stringify(input) ||
-      !a?.iva_topic_tap ||
-      input.action === "list" ||
-      input.action === "link" ||
-      input.action === "icons")
-  )
-    return;
+  const source = sourceKey(address.botId, address.chatId, msg, thread);
   for (const p of [auth.initiator, auth.current]) {
     const attrs = p?.attributes;
     if (
@@ -136,19 +120,15 @@ function receiver(
       attrs.peer_bot_id !== undefined ||
       attrs.message_id !== msg ||
       attrs.message_thread_id !== thread ||
-      (approval
-        ? attrs.iva_topic_tap !== a?.iva_topic_tap ||
-          attrs.iva_topic_bot !== address.botId
-        : attrs.iva_topic_source !== source)
+      attrs.iva_topic_source !== source
     )
       return;
   }
   return {
     bot,
     address,
-    message: Number(message),
+    message: Number(msg),
     thread: thread ? Number(thread) : undefined,
-    source,
     fetchImpl,
   };
 }
@@ -216,7 +196,7 @@ async function icons(r: Receiver) {
   } as const;
 }
 
-async function create(r: Receiver, job: Reservation) {
+async function create(r: Mutation, job: Reservation) {
   const { address, bot } = r;
   // Write intent before POST, under the same lock used by both ingress paths.
   // Never hold the address book lock while waiting for the network.
@@ -246,6 +226,7 @@ async function create(r: Receiver, job: Reservation) {
       )
     )
       return uncertain;
+    if (r.replay) return uncertain;
     (book.pending ??= []).push(job);
     return null;
   });
@@ -306,7 +287,7 @@ type Change =
 // A request is scoped to one owner message, with distinct IDs in a batch.
 // Persist the per-field attempt BEFORE the POST, even if its outcome is lost.
 // An older replay never displaces a newer request for the same field.
-function checkChange(book: Book, r: Receiver, item: Change) {
+function checkChange(book: Book, r: Mutation, item: Change) {
   const { id } = item;
   if (!book.topics.includes(id)) return conflict;
   const row = book.labels?.[id];
@@ -322,12 +303,12 @@ function checkChange(book: Book, r: Receiver, item: Change) {
     key(row.project) !== key(item.project)
   )
     return conflict;
-  if (prior?.request !== r.message) return;
+  if (prior?.request !== r.message) return r.replay ? uncertain : undefined;
   if (prior.status === "rejected") return rejected;
   if (prior.status !== "confirmed") return uncertain;
   return { ok: true, topic: describe(book, r.bot, id) };
 }
-async function change(r: Receiver, item: Change) {
+async function change(r: Mutation, item: Change) {
   const { address, message, bot } = r;
   const id = item.id;
   const field = "icon" in item ? "iconAttempt" : "renameAttempt";
@@ -406,7 +387,7 @@ export async function topicContext(
     !ctx.session?.auth?.current?.attributes?.message_thread_id
   )
     return;
-  const r = receiver({ action: "list" }, ctx, env, fetch);
+  const r = receiver(ctx, env, fetch);
   if (!r?.thread) return;
   const note = await consumeNote(r.address, r.thread, r.message);
   if (!note) return;
@@ -417,7 +398,7 @@ export async function topicContext(
   );
 }
 
-async function handoff(r: Receiver, input: TopicInput) {
+async function handoff(r: Mutation, input: TopicInput) {
   const { address, bot, message: request } = r;
   const id = input.id!;
   const note = input.note!;
@@ -425,7 +406,7 @@ async function handoff(r: Receiver, input: TopicInput) {
     book.topics.includes(id) ? describe(book, bot, id) : null,
   );
   if (!topic || topic.archived || id === r.thread) return conflict;
-  const state = await reserveNote(address, id, request);
+  const state = await reserveNote(address, id, request, r.replay);
   if (state === "conflict") return conflict;
   if (state === "rejected") return rejected;
   if (state === "uncertain") return uncertain;
@@ -461,7 +442,29 @@ async function handoff(r: Receiver, input: TopicInput) {
   return { ok: true, status: "sent", topic };
 }
 
-async function mutate(r: Receiver, input: TopicInput) {
+// A direct message can select only one mutation (including the whole batch).
+// Claim it before any side effect. Keep only digests, not handoff text. Even
+// an interrupted batch must never run previously unattempted items on replay.
+function claim(book: Book, r: Receiver, input: TopicInput) {
+  const writes = (book.writes ??= {});
+  const digest = createHash("sha256")
+    .update(JSON.stringify([r.thread, input]))
+    .digest("hex");
+  const prior = writes[r.message];
+  if (prior !== undefined) return prior === digest ? "replay" : "conflict";
+  // Allow out-of-order deliveries in different threads. Never accept a
+  // pruned request as a new one, even across a process restart.
+  const ids = Object.keys(writes).map(Number);
+  if (ids.length >= 128) {
+    const oldest = Math.min(...ids);
+    if (r.message <= oldest) return "conflict";
+    delete writes[oldest];
+  }
+  writes[r.message] = digest;
+  return "new";
+}
+
+async function mutate(r: Mutation, input: TopicInput) {
   const { address, bot } = r;
   switch (input.action) {
     case "handoff":
@@ -470,6 +473,8 @@ async function mutate(r: Receiver, input: TopicInput) {
       return edit(address, (book) => {
         const id = input.id!;
         if (!book.topics.includes(id)) return conflict;
+        if (r.replay && book.labels?.[id]?.projectEvent !== r.message)
+          return conflict;
         const row = label(book, id);
         const project = safeLabel(input.project)!;
         if (
@@ -489,6 +494,8 @@ async function mutate(r: Receiver, input: TopicInput) {
       return edit(address, (book) => {
         const id = input.id!;
         if (!book.topics.includes(id)) return conflict;
+        if (r.replay && book.labels?.[id]?.archiveEvent !== r.message)
+          return conflict;
         const row = label(book, id);
         if ((row.archiveEvent ?? 0) > r.message) return conflict;
         row.archiveEvent = r.message;
@@ -533,12 +540,7 @@ export async function topicsExecute(
   const parsed = topicInput.safeParse(raw);
   if (!parsed.success) return denied;
   const input = parsed.data;
-  const r = receiver(
-    input,
-    ctx,
-    deps.env ?? process.env,
-    deps.fetchImpl ?? fetch,
-  );
+  const r = receiver(ctx, deps.env ?? process.env, deps.fetchImpl ?? fetch);
   if (!r) return denied;
   const { address, bot } = r;
   try {
@@ -562,30 +564,6 @@ export async function topicsExecute(
         ...page(book, bot, input.query ?? "", !!input.archive, input.page ?? 1),
       }));
     if (input.action === "icons") return await icons(r);
-    if (!ctx.approval) {
-      if (!ctx.requestApproval) return denied;
-      if (input.action === "bind" || input.action === "handoff") {
-        const id = input.id!;
-        const eligible = await edit(
-          address,
-          (book) =>
-            book.topics.includes(id) &&
-            (input.action !== "handoff" ||
-              (id !== r.thread && !book.labels?.[id]?.archived)),
-        );
-        if (!eligible) return conflict;
-      }
-      const prompt = topicPreview(input);
-      if (!prompt || prompt.length > 3900 || !scanOutbound(prompt).clean)
-        return {
-          ok: false,
-          error:
-            "Нельзя показать изменения целиком. Попроси меньшую группу или более короткие безопасные названия.",
-        };
-      // Core parks this turn. No form of tool input can approve its own proposal.
-      await ctx.requestApproval(r.source, prompt);
-      return denied;
-    }
     // Serialize management per bot/owner across workers. The hot routing lock
     // is separate, so delivery and event ingestion continue during HTTP calls.
     const dir = join(dataDir(), "private-topics");
@@ -594,7 +572,10 @@ export async function topicsExecute(
     const held = await acquireLock(lock);
     try {
       if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
-      return await mutate(r, input);
+      const state = await edit(address, (book) => claim(book, r, input));
+      if (state === "conflict") return conflict;
+      if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
+      return await mutate({ ...r, replay: state === "replay" }, input);
     } finally {
       releaseLock(lock, held);
     }

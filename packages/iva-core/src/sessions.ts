@@ -34,7 +34,6 @@ export interface PendingInputRequest {
   readonly stepIndex: number;
   readonly callId: string;
   readonly toolName: "ask_question";
-  readonly approval?: import("./types.ts").ToolApproval;
   readonly prompt: string;
   readonly options?: readonly InputOption[];
   readonly input: Record<string, unknown>;

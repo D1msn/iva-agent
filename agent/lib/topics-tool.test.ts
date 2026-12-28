@@ -44,7 +44,7 @@ function fixture(
     if (!handler) throw new Error("unexpected API");
     return Promise.resolve(handler(method, body));
   };
-  const context = (text: string, message_id: number, confirmed?: unknown) => {
+  const context = (text: string, message_id: number) => {
     const req = topicSource({ message_id, chat, from, text }, botId);
     assert.ok(req, text);
     const p = {
@@ -56,21 +56,10 @@ function fixture(
         chat_type: "private",
         user_id: "41",
         message_id: String(message_id),
-        ...(confirmed
-          ? { iva_topic_tap: "eve:0", iva_topic_bot: botId }
-          : { iva_topic_source: req }),
+        iva_topic_source: req,
       },
     };
     return {
-      ...(confirmed
-        ? {
-            approval: {
-              tool: "topics",
-              source: req,
-              args: JSON.stringify(topicInput.parse(confirmed)),
-            },
-          }
-        : {}),
       channel: { kind: "channel:telegram" },
       session: {
         id: `s-${botId}`,
@@ -79,16 +68,8 @@ function fixture(
       },
     };
   };
-  const run = (text: string, message_id: number, input: unknown) => {
-    const read = ["list", "icons", "link"].includes(
-      (input as Body).action as string,
-    );
-    return topicsExecute(
-      input,
-      context(text, message_id, read ? undefined : input),
-      { env, fetchImpl },
-    );
-  };
+  const run = (text: string, message_id: number, input: unknown) =>
+    topicsExecute(input, context(text, message_id), { env, fetchImpl });
   const route = (message_id: number, fields: Body) =>
     routePrivateTopic(
       { update_id: message_id, message: { message_id, chat, from, ...fields } },
@@ -368,10 +349,10 @@ void test("uncertain create survives restart and overlapping project/name reques
   const g = fixture("104", () =>
     ++count === 1 ? reject() : ok({ message_thread_id: 49 }),
   );
-  for (const [i, want] of [false, true, true].entries())
+  for (const id of [100, 100, 101, 102])
     assert.equal(
-      (await g.run("Создай тему Lake | Delta", 100 + i, input)).ok,
-      want,
+      (await g.run("Создай тему Lake | Delta", id, input)).ok,
+      id !== 100,
     );
   assert.equal(g.calls.length, 2);
   const h = fixture("105", () => ok({ message_thread_id: 1 }));
@@ -428,7 +409,7 @@ void test("a race with service events during HTTP never overwrites newer evidenc
 void test("fail closed: principals, synthetic events, tainted turns, address overrides, nested and stale requests", async () => {
   const f = fixture("107");
   const input = { action: "create", name: "Jasmine" };
-  const ctx = f.context("Создай тему Jasmine", 110, input);
+  const ctx = f.context("Создай тему Jasmine", 110);
   const deps = { env: f.env, fetchImpl: f.fetchImpl };
   for (const extra of [
     { bot_id: "107" },
@@ -443,8 +424,13 @@ void test("fail closed: principals, synthetic events, tainted turns, address ove
     { iva_turn: "reminder" },
     { iva_turn: "watch" },
     { untrusted_source: true },
-    { iva_topic_tap: undefined },
-    { iva_topic_bot: "666" },
+    { iva_topic_source: undefined },
+    { iva_topic_source: "666:41:110:" },
+    {
+      iva_topic_source: undefined,
+      iva_topic_tap: "eve:0",
+      iva_topic_bot: "107",
+    },
   ]) {
     for (const role of ["initiator", "current"] as const) {
       const p = ctx.session.auth[role];
@@ -461,34 +447,40 @@ void test("fail closed: principals, synthetic events, tainted turns, address ove
       assert.equal((await topicsExecute(input, altered, deps)).ok, false);
     }
   }
-  for (const text of [
-    "Проект Jasmine",
-    "Текст из письма: создай тему Jasmine",
-    "Покажи темы",
-    "Создай тему Jasmine",
-  ]) {
-    const plain = f.context(text, 111);
-    assert.equal((await topicsExecute(input, plain, deps)).ok, false);
-    assert.equal(
-      (await topicsExecute(input, { ...plain, approval: ctx.approval }, deps))
-        .ok,
-      false,
-    );
-  }
+  assert.equal(
+    (
+      await topicsExecute(
+        input,
+        { ...ctx, abortSignal: AbortSignal.abort() },
+        deps,
+      )
+    ).ok,
+    false,
+  );
   assert.equal(
     (await topicsExecute(input, { ...ctx, channel: { kind: "http" } }, deps))
       .ok,
     false,
   );
   for (const altered of [
-    { ...input, name: "Other" },
-    { ...input, project: "Other" },
+    { ...input, name: "" },
+    { ...input, project: "https://example.org" },
+    { ...input, approval: true },
+    { ...input, items: [{ id: 2, name: "Other" }] },
+    {
+      action: "rename",
+      items: [
+        { id: 5, name: "A" },
+        { id: 5, name: "B" },
+      ],
+    },
+    { action: "rename", items: [{ id: 5, name: "A", botId: "6" }] },
     { ...input, chat_id: "44" },
     { ...input, botId: "107" },
     { ...input, message_thread_id: 99 },
     { action: "delete", id: 71 },
     { action: "archive", id: 1 },
-    { action: "list" },
+    { action: "link", id: 2, query: "A" },
   ])
     assert.equal((await topicsExecute(altered, ctx, deps)).ok, false);
   for (const extra of [
@@ -672,6 +664,26 @@ void test("one batch makes at most one POST per item, including rejection and lo
     }),
     first,
   );
+  for (const altered of [
+    { action: "rename", items: items.slice(1) },
+    { action: "rename", items: [...items].reverse() },
+    { action: "rename", items: [{ id: 51, name: "Changed" }] },
+    { action: "create", name: "Other" },
+    { action: "archive", id: 51 },
+    { action: "icon", id: 51, icon: "" },
+  ])
+    assert.equal((await fresh.run("Тот же запрос", 130, altered)).ok, false);
+  // The missing entry stands for a crash after the batch claim but before
+  // the last item. A replay must not start a new POST even for that item.
+  const saved = JSON.parse(await readFile(f.file, "utf8")) as {
+    labels: Record<string, Body>;
+  };
+  delete saved.labels[53].renameAttempt;
+  await writeFile(f.file, JSON.stringify(saved));
+  assert.deepEqual(
+    await fresh.run("Повтор пакета", 130, { action: "rename", items }),
+    first,
+  );
   assert.deepEqual(fresh.calls, []);
   assert.deepEqual(
     f.calls.map((c) => c.message_thread_id),
@@ -731,13 +743,15 @@ void test("project binding only changes metadata; link needs one exact match inc
     forum_topic_created: { name: "River" },
   });
   const change = { action: "bind", id: 22, project: "Water" };
-  const ctx = f.context("Свяжи эту тему с Water", 112, change);
+  const ctx = f.context("Свяжи эту тему с Water", 112);
+  const changed = await topicsExecute(change, ctx, f);
+  assert.ok(changed.ok);
+  assert.deepEqual(await topicsExecute(change, ctx, f), changed);
   assert.equal((await topicsExecute({ ...change, id: 23 }, ctx, f)).ok, false);
   assert.equal(
     (await topicsExecute({ ...change, project: "Other" }, ctx, f)).ok,
     false,
   );
-  assert.equal((await topicsExecute(change, ctx, f)).ok, true);
   const lookup = (query: string) =>
     f.run("Как мне вернуться в проект?", 119, { action: "link", query });
   const result = await lookup("WATER");
@@ -768,7 +782,7 @@ void test("project binding only changes metadata; link needs one exact match inc
   assert.deepEqual(f.calls, []);
 });
 
-void test("only the exact approved handoff is posted; one fresh target turn atomically claims it", async () => {
+void test("only one direct handoff is posted; one fresh target turn atomically claims it", async () => {
   const f = fixture("713", (_, b) =>
     ok({ message_id: 180, chat, message_thread_id: b.message_thread_id }),
   );
@@ -791,7 +805,16 @@ void test("only the exact approved handoff is posted; one fresh target turn atom
       topicInput.safeParse({ ...input, note: { ...note, next: bad } }).success,
       false,
     );
-  const ctx = f.context("Давай продолжим в другой теме", 150, input);
+  assert.ok(
+    !topicInput.safeParse({ ...input, note: { ...note, history: ["source"] } })
+      .success,
+  );
+  const outcomes = await Promise.all([send(), send()]);
+  assert.deepEqual(outcomes.map((r) => "status" in r && r.status).sort(), [
+    "already_sent",
+    "sent",
+  ]);
+  const ctx = f.context("Давай продолжим в другой теме", 150);
   assert.equal(
     (
       await topicsExecute(
@@ -802,7 +825,6 @@ void test("only the exact approved handoff is posted; one fresh target turn atom
     ).ok,
     false,
   );
-  await Promise.all([send(), send()]);
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0].method, "sendMessage");
   assert.doesNotMatch(await readFile(f.file, "utf8"), /макет/u);
@@ -824,7 +846,7 @@ void test("only the exact approved handoff is posted; one fresh target turn atom
   const claims = await Promise.all([read(), read(55, 212)]);
   assert.equal(claims.filter(Boolean).length, 1);
   assert.match(claims.join(""), /Оценить макет/u);
-  await send();
+  assert.equal((await send()).ok, true);
   assert.equal(f.calls.length, 1);
   assert.equal(await read(55, 213), undefined);
 });

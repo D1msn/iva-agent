@@ -49,6 +49,7 @@ export type Book = {
   messages: Record<string, Topic>;
   labels?: Record<string, Label>;
   pending?: Reservation[];
+  writes?: Record<string, string>; // owner message ID → validated request digest
 };
 export const positive = (n: unknown): n is number =>
   isSafeInteger(n) && n > 0 && n < 2 ** 52;
@@ -158,6 +159,15 @@ export async function edit<T>(
       !Array.isArray(book.topics) ||
       !book.topics.every(named) ||
       new Set(book.topics).size !== book.topics.length ||
+      (book.writes !== undefined &&
+        (!isRecord(book.writes) ||
+          !Object.entries(book.writes).every(
+            ([id, digest]) =>
+              positive(Number(id)) &&
+              String(Number(id)) === id &&
+              typeof digest === "string" &&
+              /^[a-f0-9]{64}$/u.test(digest),
+          ))) ||
       (book.pending !== undefined &&
         (!Array.isArray(book.pending) ||
           !book.pending.every(

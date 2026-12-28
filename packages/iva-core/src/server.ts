@@ -55,7 +55,7 @@ import { createMcpConnectionClient } from "./mcp-client.ts";
 import { SessionManager, type PendingInputRequest, type StoredSessionRecord } from "./sessions.ts";
 import { ToolBroker } from "./tool-broker.ts";
 import { TelegramTopics, topicKey, topicRule, topicBudget, guardTopicModel, quotedPost, type PublicPost } from "./telegram-topic.ts";
-import { resolveTelegramInputResponses, telegramContinuationToken, telegramPeerAssignment, TELEGRAM_CALLBACK_RESPONSE_PREFIX } from "./telegram.ts";
+import { resolveTelegramInputResponses, telegramContinuationToken, telegramPeerAssignment } from "./telegram.ts";
 import { defaultTurnStepPolicy, legacyTurnStepPolicy, sanitizeTurnStepPolicy } from "./step-ceiling.ts";
 import {
   applyPendingBackgroundCheckpoint,
@@ -787,7 +787,6 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         stepIndex: call.stepIndex,
         callId: call.callId,
         toolName: "ask_question",
-        ...(call.approval ? { approval: call.approval } : {}),
         prompt: call.prompt,
         ...(call.options !== undefined ? { options: call.options } : {}),
         input: call.input,
@@ -817,8 +816,6 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     );
     return {
       status: "answered",
-      ...(pending.approval && response?.optionId === "apply"
-        ? { confirmedTool: pending.approval.tool, arguments: pending.approval.args } : {}),
       requestId: pending.requestId,
       ...(response?.optionId !== undefined
         ? { optionId: response.optionId }
@@ -1052,6 +1049,25 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     return responses;
   };
 
+  const forgetInputMappings = (record: StoredSessionRecord, id: string): void => {
+    const hitlState = record.channelState as {
+      hitlCallbacks?: Record<string, InputResponse>;
+      pendingFreeformReplies?: Record<string, string>;
+    };
+    for (const [callback, mapped] of Object.entries(
+      hitlState.hitlCallbacks ?? {},
+    )) {
+      if (mapped.requestId === id)
+        delete hitlState.hitlCallbacks?.[callback];
+    }
+    for (const [messageId, requestId] of Object.entries(
+      hitlState.pendingFreeformReplies ?? {},
+    )) {
+      if (requestId === id)
+        delete hitlState.pendingFreeformReplies?.[messageId];
+    }
+  };
+
   const acceptInputResponses = (
     record: StoredSessionRecord,
     inputResponses: readonly InputResponse[],
@@ -1071,26 +1087,6 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       record.auth = snap.auth;
     };
     let snap = captureInputState();
-    // A callback slot can be reused. Require a tap on this exact preview,
-    // before resolving (and consuming) its slot. Ordinary text cannot approve.
-    const proposal = record.pendingInputs?.find(p => p.approval && !p.response);
-    if (proposal) {
-      const tap = normalizeSessionAuth(auth)?.current?.attributes;
-      const state = record.channelState as {
-        hitlCallbacks?: Record<string, InputResponse>;
-        questionPreviews?: Record<string, { messageId?: string | number }>;
-      };
-      for (const r of inputResponses) {
-        if (!r.requestId.startsWith(TELEGRAM_CALLBACK_RESPONSE_PREFIX)) {
-          if (r.optionId !== undefined) return false;
-          continue;
-        }
-        const data = r.requestId.slice(TELEGRAM_CALLBACK_RESPONSE_PREFIX.length);
-        const post = state.questionPreviews?.[proposal.requestId]?.messageId;
-        if (!post || tap?.message_id !== String(post) || tap.iva_topic_tap !== data ||
-            state.hitlCallbacks?.[data]?.requestId !== proposal.requestId) return false;
-      }
-    }
     const responses = resolveRecordInputResponses(record, inputResponses);
     let accepted = false;
     for (const response of responses) {
@@ -1111,22 +1107,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         record.auth = normalizeSessionAuth(auth);
       }
       accepted = true;
-      const hitlState = record.channelState as {
-        hitlCallbacks?: Record<string, InputResponse>;
-        pendingFreeformReplies?: Record<string, string>;
-      };
-      for (const [callback, mapped] of Object.entries(
-        hitlState.hitlCallbacks ?? {},
-      )) {
-        if (mapped.requestId === pending.requestId)
-          delete hitlState.hitlCallbacks?.[callback];
-      }
-      for (const [messageId, requestId] of Object.entries(
-        hitlState.pendingFreeformReplies ?? {},
-      )) {
-        if (requestId === pending.requestId)
-          delete hitlState.pendingFreeformReplies?.[messageId];
-      }
+      forgetInputMappings(record, pending.requestId);
       try {
         sessions.save(record);
       } catch (error) {
@@ -1394,12 +1375,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       if (key) instructionParts.push(topicRule);
       const systemPrompt = instructionParts.join("\n\n");
 
-      const approved = first.inputBatchId && requests.length === 1 && continuation
-        ? record.pendingInputs?.find(p => p.batchId === first.inputBatchId && p.response?.optionId === "apply")?.approval
-        : undefined;
       const grant = broker.issueGrant({
         singleMessage: hookCtx.singleMessage,
-        approval: approved,
         ...(publicKey(record) ? { checkFence: check } : {}),
         sessionId: record.id,
         turnId,
@@ -1408,12 +1385,11 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         abortController,
         skills,
         emit,
-        onAskQuestion: async ({ prompt, options, input, callId, approval }) => {
+        onAskQuestion: async ({ prompt, options, input, callId }) => {
           abortController.signal.throwIfAborted();
           registerPendingInputCalls(record, turnId, [
             {
               requestId: `q_${callId}`,
-              ...(approval ? { approval } : {}),
               callId,
               toolName: "ask_question",
               prompt,
@@ -1987,6 +1963,21 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
   const resumePendingInputs = (): void => {
     for (const record of sessions.listPendingInputSessions()) {
+      // Retire old private-topic previews before re-publishing questions or
+      // resuming answered batches. Neither a stale tap nor a queued text may
+      // resume a proposal. Leave ordinary questions and the slot counter alone.
+      const stale = record.pendingInputs?.filter(item =>
+        (item as { approval?: { tool?: string } }).approval?.tool === "topics");
+      if (stale?.length) {
+        const previews = record.channelState.questionPreviews as Record<string, unknown> | undefined;
+        for (const item of stale) {
+          forgetInputMappings(record, item.requestId);
+          delete previews?.[item.requestId];
+        }
+        record.pendingInputs = record.pendingInputs?.filter(item => !stale.includes(item));
+        if (!record.pendingInputs?.length) delete record.pendingInputs;
+        sessions.save(record);
+      }
       const batches = new Map<string, PendingInputRequest[]>();
       for (const item of record.pendingInputs ?? []) {
         batches.set(item.batchId, [...(batches.get(item.batchId) ?? []), item]);
