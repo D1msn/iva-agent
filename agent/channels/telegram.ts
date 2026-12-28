@@ -13,8 +13,10 @@ import {
   discardHelperOutcomes,
 } from "../lib/helper-outcome.ts";
 import { randomInt, randomUUID } from "node:crypto";
+import type { HookContext } from "eve/hooks";
 import {
   telegramChannel,
+  telegramPeerAssignment,
   TelegramSendError,
   type TelegramApiOptions,
   type TelegramChannel,
@@ -35,6 +37,7 @@ import {
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
 import {
+  bindPeerReplyTurn,
   completeInboundPeerAssignment,
   recordPeerReply,
 } from "../lib/colleague-assignments.ts";
@@ -616,6 +619,22 @@ async function botIdFromWebhookRequest(
   }
 }
 
+// Bind before the Outbox can fail. A terminal turn without a message must
+// also be distinguishable from a DM still waiting in the input queue.
+async function rememberPeerTurn(
+  state: TelegramChannelState,
+  bot: TelegramBotConfig | null,
+  session: HookContext["session"],
+  turnId: string,
+) {
+  const peer = telegramPeerAssignment(state, session.auth);
+  if (!peer || peer.toBotId !== bot?.botId || turnId !== session.turn?.id)
+    return;
+  await bindPeerReplyTurn(peer, { sessionId: session.id, turnId }).catch(() =>
+    console.error("[telegram] failed to bind assignment reply"),
+  );
+}
+
 function scopeWebhookArgs(
   args: RouteHandlerArgs<TelegramChannelState>,
   bot: TelegramBotConfig | null,
@@ -864,7 +883,14 @@ export function createTelegramChannel(
         await runWithState(
           channel.state,
           channel.telegram,
-          async (_bot, _colleagueId, tg) => {
+          async (bot, _colleagueId, tg) => {
+            if (!_data.output && _data.finishReason !== "input-required")
+              await rememberPeerTurn(
+                channel.state,
+                bot,
+                ctx.session,
+                _data.turnId,
+              );
             await finishHelperOutcomes(
               { sessionId: ctx.session.id, turnId: _data.turnId },
               Date.now(),
@@ -888,7 +914,13 @@ export function createTelegramChannel(
         await runWithState(
           channel.state,
           channel.telegram,
-          async (_bot, _colleagueId, tg) => {
+          async (bot, _colleagueId, tg) => {
+            await rememberPeerTurn(
+              channel.state,
+              bot,
+              ctx.session,
+              _data.turnId,
+            );
             discardHelperOutcomes(ctx.session.id, _data.turnId);
             await finishTelegramStatus(
               withStatusTransport({ telegram: tg }),
@@ -1031,6 +1063,13 @@ export function createTelegramChannel(
                 );
               return;
             }
+            // The final itself is read only from turn.completed, never a draft.
+            await rememberPeerTurn(
+              channel.state,
+              bot,
+              ctx.session,
+              data.turnId,
+            );
             await closeTelegramDraftChat(tg, ctx.session.id, data.turnId);
             if (!data.message) return;
             if (quietEligible && parseTelegramQuiet(data.message).quiet) {
@@ -1093,6 +1132,12 @@ export function createTelegramChannel(
           channel.state,
           channel.telegram,
           async (bot, colleagueId, tg) => {
+            await rememberPeerTurn(
+              channel.state,
+              bot,
+              ctx.session,
+              data.turnId,
+            );
             discardHelperOutcomes(ctx.session.id, data.turnId);
             try {
               await finishTelegramStatus(

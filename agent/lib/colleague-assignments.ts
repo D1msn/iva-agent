@@ -54,6 +54,9 @@ export interface ColleagueAssignmentRecord {
   readonly ownerNoticeAttempts?: number;
   /** Момент запланированного повтора строки владельцу после подтверждённого отказа Bot API. */
   readonly ownerNoticeRetryAt?: number;
+  /** Only the sender creates local assignments. A DM containing [asg_…] is not proof. */
+  readonly local?: true;
+  readonly replyTurn?: { readonly sessionId: string; readonly turnId: string };
   // Acceptance (done) prevents replay; it is NOT proof of result delivery.
   readonly replyDelivery?: "delivered" | "restricted" | "unconfirmed";
   readonly dmMessageId?: number;
@@ -132,6 +135,22 @@ function assertConsistentRecord(record: ColleagueAssignmentRecord): void {
   }
 }
 
+function isAssignmentId(id: unknown): id is string {
+  return typeof id === "string" && /^asg_[a-f0-9]{12}$/u.test(id);
+}
+
+function validReplyTurn(
+  ref: unknown,
+): ref is NonNullable<ColleagueAssignmentRecord["replyTurn"]> {
+  return (
+    isRecord(ref) &&
+    typeof ref.sessionId === "string" &&
+    /^iva_[a-f0-9]{32}$/u.test(ref.sessionId) &&
+    typeof ref.turnId === "string" &&
+    /^turn_\d+$/u.test(ref.turnId)
+  );
+}
+
 function parseAssignmentRecord(
   value: unknown,
 ): ColleagueAssignmentRecord | null {
@@ -150,7 +169,13 @@ function parseAssignmentRecord(
   ) {
     return null;
   }
+  // A damaged reference must not erase the durable replay fence.
+  const replyTurn = validReplyTurn(value.replyTurn)
+    ? value.replyTurn
+    : undefined;
   return {
+    ...(value.local === true ? { local: true } : {}),
+    ...(replyTurn ? { replyTurn } : {}),
     id: value.id,
     fromBotId: value.fromBotId,
     toBotId: value.toBotId,
@@ -654,6 +679,7 @@ export async function sendColleagueAssignment(
     fromBotId,
     toBotId,
     task,
+    local: true,
     phase: "pending",
     ownerNotified: false,
     createdAt,
@@ -755,6 +781,17 @@ export async function sendColleagueAssignment(
   return { ok: true, assignment: deliveredRecord };
 }
 
+function matchesLocalDm(text: string, row: ColleagueAssignmentRecord): boolean {
+  const normalized = text.replace(/\r\n?/gu, "\n");
+  const split = normalized.indexOf("\n");
+  return (
+    split > 0 &&
+    normalized.slice(0, split).endsWith(` [${row.id}]:`) &&
+    normalized.slice(split + 1).trimEnd() ===
+      row.task.replace(/\r\n?/gu, "\n").trimEnd()
+  );
+}
+
 export interface ClaimInboundPeerAssignmentInput {
   readonly fromBotId: string;
   readonly toBotId: string;
@@ -813,6 +850,17 @@ export async function claimInboundPeerAssignment(
   // Дубль может отправить строку владельцу после подтверждённого отказа, когда срок повтора наступил.
   await withLedger(storeFile, async (ledger, save) => {
     const existing = ledger.records[assignmentId];
+    // A quoted ID (including in a reverse DM) cannot claim or finish another pair's row.
+    if (
+      existing &&
+      (existing.fromBotId !== input.fromBotId ||
+        existing.toBotId !== input.toBotId ||
+        (existing.local && !matchesLocalDm(input.text, existing)))
+    ) {
+      claimedRecord = existing;
+      isDuplicate = true;
+      return;
+    }
     const timestamp = now();
     const record: ColleagueAssignmentRecord = existing ?? {
       id: assignmentId,
@@ -901,6 +949,47 @@ export async function listColleagueAssignments(
   return Object.values(ledger.records).sort(
     (a, b) => a.createdAt - b.createdAt,
   );
+}
+
+/** First final wins, including when it precedes the webhook acknowledgement. Never store text here. */
+export async function bindPeerReplyTurn(
+  peer: { id: string; fromBotId: string; toBotId: string },
+  replyTurn: NonNullable<ColleagueAssignmentRecord["replyTurn"]>,
+  file = currentAssignmentsFile(),
+): Promise<void> {
+  if (!isAssignmentId(peer.id) || !validReplyTurn(replyTurn)) return;
+  await withLedger(file, async (ledger, save) => {
+    const row = ledger.records[peer.id];
+    if (
+      !row?.local ||
+      row.replyTurn ||
+      row.fromBotId !== peer.fromBotId ||
+      row.toBotId !== peer.toBotId
+    )
+      return;
+    await save({
+      ...ledger,
+      records: {
+        ...ledger.records,
+        [row.id]: {
+          ...row,
+          replyTurn,
+          phase: "done",
+          updatedAt: Date.now(),
+        },
+      },
+    });
+  });
+}
+
+export async function localAssignment(
+  id: string,
+  fromBotId: string,
+  file = currentAssignmentsFile(),
+) {
+  if (!isAssignmentId(id)) return null;
+  const row = (await loadLedger(file)).records[id];
+  return row?.local && row.fromBotId === fromBotId ? row : null;
 }
 
 // Only the authenticated private delivery path supplies these IDs. Never

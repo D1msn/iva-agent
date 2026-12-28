@@ -55,7 +55,7 @@ import { createMcpConnectionClient } from "./mcp-client.ts";
 import { SessionManager, type PendingInputRequest, type StoredSessionRecord } from "./sessions.ts";
 import { ToolBroker } from "./tool-broker.ts";
 import { TelegramTopics, topicKey, topicRule, topicBudget, guardTopicModel, quotedPost, type PublicPost } from "./telegram-topic.ts";
-import { resolveTelegramInputResponses, telegramContinuationToken } from "./telegram.ts";
+import { resolveTelegramInputResponses, telegramContinuationToken, telegramPeerAssignment } from "./telegram.ts";
 import { defaultTurnStepPolicy, legacyTurnStepPolicy, sanitizeTurnStepPolicy } from "./step-ceiling.ts";
 import {
   applyPendingBackgroundCheckpoint,
@@ -1516,8 +1516,13 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           data: { sessionId: record.id, turnId },
         });
       } else {
+        // Independent, turn-local proof for a later snapshot read. Never take
+        // assignment IDs from mutable session state carried over from a past DM.
+        const peer = record.channelKind === "channel:telegram"
+          ? telegramPeerAssignment(first.opts.state, hookCtx.session.auth) : null;
         emit({
           type: "turn.completed",
+          ...(peer ? { meta: { peerAssignment: peer } } : {}),
           timestamp: new Date().toISOString(),
           data: {
             turnId,

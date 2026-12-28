@@ -327,6 +327,14 @@ export async function preparePeerBotWebhookRequest(
           : 0;
 
     for (const part of candidateParts) {
+      // Do not attribute a foreign batch part to the authenticated carrier.
+      if (
+        !isRecord(part.chat) ||
+        part.chat.type !== "private" ||
+        String(part.chat.id) !== peerBot.botId ||
+        part[TELEGRAM_PEER_BOT_FROM_FIELD] !== origin
+      )
+        continue;
       const partText =
         typeof part.text === "string"
           ? part.text
@@ -339,7 +347,7 @@ export async function preparePeerBotWebhookRequest(
           ? part.message_id
           : fallbackId;
       const claimed = await claimInboundPeerAssignment({
-        fromBotId: peerBot.botId as string,
+        fromBotId: peerBot.botId,
         toBotId: options.resolvedBot.botId,
         messageId: partMessageId,
         text: partText,

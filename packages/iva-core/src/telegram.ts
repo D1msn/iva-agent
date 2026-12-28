@@ -154,6 +154,22 @@ export interface TelegramChannelState extends TelegramHitlState {
   pendingAuthMessageIds?: Record<string, string>;
 }
 
+// Only one authenticated DM can identify an individual result. Never infer it
+// from the text, a continuation token or a merged batch of several assignments.
+export function telegramPeerAssignment(state: unknown, auth?: SessionAuthContext | null) {
+  if (!isObj(state) || state.chatType !== "private") return null;
+  const { peerAssignmentIds: ids, chatId: fromBotId, botId: toBotId } = state;
+  if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string" || !ids[0].startsWith("asg_") ||
+    typeof fromBotId !== "string" || state.triggeringUserId !== fromBotId || typeof toBotId !== "string") return null;
+  for (const principal of [auth?.initiator, auth?.current]) {
+    const a = principal?.attributes;
+    if (principal?.authenticator !== "telegram-webhook" || principal.principalType !== "service" ||
+      principal.principalId !== `telegram:${fromBotId}` || a?.chat_type !== "private" ||
+      a.chat_id !== fromBotId || a.user_id !== fromBotId || a.peer_bot_id !== fromBotId || a.bot_id !== toBotId) return null;
+  }
+  return { id: ids[0], fromBotId, toBotId };
+}
+
 export interface TelegramHandle {
   readonly botUsername: string | undefined;
   readonly chatId: string;

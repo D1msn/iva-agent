@@ -27,10 +27,12 @@ import test, { after, afterEach } from "node:test";
 import type { RouteHandlerArgs, Session } from "eve/channels";
 import type { TelegramChannelState } from "eve/channels/telegram";
 import {
+  parseBotScopedKey,
   TELEGRAM_BOT_ID_HEADER,
   TELEGRAM_PEER_BOT_FROM_FIELD,
   type TelegramBotConfig,
 } from "../packages/telegram-bots/index.ts";
+import { telegramAddressFromChatKey } from "./lib/telegram-reset.ts";
 
 const root = mkdtempSync(join(tmpdir(), "iva-t911-group-assign-"));
 const dataPath = join(root, "data");
@@ -119,14 +121,48 @@ await new Promise<void>((resolve) =>
   botApiServer.listen(0, "127.0.0.1", resolve),
 );
 botApiServer.unref();
-after(() => {
-  botApiServer.close();
-});
-afterEach(() => {
-  botApiControl = null;
-});
 const botApiPort = (botApiServer.address() as AddressInfo).port;
 const botApiBaseUrl = `http://127.0.0.1:${botApiPort}`;
+// A typing tick is fire-and-forget. Keep the current stub and its call log
+// until requests already sent by this test have reached the HTTP server.
+const pendingBotCalls = new Set<Promise<Response>>();
+const originalFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const request = originalFetch(input, init);
+  const url = input instanceof Request ? input.url : String(input);
+  if (!url.startsWith(`${botApiBaseUrl}/bot`)) return request;
+  pendingBotCalls.add(request);
+  return request.finally(() => pendingBotCalls.delete(request));
+};
+after(() => {
+  globalThis.fetch = originalFetch;
+  botApiServer.close();
+});
+afterEach(async () => {
+  // Some fixtures stop at acceptance, without the turn.started event that
+  // normally takes over the chat and closes its periodic typing stream.
+  for (const { chatKey, status } of listChatStatuses()) {
+    if (status.status !== "running" || status.sessionId !== undefined) continue;
+    const { botId, key } = parseBotScopedKey(chatKey);
+    const address = telegramAddressFromChatKey(key);
+    assert.ok(address);
+    closeTelegramAcceptedTyping(
+      {
+        ...address,
+        botId,
+        request: () => assert.fail("unexpected cleanup request"),
+      },
+      status.ingressId,
+    );
+    setChatStatus(chatKey, {
+      status: "idle",
+      ...TURN_FIELDS_CLEARED,
+      ...QUEUED_STATUS_CLEARED,
+    });
+  }
+  await Promise.all(pendingBotCalls);
+  botApiControl = null;
+});
 
 process.env.ASSISTANT_DATA_DIR = dataPath;
 process.env.ASSISTANT_VAULT_DIR = vaultPath;
@@ -160,7 +196,15 @@ const [
   { drainReadyQueueHeads, routeMessageUpdate },
   { emptyQueueDocument, enqueueItem, createQueueItem, removeQueueItems },
   { joinUpdates },
-  { chatKeyOf, getChatStatus, setChatStatus },
+  {
+    chatKeyOf,
+    getChatStatus,
+    listChatStatuses,
+    setChatStatus,
+    TURN_FIELDS_CLEARED,
+    QUEUED_STATUS_CLEARED,
+  },
+  { closeTelegramAcceptedTyping },
   { ContextContainer, contextStorage },
   { SessionKey },
 ] = await Promise.all([
@@ -175,6 +219,7 @@ const [
   import("./lib/telegram-queue.ts"),
   import("./lib/telegram-collect.ts"),
   import("#lib/run-status.ts"),
+  import("#lib/telegram-draft.ts"),
   import("eve/core/context"),
   import("eve/core/context"),
 ]);
@@ -2438,7 +2483,6 @@ test("owner stop preempts a blocked batch; replay, delayed completion and peer e
   );
   assert.equal(batch.offset, 30099);
   assert.equal(blockedByDiscussion(key, 101), true);
-  const { TURN_FIELDS_CLEARED } = await import("#lib/run-status.ts");
   for (const k of other)
     setChatStatus(k, { status: "idle", ...TURN_FIELDS_CLEARED });
 });
@@ -2557,6 +2601,7 @@ test("private assignment: a confirmed access restriction is terminal, no rerouti
     "turn",
     "закрытый ответ ".repeat(420),
   );
+  await Promise.all(pendingBotCalls);
   assert.equal(botApiCalls.filter((c) => c.method === "sendMessage").length, 1);
   assert.ok(
     botApiCalls.every(
@@ -2585,6 +2630,11 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
     answer: "<!-- iva:none -->",
   };
   Object.assign(globalThis, { __topicProbe: probe });
+  writeFileSync(
+    join(local, "agent/channels/eve.ts"),
+    `import {assistantBearerAuth} from '${pathToFileURL(join(process.cwd(), "agent/lib/eve-auth.ts")).href}';
+    export default {__eveKind:'eve-channel',auth:[assistantBearerAuth('test-only')]};`,
+  );
   writeFileSync(
     join(local, "agent/instructions/private.ts"),
     `export default {__eveKind:'dynamic',events:{'turn.started':(_,ctx)=>'PRIVATE_SYSTEM_'+(ctx.session.auth.current.attributes.bot_id ?? 'primary')}};`,
@@ -2656,7 +2706,11 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
       from: { id: Number(bot), is_bot: true },
     },
   });
-  const accept = async (message: Record<string, unknown>, bot = IVA_BOT_ID) => {
+  const accept = async (
+    message: Record<string, unknown>,
+    bot = IVA_BOT_ID,
+    expected = "turn",
+  ) => {
     const response = await fetch(
       `http://127.0.0.1:${core.port}${TELEGRAM_ACCEPTANCE_ROUTE}`,
       {
@@ -2674,7 +2728,7 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
     assert.equal(response.status, 204);
     assert.equal(
       response.headers.get("x-iva-telegram-acceptance"),
-      "turn",
+      expected,
       String(message.text).slice(0, 20),
     );
   };
@@ -2997,6 +3051,177 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
       assigned.filter((a) => a.replyDelivery === "delivered").length,
       prior.filter((a) => a.replyDelivery === "delivered").length + 3,
     );
+
+    // Real local core + mock Bot API/model. Two results in one peer session,
+    // one failed delivery, then a replay. No lookup may create another turn.
+    const user = {
+      authenticator: "telegram-webhook",
+      principalType: "user",
+      principalId: `telegram:${OWNER_ID}`,
+      attributes: {
+        chat_id: String(OWNER_ID),
+        user_id: String(OWNER_ID),
+        chat_type: "private",
+      },
+    };
+    const ctx = {
+      session: {
+        id: "local-owner-test",
+        turn: { id: "turn_1" },
+        auth: { initiator: user, current: user },
+      },
+    };
+    const env = {
+      ...process.env,
+      ASSISTANT_HOST: `http://127.0.0.1:${core.port}`,
+      ASSISTANT_BEARER: "test-only",
+    };
+    const outcome = (id: string) =>
+      colleagueExecuteAsync({ action: "outcome", id }, ctx, { env });
+    const delegate = async (task: string) => {
+      const start = botApiCalls.length;
+      const sent = await colleagueExecuteAsync(
+        { action: "delegate", task, bot_id: CRITIC_BOT_ID },
+        ctx,
+        { env },
+      );
+      assert.ok(sent.ok && sent.assignment);
+      await Promise.all(pendingBotCalls);
+      assert.deepEqual(
+        botApiCalls
+          .slice(start)
+          .map((c) => [c.method, c.token, c.body.chat_id]),
+        [
+          ["sendMessage", IVA_TOKEN, Number(CRITIC_BOT_ID)],
+          ["sendMessage", CRITIC_TOKEN, String(OWNER_ID)],
+        ],
+      );
+      const text = String(botApiCalls[start].body.text);
+      assert.ok(text.includes(sent.assignment.id));
+      return { id: sent.assignment.id, text };
+    };
+    const fromIva = {
+      chat: { id: Number(IVA_BOT_ID), type: "private" },
+      from: { id: Number(IVA_BOT_ID), is_bot: true },
+    };
+    const first = await delegate("Review A");
+    const second = await delegate("Review B");
+    assert.deepEqual(await outcome(first.id), { ok: true, status: "sent" });
+    const beforeDMs = probe.calls.length;
+    const message = {
+      ...fromIva,
+      message_id: 9111,
+      date: 1700000000,
+      text: first.text,
+    };
+    await accept(message, CODER_BOT_ID, "handled");
+    await accept(
+      { ...message, text: first.text + " altered" },
+      CRITIC_BOT_ID,
+      "handled",
+    );
+    let boundBeforeSend = false;
+    const api = botApiControl;
+    botApiControl = async (call) => {
+      if (String(call.body.text).includes("NOT_SENT_A")) {
+        boundBeforeSend = !!(await listColleagueAssignments()).find(
+          (r) => r.id === first.id,
+        )?.replyTurn;
+      }
+      return api(call);
+    };
+    probe.pause = new Promise<void>((resolve) => {
+      releaseDM = resolve;
+    });
+    probe.answer = "NOT_SENT_A";
+    await accept(message, CRITIC_BOT_ID);
+    assert.deepEqual(await outcome(first.id), { ok: true, status: "accepted" });
+    releaseDM();
+    const privateSession = core.sessions.resolveByToken(
+      `bot:${CRITIC_BOT_ID}:${IVA_BOT_ID}::`,
+    )!;
+    await until(
+      () => privateSession.status === "idle" && !privateSession.pendingTurns,
+    );
+    assert.ok(boundBeforeSend);
+    await send(9112, second.text, CRITIC_BOT_ID, fromIva, "RESULT_B");
+    await accept(message, CRITIC_BOT_ID, "handled");
+    const stored = await listColleagueAssignments();
+    const a = stored.find((r) => r.id === first.id)!;
+    const b = stored.find((r) => r.id === second.id)!;
+    assert.equal(a.replyDelivery, "restricted");
+    assert.equal(b.replyDelivery, "delivered");
+    assert.equal(a.replyTurn?.sessionId, privateSession.id);
+    assert.notEqual(a.replyTurn?.turnId, b.replyTurn?.turnId);
+    assert.ok(!JSON.stringify(stored).includes("NOT_SENT_A"));
+    await Promise.all(pendingBotCalls);
+    const callsBeforeRead = botApiCalls.length;
+    const { isTurnUntrustedData } = await import("#lib/owner-action-auth.ts");
+    assert.deepEqual(await outcome(second.id), {
+      ok: true,
+      status: "ready",
+      untrusted_text: "RESULT_B",
+    });
+    assert.ok(isTurnUntrustedData(ctx));
+    assert.deepEqual(await outcome(first.id), {
+      ok: true,
+      status: "ready",
+      untrusted_text: "NOT_SENT_A",
+    });
+    for (const attrs of [
+      { bot_id: CODER_BOT_ID },
+      { chat_type: "group" },
+      { user_id: "123" },
+      { untrusted_source: "true" },
+    ]) {
+      const current = { ...user, attributes: { ...user.attributes, ...attrs } };
+      const denied = await colleagueExecuteAsync(
+        { action: "outcome", id: first.id, bot_id: IVA_BOT_ID },
+        { session: { ...ctx.session, auth: { initiator: user, current } } },
+        { env },
+      );
+      assert.equal(denied.ok, false);
+    }
+    const { bindPeerReplyTurn } = await import("#lib/colleague-assignments.ts");
+    await bindPeerReplyTurn(a, b.replyTurn!);
+    assert.deepEqual(await outcome(a.id), {
+      ok: true,
+      status: "ready",
+      untrusted_text: "NOT_SENT_A",
+    });
+    const original = privateSession.events;
+    // Simulate an incorrect binding in a copy of the ledger, not the live fixture.
+    const storeFile = join(root, "wrong-turn.json");
+    for (const replyTurn of [
+      b.replyTurn,
+      { ...a.replyTurn, sessionId: dm.id },
+    ]) {
+      writeFileSync(
+        storeFile,
+        JSON.stringify({
+          version: 1,
+          records: { [a.id]: { ...a, replyTurn } },
+        }),
+      );
+      assert.deepEqual(
+        await colleagueExecuteAsync({ action: "outcome", id: a.id }, ctx, {
+          env,
+          storeFile,
+        }),
+        { ok: true, status: "unavailable" },
+      );
+    }
+    privateSession.events = original.filter(
+      (e) =>
+        e.type !== "turn.completed" || e.data.turnId !== a.replyTurn?.turnId,
+    );
+    assert.deepEqual(await outcome(first.id), {
+      ok: true,
+      status: "unavailable",
+    });
+    assert.equal(probe.calls.length, beforeDMs + 2);
+    await Promise.all(pendingBotCalls);
+    assert.equal(botApiCalls.length, callsBeforeRead);
   } finally {
     await core.close();
     Reflect.deleteProperty(globalThis, "__topicProbe");

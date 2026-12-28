@@ -138,7 +138,7 @@ const COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
     "Load full instructions of one or more skills in one call (name='...' or names=['a','b']).",
   tasks: "Manage user tasks in Vault.",
   goal: "Manage autonomous goals (start, list, update, resume, close, verdict).",
-  colleague: "Manage or delegate to Telegram colleague bots.",
+  colleague: "Manage Telegram colleagues, delegate, or read untrusted outcome(id = assignment.id) in the owner’s private Iva chat.",
   todo: "Maintain a session checklist surviving compaction (list, set, add, done).",
   connection_search:
     "Search connected MCP integrations by query to get exact tool names & schemas, then call via connection_call or codemode.",
