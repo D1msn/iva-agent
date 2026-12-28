@@ -53,10 +53,8 @@ export function helperAuth(ctx: {
     current.attributes.message_thread_id !== threadId ||
     current.attributes.bot_id !== colleague ||
     (colleague !== undefined && !validTelegramBotId(colleague)) ||
-    (threadId !== undefined &&
-      (typeof threadId !== "string" ||
-        !/^[1-9]\d*$/u.test(threadId) ||
-        !Number.isSafeInteger(Number(threadId))))
+    (threadId !== undefined && typeof threadId !== "string") ||
+    !s.validHelperAddress({ id, threadId: threadId ?? null })
   )
     return null;
   const bot = resolveTelegramBot(colleague);

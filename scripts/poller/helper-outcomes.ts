@@ -3,15 +3,23 @@ import {
   resolveTelegramBot,
 } from "../../packages/telegram-bots/index.ts";
 import { isRunning, chatKeyOf } from "#lib/run-status.ts";
-import { readHelpers } from "#lib/helper-store.ts";
+import {
+  readHelpers,
+  deliveryOf,
+  validHelperAddress,
+} from "#lib/helper-store.ts";
 import { admitTelegramUpdate } from "./inbox.ts";
 export function createHelperOutcomeScan() {
   let seen: Set<string> | undefined;
   return async (admit = admitTelegramUpdate) => {
-    const rows = (await readHelpers()).rows.filter((r) => r.outcome !== null);
+    const state = await readHelpers();
+    const rows = state.rows.filter(
+      (r) => r.outcome !== null && !deliveryOf(state, r)?.attempted,
+    );
     if (!seen) seen = new Set(rows.map((r) => r.id));
     for (const row of rows) {
       if (seen.has(row.id)) continue;
+      if (!validHelperAddress(row.chat)) continue;
       const receiver = row.chat.receiver;
       const bot = receiver
         ? resolveTelegramBot(receiver.botId, liveTelegramEnv(process.env))

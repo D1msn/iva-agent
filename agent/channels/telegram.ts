@@ -12,6 +12,7 @@ import {
 } from "../lib/telegram-discussion.ts";
 import { foreignButton } from "../../packages/telegram-bots/address.ts";
 import {
+  allowHelperReply,
   noteHelperReply,
   finishHelperOutcomes,
   discardHelperOutcomes,
@@ -1127,6 +1128,28 @@ export function createTelegramChannel(
               { requireChatReply: !quietEligible },
             );
             if (!message) return;
+            if (
+              !(await allowHelperReply(
+                { sessionId: ctx.session.id, turnId: data.turnId },
+                {
+                  id: tg.chatId,
+                  threadId:
+                    tg.messageThreadId == null
+                      ? null
+                      : String(tg.messageThreadId),
+                  ...(bot?.botId
+                    ? {
+                        receiver: {
+                          botId: bot.botId,
+                          isPrimary: bot.isPrimary,
+                        },
+                      }
+                    : {}),
+                },
+                ctx.session.auth?.current?.attributes?.message_id,
+              ))
+            )
+              return;
             const recordDelivery = (delivered: boolean) =>
               emitTelegramTurnLatency({
                 chatKey: chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),

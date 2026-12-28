@@ -24,10 +24,8 @@ const { default: instruction } =
 const { createHelperOutcomeScan } =
   await import("../scripts/poller/helper-outcomes.ts");
 const { default: channel } = await import("../agent/channels/telegram.ts");
-const { ContextContainer, contextStorage } =
-  await import("eve/core/context");
-const { SessionKey } =
-  await import("eve/core/context");
+const { ContextContainer, contextStorage } = await import("eve/core/context");
+const { SessionKey } = await import("eve/core/context");
 const chat = { id: "41", threadId: null };
 const auth = {
   authenticator: "telegram-webhook",
@@ -54,15 +52,18 @@ async function emit(
   name: string,
   sessionId: string,
   fields: Record<string, unknown> = {},
+  thread: number | null = null,
+  principal: typeof auth = auth,
 ) {
   const als = new ContextContainer();
   als.set(SessionKey, {
-    auth: { current: auth, initiator: auth },
+    auth: { current: principal, initiator: principal },
     sessionId,
     turn: { id: "turn_0", sequence: 0 },
   });
   const session = {
     ...ctx(sessionId).session,
+    auth: { current: principal, initiator: principal },
     continuation: { token: "telegram:41::", rekey() {} },
   };
   const value = adapter.createAdapterContext({
@@ -72,7 +73,7 @@ async function emit(
       ...adapter.state,
       chatId: "41",
       chatType: "private",
-      messageThreadId: null,
+      messageThreadId: thread,
     },
   });
   await contextStorage.run(als, () =>
@@ -192,10 +193,7 @@ test("dynamic instruction is chat-only and preserves broken table; unread turn t
     "alert",
   ])
     assert.equal(
-      await instruction.events["turn.started"](
-        {},
-        ctx("owner", kind) as never,
-      ),
+      await instruction.events["turn.started"]({}, ctx("owner", kind) as never),
       null,
     );
   await writeFile(join(dir, "helpers.json"), "broken");
@@ -519,4 +517,98 @@ test("helper address survives disk and separates owner topics, primary and colle
     });
   });
   assert.deepEqual(keys, ["bot:73003:41:82:41"]);
+});
+
+test("one private topic result after a rename: no stale wake, sibling, root or failed-address delivery", async (t) => {
+  await fresh();
+  const { routePrivateTopic } = await import("../agent/lib/private-topics.ts");
+  const posts: unknown[] = [];
+  let reject = false;
+  t.mock.method(globalThis, "fetch", (_url: string, init: { body: string }) => {
+    const body = JSON.parse(init.body) as Record<string, unknown>;
+    if (body.text === "Result") posts.push(body.message_thread_id);
+    if (reject)
+      return Promise.resolve(
+        Response.json(
+          { ok: false, error_code: 403, description: "Forbidden" },
+          { status: 403 },
+        ),
+      );
+    return Promise.resolve(
+      Response.json({
+        ok: true,
+        result: { message_id: 211, message_thread_id: 82 },
+      }),
+    );
+  });
+  const chat = {
+    id: "41",
+    threadId: "82",
+    receiver: { botId: "73002", isPrimary: true },
+  };
+  for (reject of [false, true]) {
+    const r = await s.addHelper({ task: "test", may: "", chat }, 1000);
+    assert.ok(r.ok);
+    const scan = createHelperOutcomeScan();
+    await scan();
+    await routePrivateTopic(
+      {
+        update_id: 101,
+        message: {
+          chat: { id: 41, type: "private" },
+          from: { id: 41, is_bot: false },
+          message_thread_id: 82,
+          message_id: 101,
+          forum_topic_edited: { name: "New" },
+        },
+      },
+      { isPrimary: true, botId: "73002" },
+    );
+    await finish(r.row.id);
+    const ids: number[] = [];
+    const admit: Parameters<typeof scan>[0] = async (u) => {
+      ids.push(u.update_id);
+      assert.equal(u.message?.message_thread_id, 82);
+      return "owned";
+    };
+    await scan(admit);
+    await scan(admit);
+    assert.equal(ids.length, 1);
+    const a = {
+      ...auth,
+      attributes: {
+        ...auth.attributes,
+        message_id: String(ids[0]),
+        message_thread_id: "82",
+      },
+    };
+    const sessionId = `result-${r.row.id}`;
+    const turn = {
+      session: {
+        ...ctx(sessionId).session,
+        auth: { current: a, initiator: a },
+      },
+    };
+    const show = () => helperExecute({ action: "outcome", id: r.row.id }, turn);
+    const final = (thread: number | null) =>
+      emit(
+        "message.completed",
+        sessionId,
+        { finishReason: "stop", message: "Result" },
+        thread,
+        a,
+      );
+    await show();
+    await final(83);
+    await final(null);
+    assert.deepEqual(posts, []);
+    await final(82);
+    if (!reject) await final(82);
+    await emit("turn.completed", sessionId, {}, 82, a);
+    assert.equal((await s.getHelper(r.row.id))?.deliveredAt === null, reject);
+    await show();
+    await final(82);
+    assert.deepEqual(posts, [82]);
+    posts.length = 0;
+  }
 });

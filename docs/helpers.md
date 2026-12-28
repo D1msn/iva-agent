@@ -57,10 +57,19 @@ One system event announces
 completion when the chat is idle. Unreported outcomes appear in the next chat
 instruction; Iva chooses when and how many to tell. Read outcomes are marked
 delivered after a confirmed nonempty answer and completion of the reading turn.
-Restart between reading and answering allows a repeated summary. A slot is released by the helper tick after a terminal event, delivered cancellation
+In the primary bot’s named [private topics](private-topics.md#background-results),
+a durable pre-send reservation prevents an automatic replay of a result or file
+on lost acknowledgement. The outcome remains readable. Outside that path,
+restart between reading and answering allows a repeated summary. A slot is released by the helper tick after a terminal event, delivered cancellation
 after restart, or the 47-minute hard ceiling. The tick creates the session and
 reads its finite durable snapshot. A lost session id can leave a server tail
 bounded by the configured helper runaway step (320 by default). Recovery after restart can finish an already started action
 before cancellation takes effect; another helper may run during that interval.
 Reset is cleanup and can leave a parked session when it fails. Partial text is the
 last completed message, including on close.
+
+For a requested file, read the matching outcome first. Send only a requested,
+checked artifact, once with `send_file`, before reading another outcome. Never
+repeat entries in `files` (message IDs or unconfirmed attempts), infer a new
+address from prose, or redirect an unavailable result. The launch chat and
+thread are pinned. A missing acknowledgement is not proof of failure.

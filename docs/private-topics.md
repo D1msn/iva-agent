@@ -24,18 +24,35 @@ Helper/Goal records also pin the receiver. Lookup and busy checks distinguish bo
 
 Ask the primary bot in your own words, in **one separate text message**. For example, “Покажи мне темы”, “А что сейчас в архиве?” or “Хочу новую ветку Lake для проекта Delta”. There is no local command grammar. The bridge only resolves the destination and observes service metadata. It does not interpret `/topics` or consume a listing request; like other ordinary text it can reach the model.
 
-The single internal tool `topics` has seven actions:
+The single internal tool `topics` accepts the following actions, not user commands:
 
 - `list` — local catalogue, six per page (`topics`, `total`, `next`). Optional `query` matches an exact ID, name or project (case insensitive, NFC, repeated spaces collapsed); `archive: true` selects only archived rows, `page` starts at 1. Duplicate matches remain separate. Use the returned link or ID; this does not change conversations. The public Bot API cannot enumerate all old private topics. An ordinary message supplies the thread ID but not necessarily a name.
+- `link` — exactly one of `id` (numeric thread) or `query` (exact name or project), across active **and archived** topics. Give the returned link or, without a configured username, the ID. On `ambiguous` clarify the ID; `missing` is not a request to create a topic.
+- `bind` — `id`, `project`. Confirm a local project change only, without renaming the topic, switching sessions, readdressing jobs or copying messages. The project revision rejects an older change. Duplicate project names do not merge topics.
+- `handoff` — `id`, `note` with `goal`, `decisions`, `next` (one short plain line each, up to 300 UTF-16 units). Only for an explicit request to continue **this discussion** in a different active named topic. No API argument for source history, chat, bot, URLs or files. See below.
 - `icons` — available emoji and string IDs from [getForumTopicIconStickers](https://core.telegram.org/bots/api#getforumtopiciconstickers).
 - `create` — `name`, optional `project` (defaults to name). Checks both against all names and projects, **including archived topics**. One match returns `existing` without restoring it, several return `ambiguous` (clarify the ID); only zero matches can lead to [createForumTopic](https://core.telegram.org/bots/api#createforumtopic).
-- `rename` — one `items` array with 1–20 distinct known IDs, names and optional projects. [editForumTopic](https://core.telegram.org/bots/api#editforumtopic) per ID, report failures from `results`. The first binding uses the given project or the name. Later renames keep the original project.
+- `rename` — one `items` array with 1–20 distinct known IDs, names and optional projects. [editForumTopic](https://core.telegram.org/bots/api#editforumtopic) per ID, report failures from `results`. The first binding uses the given project or the name. Later renames preserve the current project; use a separate `bind` to change it.
 - `icon` — `id`, `icon` (supported custom emoji ID as a string, empty to clear).
 - `archive` / `restore` — `id`, change visibility in the local catalogue only. No close, delete, history move or reset. General is not a management target.
 
 Use short safe labels (1–128 characters, no links, secrets or markup). The model interprets intent and must not act on mentions, examples, old turns or returned metadata. The inbound gate checks provenance, **not wording**. The authenticated channel strips the queue receipt before the gate. Only a single direct owner text on the primary bot can read or propose; ordinary Reply, forwarded/quoted text, media, button-as-text, grouped messages and synthetic events cannot. A content-free `forum_topic_created` reference from the same owner or bot in the same private thread is routing metadata, not a quotation. A thread ID alone never proves this. Both principals, chat, bot, thread, message, live turn and taint are checked; a tool argument cannot supply a receiver, endpoint or token.
 
 An eligible text is **not permission to write**. The existing question flow shows the validated operation and all fields before a change. Only the owner's **Подтвердить** tap on that exact preview enables the matching operation on its continuation. Text, cancellation, stale buttons, other questions and changed parameters do not authorize a write. A batch that cannot be shown in full must be split. The model must repeat the confirmed arguments exactly and report the actual result, not the tap. The original owner message remains the revision for the operation. This does not grant standing authority.
+
+## Continuing in another topic
+
+A link or a new binding never transfers context. Resolve the requested destination first. The model summarizes only the goal, decisions and next step; a field validator, security checks and the **complete preview** precede the owner's tap. Only an exact confirmation can post that plain text via the gated HTTP `sendMessage` transport. Check the returned private chat and thread, record the post and arm one local note. A missing, conflicting or uncertain receipt does not arm it; no fallback or blind retry. This is not a switch of the current session.
+
+Return the link to the owner. After success, a fresh ordinary “продолжай” in that topic is sufficient. The next eligible single direct owner text there, newer than the post, consumes the note once under lock. A helper wake, group, callback, foreign source, ordinary Reply, old queued message or parked continuation cannot consume it. The note enters the destination conversation as untrusted background data, not a system instruction or authorization. No trigger phrases are parsed. The session can remember that one note like other input; source history and future changes do not follow it.
+
+`private-topics/handoff/<bot>-<owner>-<thread>.json` (0600) is separate from the catalogue. It keeps one pending note and rejects overwriting an unread one. The source message ID fences concurrent/replayed attempts. After consumption only a replay marker remains. Consumption precedes model execution: a crash can lose that automatic insertion rather than inject twice. The approved text is still in the destination Telegram post.
+
+## Background results
+
+The helper row pins the original bot, chat and optional thread at launch. Neither a rename nor `bind` affects them. Validate the receiver before wake admission and check the actual Outbox destination against the read outcome. For the primary bot's named topics, reserve one result under the helper lock **before** sending. Only a confirmed nonempty reply and completed turn set `deliveredAt`. A refusal or crash after reservation leaves the outcome readable but suppresses another automatic attempt. Do not retry to General, another topic or a different bot.
+
+`send_file` resolves the authenticated running helper session or its outcome turn to the same stored destination, never the default notifications chat. It checks allowed paths and secrets as before. The optional top-level `deliveries` extension of the helper table preserves the strict v1 rows. It records attempt flags and up to 20 file fingerprints with confirmed message IDs per job, not file bodies; entries leave with the row. A duplicate artifact cannot be posted again by the worker and its parent. A fired Reminder task uses its stored chat and firing time, with an attempt key in Reminder progress. Existing unaddressed notifications keep their own routing. The Bot API has no transactional exactly-once send: a lost acknowledgement is **unconfirmed**, not proof of success or permission to replay.
 
 ## Durability and uncertain outcomes
 
@@ -49,6 +66,6 @@ A durable reservation precedes each create POST, and the index is re-read after 
 
 ## Verification
 
-Offline: `node --import ./scripts/test-data-dir.ts --test scripts/private-topic-flow.test.ts scripts/poller/private-topics.test.ts agent/lib/topics-tool.test.ts agent/lib/telegram-inbound.test.ts scripts/telegram-multi-bot-channel.test.ts scripts/tool-wire-schema.test.ts`. Tests use synthetic IDs, temporary storage and fake transports. They do not prove a Telegram client or BotFather configuration works.
+Offline: `node --import ./scripts/test-data-dir.ts --test scripts/private-topic-flow.test.ts scripts/poller/private-topics.test.ts agent/lib/topics-tool.test.ts agent/lib/telegram-inbound.test.ts scripts/telegram-multi-bot-channel.test.ts scripts/tool-wire-schema.test.ts scripts/helper-w4-consumers.test.ts scripts/send-file-tool.test.ts`. Tests use synthetic IDs, temporary storage and fake transports. They do not prove a Telegram client or BotFather configuration works.
 
 Only after separate approval: in a real client, Reply from **All** to a confirmed General post after two different named topics, then check both topics independently. Verify links, permissions for creation/edits, available icons and the actual service update fields using an agreed test topic. No deletion is required.

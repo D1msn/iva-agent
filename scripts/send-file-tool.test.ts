@@ -504,3 +504,146 @@ void test("topic stop fences a late file before fetch, even after resume", async
   assert.equal((await send(10)).ok, true);
   assert.equal(calls.length, 1);
 });
+
+void test("pinned helper file and outcome: no notification fallback, even after rename or lost acknowledgement", async (t) => {
+  const dir = tempDir("iva-helper-file-");
+  process.env.ASSISTANT_DATA_DIR = dir;
+  withChatEnv(t, { allowed: "41", digest: "91" });
+  const s = await import("../agent/lib/helper-store.ts");
+  const { helperExecute } = await import("../agent/lib/helper-tool.ts");
+  const { routePrivateTopic } = await import("../agent/lib/private-topics.ts");
+  const calls = stubFetch(
+    t,
+    { ok: true, result: { message_id: 501 } },
+    { ok: false, description: "message thread not found" },
+  );
+  const origin = (thread: string, message = "199") => ({
+    authenticator: "telegram-webhook",
+    principalType: "user",
+    attributes: {
+      chat_type: "private",
+      chat_id: "41",
+      message_thread_id: thread,
+      message_id: message,
+    },
+  });
+  const ctx = (p: object, id = "worker") =>
+    ({
+      session: { id, turn: { id: "t" }, auth: { initiator: p, current: p } },
+    }) as unknown as ToolContext;
+  const receipt = await helperExecute(
+    { action: "start", task: "file", may: "send requested report" },
+    ctx(origin("82"), "chat"),
+    { now: 1000, tick: () => Promise.resolve() },
+  );
+  const id = receipt.slice(0, 8);
+  const added = await s.claimHelper(id, { ownerStartedAt: 1001 }, 1001);
+  assert.ok(added?.run);
+  assert.equal(added.chat.receiver?.botId, "123");
+  await s.recordHelperSession(id, 1001, "worker");
+  const p = {
+    authenticator: "iva-bearer",
+    principalType: "service",
+    attributes: { iva_turn: "helper", iva_helper: id },
+  };
+  const input = { path: "attachments/2026-09-24/report.pdf" };
+  await routePrivateTopic(
+    {
+      update_id: 300,
+      message: {
+        message_id: 300,
+        chat: { type: "private", id: 41 },
+        from: { is_bot: false, id: 41 },
+        message_thread_id: 82,
+        forum_topic_edited: { name: "New name" },
+      },
+    },
+    { isPrimary: true, botId: "123" },
+  );
+  assert.equal((await run(input, ctx(p, "wrong"))).ok, false);
+  assert.equal(
+    (await run(input, ctx({ ...p, attributes: { iva_turn: "helper" } }))).ok,
+    false,
+  );
+  const token = process.env.TELEGRAM_BOT_TOKEN!;
+  process.env.TELEGRAM_BOT_TOKEN = "456:other";
+  try {
+    assert.equal((await run(input, ctx(p))).ok, false);
+  } finally {
+    process.env.TELEGRAM_BOT_TOKEN = token;
+  }
+  assert.equal(calls.length, 0);
+  const delivered = await Promise.all([run(input, ctx(p)), run(input, ctx(p))]);
+  assert.equal(delivered.filter((x) => x.ok).length, 1);
+  assert.equal(calls.length, 1);
+  await s.finalizeHelper(
+    id,
+    { kind: "running", firedAt: 1001 },
+    {
+      outcome: "done",
+      summary: "Report",
+      reason: null,
+      model: null,
+      steps: 1,
+      tokens: 1,
+    },
+    1101,
+  );
+  const wake = String(2 ** 52 + parseInt(id.slice(2), 16));
+  const target = ctx(origin("82", wake), "result");
+  const envelope = await helperExecute({ action: "outcome", id }, target);
+  assert.match(envelope, /"files":\[501\]/u);
+  assert.equal((await run(input, target)).ok, false);
+  const other = { path: join(vault, "extra.txt") };
+  writeFileSync(other.path, "second file");
+  assert.equal((await run(other, ctx(origin("83", wake)))).ok, false);
+  assert.equal((await run(other, ctx(p))).ok, false);
+  assert.equal(calls.length, 1);
+  assert.equal((await run(other, target)).ok, false);
+  assert.equal((await run(other, target)).ok, false);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.form.get("chat_id"), "41");
+    assert.equal(call.form.get("message_thread_id"), "82");
+    assert.equal(call.url, `${API}sendDocument`);
+  }
+  await s.markHelperDelivered(id, added.chat, 1200);
+  assert.equal((await run(input, target)).ok, false);
+  assert.equal(calls.length, 2);
+});
+
+void test("a fired task's file uses its stored topic, never a different firing or digest", async (t) => {
+  process.env.ASSISTANT_DATA_DIR = tempDir("iva-task-file-");
+  withChatEnv(t, { allowed: "41", digest: "91" });
+  const s = await import("../agent/lib/reminder-store.ts");
+  const id = "r-123abc";
+  await s.add({
+    id,
+    text: "synthetic report",
+    content: "task",
+    schedule: { kind: "at", atMs: 1000 },
+    chat: { id: "41", threadId: "82" },
+  });
+  const [row] = await s.fireDue(1200, 1);
+  const calls = stubFetch(t);
+  const send = (at: number) => {
+    const p = {
+      authenticator: "iva-bearer",
+      principalType: "service",
+      attributes: {
+        iva_turn: "reminder",
+        iva_reminder_id: id,
+        iva_fired_at: String(at),
+      },
+    };
+    return run({ path: "attachments/2026-09-24/report.pdf" }, {
+      session: { auth: { initiator: p, current: p } },
+    } as unknown as ToolContext);
+  };
+  assert.equal((await send(999)).ok, false);
+  assert.equal((await send(row.firedAt!)).ok, true);
+  assert.equal((await send(row.firedAt!)).ok, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].form.get("chat_id"), "41");
+  assert.equal(calls[0].form.get("message_thread_id"), "82");
+});

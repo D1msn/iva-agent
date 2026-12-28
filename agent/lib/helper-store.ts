@@ -69,6 +69,26 @@ const documentSchema = z
     schemaVersion: z.literal(1),
     rows: z.array(z.unknown()),
     goals: z.array(z.unknown()).default([]),
+    // Never extend a strict v1 row: older builds quarantine and then discard
+    // unknown row fields. The document instead preserves optional extensions.
+    deliveries: z
+      .record(
+        helperIdSchema,
+        z.strictObject({
+          createdAt: integer,
+          attempted: z.literal(true).optional(),
+          files: z
+            .array(
+              z.strictObject({
+                digest: z.string().regex(/^[0-9a-f]{64}$/u),
+                message: z.number().int().positive().optional(),
+              }),
+            )
+            .max(20)
+            .optional(),
+        }),
+      )
+      .optional(),
   })
   .passthrough();
 const rowsSchema = z
@@ -120,7 +140,20 @@ export type HelperFinish = Pick<
   HelperRow,
   "summary" | "reason" | "model" | "steps" | "tokens"
 > & { outcome: HelperOutcome };
-export type HelperShow = { row: HelperRow };
+export type HelperShow = {
+  row: HelperRow;
+  delivery?: NonNullable<HelpersState["deliveries"]>[string];
+};
+export function deliveryOf(state: HelpersState, row: HelperRow) {
+  const entry = state.deliveries?.[row.id];
+  return entry?.createdAt === row.createdAt ? entry : undefined;
+}
+export function deliveryFor(state: HelpersState, row: HelperRow) {
+  return (
+    deliveryOf(state, row) ??
+    ((state.deliveries ??= {})[row.id] = { createdAt: row.createdAt })
+  );
+}
 export type HelperClose = {
   row: HelperRow;
   branch: "pending" | "running" | "finished";
@@ -140,6 +173,16 @@ export type { HelperTraceEvent } from "./trace.ts";
 export class HelperStoreError extends Error {}
 const file = () => join(dataDir(), "helpers.json");
 const root = () => join(dataDir(), "helpers");
+// Telegram IDs must survive a number round trip; an invalid thread is not General.
+export function validHelperAddress({
+  id,
+  threadId,
+}: Pick<HelperChat, "id" | "threadId">) {
+  const valid = (s: string) => /^[1-9]\d*$/u.test(s) && Number(s) < 2 ** 52;
+  return (
+    valid(id) && (threadId === null || (threadId !== "1" && valid(threadId)))
+  );
+}
 export const sameChat = (a: HelperChat, b: HelperChat) =>
   a.id === b.id &&
   a.threadId === b.threadId &&
@@ -239,6 +282,12 @@ async function locked<T>(fn: (s: HelpersState) => Promise<T>): Promise<T> {
   }
 }
 async function save(s: HelpersState) {
+  if (s.deliveries) {
+    for (const [id, entry] of Object.entries(s.deliveries)) {
+      if (!s.rows.some((r) => r.id === id && r.createdAt === entry.createdAt))
+        delete s.deliveries[id];
+    }
+  }
   await saveJsonAtomic(file(), stateSchema.parse(s), { mode: 0o600 });
 }
 export const mutateHelpers = <T>(
@@ -472,7 +521,8 @@ export async function showHelper(
     return refuse("foreign-chat", "Helper belongs to another chat.");
   if (row.outcome === null && row.stop !== "closed")
     return refuse("no-outcome", "Helper has not finished.");
-  return { ok: true, row };
+  const delivery = deliveryOf(s, row);
+  return { ok: true, row, ...(delivery ? { delivery } : {}) };
 }
 export async function markHelperDelivered(
   id: string,

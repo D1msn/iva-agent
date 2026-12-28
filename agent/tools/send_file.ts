@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { backgroundFile } from "../lib/helper-file.ts";
 import type { Stats } from "node:fs";
 import { rememberPrivatePost } from "../lib/private-topics.ts";
 import { readFile, realpath, stat } from "node:fs/promises";
@@ -208,6 +210,7 @@ type Delivery = {
   readonly file: Readable;
   readonly signal: AbortSignal | undefined;
   readonly asDocument: boolean;
+  readonly pinned?: boolean;
 };
 
 // Картинка уходит фото, чтобы Telegram показал её в ленте, остальное - документом.
@@ -273,14 +276,40 @@ async function postToTelegram(
     )
   )
     throw new Error("group discussion stopped");
-  const response = await fetch(url, { method: "POST", body: form, signal });
+  const response = await fetch(url, {
+    method: "POST",
+    body: form,
+    signal,
+    redirect: "error",
+  });
   const json: Promise<unknown> = response.json();
   const body = await (field === "photo" ? json : json.catch(() => null));
   const ok = (body as { ok?: unknown } | null)?.ok;
+  if (delivery.pinned && ok === true) {
+    const receipt = (
+      body as {
+        result?: { chat?: { id?: unknown }; message_thread_id?: unknown };
+      }
+    ).result;
+    if (
+      (receipt?.chat && String(receipt.chat.id) !== chat.id) ||
+      (receipt?.message_thread_id !== undefined &&
+        receipt.message_thread_id !== Number(chat.threadId ?? "1"))
+    )
+      throw new Error(
+        "Адрес в подтверждении Telegram не совпадает. Не повторяй.",
+      );
+  }
 
   return {
     ok: response.ok && ok === true,
-    rejected: ok === false,
+    rejected:
+      ok === false &&
+      (!delivery.pinned ||
+        (response.status === 400 &&
+          !/thread|topic|chat not found/iu.test(
+            telegramError(body, response.status),
+          ))),
     status: response.status,
     body,
   };
@@ -320,11 +349,13 @@ export async function sendFile(
   chat: ReminderChat | null,
   {
     messageId,
+    background,
     maxBytes = MAX_BYTES,
     signal,
     botId,
   }: {
     readonly messageId?: unknown;
+    readonly background?: Awaited<ReturnType<typeof backgroundFile>>;
     readonly maxBytes?: number;
     readonly signal?: AbortSignal;
     readonly botId?: string | null;
@@ -356,6 +387,13 @@ export async function sendFile(
       `файл содержит секрет ${name}: удали значение из копии и вызови send_file ещё раз`,
     );
 
+  const digest = background?.reserve
+    ? createHash("sha256").update(file.data).digest("hex")
+    : undefined;
+  if (digest && !(await background?.reserve?.(digest)))
+    return fail(
+      "Повторная отправка файла задания заблокирована. Сверь исход, не повторяй.",
+    );
   const asDocument = as === "document";
   const result = await deliver({
     token,
@@ -364,8 +402,16 @@ export async function sendFile(
     file,
     signal,
     asDocument,
+    pinned: !!background,
     messageId,
   });
+  if (digest && result.ok) {
+    if (!result.message_id)
+      return fail("Нет подтверждения доставки файла. Не повторяй.");
+    await background
+      ?.confirm?.(digest, result.message_id)
+      .catch(() => console.warn("[helper] file receipt unavailable"));
+  }
   if (result.ok && result.message_id)
     await rememberPrivatePost(
       bot,
@@ -402,11 +448,17 @@ export default defineTool({
   }),
   async execute(input, ctx): Promise<SendFileAnswer> {
     try {
-      return await sendFile(input, chatOfTurn(ctx), {
-        signal: ctx.abortSignal,
-        botId: botIdOfTurn(ctx),
-        messageId: ctx.session?.auth?.current?.attributes?.message_id,
-      });
+      const background = await backgroundFile(ctx);
+      return await sendFile(
+        input,
+        background ? background.chat : chatOfTurn(ctx),
+        {
+          background,
+          signal: ctx.abortSignal,
+          botId: background ? background.botId : botIdOfTurn(ctx),
+          messageId: ctx.session?.auth?.current?.attributes?.message_id,
+        },
+      );
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
     }

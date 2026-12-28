@@ -12,6 +12,51 @@ const reads = new Map<
   { ids: Set<string>; reply: boolean; chat: s.HelperChat; sessionId: string }
 >();
 const turnKey = (key: TurnKey) => JSON.stringify([key.sessionId, key.turnId]);
+// Only the bridge owns this update-ID range. Never extract a job ID from prose.
+export function helperWakeId(raw: unknown) {
+  const n = Number(raw) - 2 ** 52;
+  return Number.isSafeInteger(n) && n >= 0 && n < 2 ** 24
+    ? `h-${n.toString(16).padStart(6, "0")}`
+    : undefined;
+}
+export function singleOutcome(key: TurnKey) {
+  const ids = reads.get(turnKey(key))?.ids;
+  return ids ? (ids.size === 1 ? [...ids][0] : null) : undefined;
+}
+export async function allowHelperReply(
+  key: TurnKey,
+  destination: s.HelperChat,
+  message: unknown,
+) {
+  const entry = reads.get(turnKey(key));
+  const wake = helperWakeId(message);
+  if (wake && !entry?.ids.has(wake)) return false;
+  if (!entry) return true;
+  if (
+    entry.reply ||
+    !s.sameChat(entry.chat, destination) ||
+    (entry.chat.receiver && !destination.receiver)
+  )
+    return false;
+  // Private-topic replies race with idle wakes and ordinary owner turns.
+  // Reserve before Outbox, independently of the later deliveredAt ACK.
+  if (!destination.threadId || !destination.receiver?.isPrimary) return true;
+  return s.mutateHelpers((state) => {
+    const rows = state.rows.filter((r) => entry.ids.has(r.id));
+    if (
+      rows.length !== entry.ids.size ||
+      rows.some(
+        (r) =>
+          !s.ready(r) ||
+          !s.sameChat(r.chat, destination) ||
+          s.deliveryOf(state, r)?.attempted,
+      )
+    )
+      return { save: false, value: false };
+    for (const row of rows) s.deliveryFor(state, row).attempted = true;
+    return { save: true, value: true };
+  });
+}
 export function noteHelperReply(key: TurnKey, text: string) {
   const entry = reads.get(turnKey(key));
   if (entry && text.trim()) entry.reply = true;
@@ -48,19 +93,33 @@ export async function readHelperOutcome(
     v === null ? null : sanitizeInbound(i ? scanOutbound(v).text : v),
   );
   const path = s.helperResultPath(id);
+  const files = result.delivery?.files;
   const envelope = JSON.stringify({
     type: "helper_outcome",
     untrusted: true,
     id,
     task: content[0]?.text,
     outcome: r.outcome,
+    ...(result.delivery?.attempted && !r.deliveredAt
+      ? { delivery: "unconfirmed", do_not_retry: true }
+      : {}),
     summary: content[1]?.text ?? null,
+    ...(files?.length
+      ? {
+          files: files.map((f) => f.message ?? "unconfirmed"),
+          do_not_resend_files: true,
+        }
+      : {}),
     full_text_path: existsSync(path) ? path : null,
     reason: content[2]?.text ?? null,
     asked_at: new Date(r.createdAt).toISOString(),
     finished_at: new Date(r.finishedAt!).toISOString(),
   });
-  if (r.status === "finished" && r.deliveredAt === null) {
+  if (
+    r.status === "finished" &&
+    r.deliveredAt === null &&
+    !result.delivery?.attempted
+  ) {
     const entry = reads.get(turnKey(key)) ?? {
       ids: new Set<string>(),
       reply: false,
@@ -82,9 +141,10 @@ export async function helperOutcomesMarkdown(chat: s.HelperChat) {
     return [
       ...state.rows
         .filter((r) => s.sameChat(r.chat, chat) && s.ready(r))
-        .map(
-          (r) =>
-            `${r.id}, ${new Date(r.finishedAt!).toISOString()}: прочитай helper outcome и расскажи.`,
+        .map((r) =>
+          s.deliveryOf(state, r)?.attempted
+            ? `${r.id}: доставка не подтверждена. Не повторяй автоматически; по просьбе владельца проверь outcome.`
+            : `${r.id}, ${new Date(r.finishedAt!).toISOString()}: прочитай helper outcome и расскажи.`,
         ),
       ...state.goals
         .filter((g) => s.sameChat(g.chat, chat) && g.pause === "expired")
