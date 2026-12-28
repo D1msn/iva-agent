@@ -141,7 +141,7 @@ async function api(
     | "editForumTopic"
     | "getForumTopicIconStickers"
     | "sendMessage",
-  body: Record<string, string | number>,
+  body: NonNullable<Parameters<typeof callTelegramApi>[0]["body"]>,
 ) {
   try {
     const response = await callTelegramApi({
@@ -168,7 +168,7 @@ async function api(
     )
       return rejected;
   } catch {
-    /* No negative acknowledgement. Keep the durable create reservation. */
+    /* No negative acknowledgement. Keep the durable reservation. */
   }
   return uncertain;
 }
@@ -411,39 +411,121 @@ async function handoff(r: Mutation, input: TopicInput) {
   if (state === "rejected") return rejected;
   if (state === "uncertain") return uncertain;
   if (state !== "send") return { ok: true, status: "already_sent", topic };
-  const text = noteText(note);
-  let response: Awaited<ReturnType<typeof api>> | undefined;
-  // One plain post, no formatting fallback, no address supplied by the model.
-  const post = noticeSender(async (gated) => {
-    if (gated !== text) return;
-    response = await api(r, "sendMessage", {
-      chat_id: address.chatId,
-      message_thread_id: id,
-      text,
-    });
-  });
-  await post(text);
-  if (!response?.ok) {
-    if (response?.status === "rejected")
+  const result = await postText(r, id, noteText(note));
+  if (!result.ok) {
+    if (result.status === "rejected")
       await settleNote(address, id, { request, status: "rejected" });
-    return response ?? uncertain;
+    return result;
   }
-  const sent = privatePostId(response, address.botId, address.chatId, id);
-  const m = response.result;
-  if (
-    !sent ||
-    sent <= request ||
-    !isRecord(m) ||
-    (m.text !== undefined && m.text !== text)
-  )
-    return uncertain;
+  const sent = result.sent;
   if (!(await edit(address, (book) => bind(book, sent, id)))) return uncertain;
   await settleNote(address, id, { request, status: "ready", post: sent, note });
   return { ok: true, status: "sent", topic };
 }
 
+// Shared transport only. A plain send never reads, reserves or arms a handoff.
+async function postText(
+  r: Receiver,
+  id: number,
+  text: string,
+  beforeSend?: () => Promise<boolean>,
+) {
+  const { address } = r;
+  let response: Awaited<ReturnType<typeof api>> | undefined;
+  const post = noticeSender(async (gated) => {
+    if (gated !== text || (beforeSend && !(await beforeSend()))) return;
+    response = await api(r, "sendMessage", {
+      chat_id: address.chatId,
+      message_thread_id: id,
+      text,
+      ...(beforeSend ? { link_preview_options: { is_disabled: true } } : {}),
+    });
+  });
+  await post(text);
+  if (!response?.ok) return response ?? uncertain;
+  const sent = privatePostId(response, address.botId, address.chatId, id);
+  const m = response.result;
+  if (
+    !sent ||
+    sent <= r.message ||
+    !isRecord(m) ||
+    ((beforeSend || m.text !== undefined) && m.text !== text)
+  )
+    return uncertain;
+  return { ok: true, sent } as const;
+}
+
+function sendTarget(book: Book, r: Receiver, id: number) {
+  const row = book.labels?.[id];
+  if (
+    !book.topics.includes(id) ||
+    row?.archived ||
+    row?.closed ||
+    row?.renameAttempt?.status === "uncertain" ||
+    Math.max(
+      row?.event ?? 0,
+      row?.projectEvent ?? 0,
+      row?.archiveEvent ?? 0,
+      row?.closeEvent ?? 0,
+    ) > r.message
+  )
+    return;
+  return describe(book, r.bot, id);
+}
+
+async function sendText(r: Mutation, input: TopicInput, ctx: TopicTurn) {
+  const { address, message: request } = r;
+  const id = input.id!;
+  // The source is already claimed. Reserve this exact destination before IO.
+  const reserved = await edit(address, (book) => {
+    const topic = sendTarget(book, r, id);
+    if (!topic) return conflict;
+    const row = label(book, id);
+    const old = row.sendAttempt;
+    if (old && old.request > request) return conflict;
+    if (old?.request === request) {
+      if (old.status === "rejected") return rejected;
+      if (old.status !== "confirmed") return uncertain;
+      return { ok: true, status: "already_sent", topic } as const;
+    }
+    if (r.replay) return uncertain;
+    row.sendAttempt = { request, status: "uncertain" };
+    return { status: "reserved", target: topic } as const;
+  });
+  if (reserved.status !== "reserved") return reserved;
+  const target = reserved.target;
+  const result = await postText(r, id, input.text!, async () => {
+    // The outbound gate can yield. Re-read under the routing lock after it.
+    const current = await edit(address, (book) => {
+      const topic = sendTarget(book, r, id);
+      const attempt = book.labels?.[id]?.sendAttempt;
+      return (
+        !!topic &&
+        topic.name === target.name &&
+        topic.project === target.project &&
+        attempt?.request === request &&
+        attempt.status === "uncertain"
+      );
+    });
+    return current && !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx);
+  });
+  if (!result.ok && result.status !== "rejected") return result;
+  return edit(address, (book) => {
+    const attempt = book.labels?.[id]?.sendAttempt;
+    if (attempt?.request !== request || attempt.status !== "uncertain")
+      return uncertain;
+    if (!result.ok) {
+      attempt.status = "rejected";
+      return rejected;
+    }
+    if (!bind(book, result.sent, id)) return uncertain;
+    attempt.status = "confirmed";
+    return { ok: true, status: "sent", topic: describe(book, r.bot, id) };
+  });
+}
+
 // A direct message can select only one mutation (including the whole batch).
-// Claim it before any side effect. Keep only digests, not handoff text. Even
+// Claim it before any side effect. Keep only digests, not message bodies. Even
 // an interrupted batch must never run previously unattempted items on replay.
 function claim(book: Book, r: Receiver, input: TopicInput) {
   const writes = (book.writes ??= {});
@@ -464,9 +546,11 @@ function claim(book: Book, r: Receiver, input: TopicInput) {
   return "new";
 }
 
-async function mutate(r: Mutation, input: TopicInput) {
+async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
   const { address, bot } = r;
   switch (input.action) {
+    case "send":
+      return sendText(r, input, ctx);
     case "handoff":
       return handoff(r, input);
     case "bind":
@@ -575,7 +659,7 @@ export async function topicsExecute(
       const state = await edit(address, (book) => claim(book, r, input));
       if (state === "conflict") return conflict;
       if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
-      return await mutate({ ...r, replay: state === "replay" }, input);
+      return await mutate({ ...r, replay: state === "replay" }, input, ctx);
     } finally {
       releaseLock(lock, held);
     }

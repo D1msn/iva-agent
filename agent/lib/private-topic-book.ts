@@ -28,6 +28,9 @@ type Attempt = {
 export type Label = {
   renameAttempt?: Attempt;
   iconAttempt?: Attempt;
+  sendAttempt?: Attempt;
+  closed?: boolean;
+  closeEvent?: number;
   name?: string;
   event?: number;
   icon?: string;
@@ -86,6 +89,10 @@ function validRow(v: unknown) {
     isRecord(v) &&
     validAttempt(v.renameAttempt) &&
     validAttempt(v.iconAttempt) &&
+    validAttempt(v.sendAttempt) &&
+    (v.closeEvent === undefined
+      ? v.closed === undefined
+      : positive(v.closeEvent) && typeof v.closed === "boolean") &&
     (v.event === undefined
       ? v.name === undefined
       : positive(v.event) &&

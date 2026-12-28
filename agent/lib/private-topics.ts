@@ -9,6 +9,7 @@ import {
   positive,
   scope,
   observe,
+  label,
   page,
   type Bot,
   type Address,
@@ -221,7 +222,9 @@ export function privateTopicService(
     message.chat.type === "private" &&
     !!scope(bot, message.chat.id, env) &&
     (message.forum_topic_created !== undefined ||
-      message.forum_topic_edited !== undefined)
+      message.forum_topic_edited !== undefined ||
+      message.forum_topic_closed !== undefined ||
+      message.forum_topic_reopened !== undefined)
   );
 }
 
@@ -271,9 +274,7 @@ export async function routePrivateTopic(
   // These envelopes are only metadata, not new conversation turns.
   if (
     !cb &&
-    (msg.forum_topic_closed !== undefined ||
-      msg.forum_topic_reopened !== undefined ||
-      msg.general_forum_topic_hidden !== undefined ||
+    (msg.general_forum_topic_hidden !== undefined ||
       msg.general_forum_topic_unhidden !== undefined ||
       msg.pinned_message !== undefined ||
       msg.message_auto_delete_timer_changed !== undefined)
@@ -305,10 +306,33 @@ export async function routePrivateTopic(
           msg.text !== undefined ||
           msg.caption !== undefined ||
           msg.quote !== undefined ||
-          (msg.forum_topic_created !== undefined &&
-            msg.forum_topic_edited !== undefined)
+          [
+            msg.forum_topic_created,
+            msg.forum_topic_edited,
+            msg.forum_topic_closed,
+            msg.forum_topic_reopened,
+          ].filter((value) => value !== undefined).length !== 1
         )
           return;
+        // Metadata can suspend a known destination, never create a new send target.
+        if (
+          isRecord(msg.forum_topic_closed) ||
+          isRecord(msg.forum_topic_reopened)
+        ) {
+          if (
+            !named(wire) ||
+            msg.is_topic_message === false ||
+            !book.topics.includes(wire) ||
+            !bind(book, id, wire)
+          )
+            return;
+          const row = label(book, wire);
+          if ((row.closeEvent ?? 0) < id) {
+            row.closeEvent = id;
+            row.closed = isRecord(msg.forum_topic_closed);
+          }
+          return;
+        }
         const created = isRecord(msg.forum_topic_created);
         const data = created ? msg.forum_topic_created : msg.forum_topic_edited;
         if (named(wire) && msg.is_topic_message !== false && isRecord(data))

@@ -115,6 +115,7 @@ void test("private topic requests through the poller and a reused live session",
   const edits: Raw[] = [];
   const keyboards: unknown[] = [];
   const transfers: Raw[] = [];
+  const messages: Raw[] = [];
   let post = 800;
   let host = "";
   t.mock.method(
@@ -122,7 +123,12 @@ void test("private topic requests through the poller and a reused live session",
     "fetch",
     async (url: RequestInfo | URL, init?: RequestInit) => {
       const dest = url instanceof Request ? url.url : String(url);
-      if (host && dest.startsWith(host + "/")) return real(url, init);
+      // Do not reuse a pooled socket after the simulated server restart.
+      if (host && dest.startsWith(host + "/")) {
+        const headers = new Headers(init?.headers);
+        headers.set("connection", "close");
+        return real(url, { ...init, headers });
+      }
       assert.ok(dest.startsWith("https://api.telegram.org/bot66:fixture/"));
       const method = dest.split("/").at(-1)!;
       methods.push(method);
@@ -134,6 +140,8 @@ void test("private topic requests through the poller and a reused live session",
         edits.push(body);
         if (body.name === "Lost") throw new Error("lost receipt");
       }
+      if (method === "sendMessage" && body.link_preview_options)
+        messages.push(body);
       if (
         method === "sendMessage" &&
         body.message_thread_id === 101 &&
@@ -148,6 +156,7 @@ void test("private topic requests through the poller and a reused live session",
                 message_id: ++post,
                 chat,
                 from: bot,
+                text: body.text,
                 message_thread_id: body.message_thread_id,
               }
             : true;
@@ -179,6 +188,7 @@ void test("private topic requests through the poller and a reused live session",
     "link",
     "bind",
     "handoff",
+    "send",
   ])
     assert.ok(compact?.description.includes(action));
   host = `http://127.0.0.1:${srv.port}`;
@@ -351,8 +361,22 @@ void test("private topic requests through the poller and a reused live session",
   });
   await direct("Переименуй 101 в Pond", { acp: rename("Pond") });
   assert.match(acpResults[0], /"results":\[\{"id":101,"ok":true/u);
+  const plain = { action: "send", id: 101, text: "Проверка 1\nСборка готова." };
+  await direct(`Отправь в тему Pond: ${plain.text}`, { acp: plain });
+  assert.match(acpResults[1], /"status":"sent"/u);
   await direct("Переименуй 101 в Lost", rename("Lost"));
   assert.match(prompts.at(-1)!, /uncertain/u);
+  // Do not post after a rename whose outcome is unknown.
+  await direct(`Отправь в тему 101: ${plain.text}`, plain);
+  assert.match(prompts.at(-1)!, /conflict/u);
+  assert.deepEqual(messages, [
+    {
+      chat_id: "42",
+      message_thread_id: 101,
+      text: plain.text,
+      link_preview_options: { is_disabled: true },
+    },
+  ]);
   assert.deepEqual(
     edits,
     ["Pond", "Lost"].map((name) => ({
@@ -362,7 +386,7 @@ void test("private topic requests through the poller and a reused live session",
     })),
   );
 
-  // A link or rename alone must not transfer context.
+  // A plain send, link or rename alone must not transfer context.
   const note = {
     goal: "Finish the sample",
     decisions: "Use cobalt",
@@ -380,6 +404,7 @@ void test("private topic requests through the poller and a reused live session",
   );
   assert.notEqual(target.id, session.id);
   assert.ok(!prompts.at(-1)?.includes("cobalt"));
+  assert.ok(!prompts.at(-1)?.includes("Сборка готова"));
   assert.deepEqual(transfers, []);
   await direct("Давай дальше про образцы там, в Pond", handoff);
   assert.deepEqual(transfers, [

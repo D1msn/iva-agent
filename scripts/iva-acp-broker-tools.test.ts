@@ -310,6 +310,7 @@ test("compact iva-tools schemas keep tasks, goal, and all core tools inside agy 
     "name",
     "project",
     "note",
+    "text",
     "goal",
     "decisions",
     "next",

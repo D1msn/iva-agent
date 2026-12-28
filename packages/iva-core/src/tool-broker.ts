@@ -140,7 +140,7 @@ const COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   tasks: "Manage user tasks in Vault.",
   goal: "Manage autonomous goals (start, list, update, resume, close, verdict).",
   colleague: "Private owner chat: delegate(bot_id,task); untrusted outcome(id=assignment.id).",
-  topics: "Owner: list link bind handoff icons icon create rename archive restore; uncertain=stop",
+  topics: "list link bind send handoff icons icon create rename archive restore; uncertain=stop",
   todo: "Maintain a session checklist surviving compaction (list, set, add, done).",
   connection_search:
     "Search connected MCP integrations by query to get exact tool names & schemas, then call via connection_call or codemode.",
@@ -478,6 +478,8 @@ export class ToolBroker {
       // ACP ranks by bytes. Keep every typed field (including note and batch
       // entries), list the actions once in the description, validate with Zod.
       if (compact && name === "topics" && isRecord(inputSchema.properties)) {
+        // Keep the text field within the eager budget; action remains mandatory in Zod.
+        delete inputSchema.required;
         const { action, note, items } = inputSchema.properties;
         if (isRecord(action)) delete action.enum;
         if (isRecord(note)) delete note.required;

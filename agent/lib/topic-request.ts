@@ -39,12 +39,33 @@ export const handoffNote = z.strictObject({
 export function noteText(note: z.infer<typeof handoffNote>) {
   return `Цель: ${note.goal}\nРешения: ${note.decisions}\nСледующий шаг: ${note.next}`;
 }
+// Plain text only. Never silently trim, substitute, redact or split the requested text.
+const messageText = z
+  .string()
+  .min(1)
+  .max(3200)
+  .refine((value) => {
+    if (
+      value.length > 3200 ||
+      !value.trim() ||
+      value !== value.trim() ||
+      /[\p{C}\p{Zl}\p{Zp}<>]/u.test(value.replaceAll("\n", ""))
+    )
+      return false;
+    const clean = sanitizeInbound(value);
+    return (
+      clean.text === value &&
+      !hasInboundAttackSignal(clean) &&
+      scanOutbound(value).clean
+    );
+  });
 // One flat schema on the provider wire. Reject unrelated fields before any IO.
 const fields = {
   list: ["query", "archive", "page"],
   link: ["query", "id"],
   bind: ["id", "project"],
   handoff: ["id", "note"],
+  send: ["id", "text"],
   icons: [],
   create: ["name", "project"],
   rename: ["items"],
@@ -59,6 +80,7 @@ export const topicInput = z
       "link",
       "bind",
       "handoff",
+      "send",
       "icons",
       "create",
       "rename",
@@ -68,6 +90,7 @@ export const topicInput = z
     ]),
     query: textSchema.optional(),
     note: handoffNote.optional(),
+    text: messageText.optional(),
     archive: z.boolean().optional(),
     page: z.number().int().min(1).max(999999).optional(),
     id: idSchema.optional(),
@@ -96,6 +119,7 @@ export const topicInput = z
       return false;
     if (v.action === "link") return !!v.id !== !!v.query;
     if (v.action === "bind") return !!v.id && !!v.project;
+    if (v.action === "send") return !!v.id && !!v.text;
     if (v.action === "handoff") return !!v.id && !!v.note;
     if (v.action === "rename")
       return (
