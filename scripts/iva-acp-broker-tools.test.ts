@@ -203,6 +203,7 @@ test("server /iva/v1/broker/tools/list via ACP iva-tools keeps tasks and goal, r
     "write_card",
     "schedule",
     "colleague",
+    "topics",
     "memory_search",
     "load_skill",
     "todo",
@@ -296,6 +297,34 @@ test("compact iva-tools schemas keep tasks, goal, and all core tools inside agy 
       bytes,
     })),
   ];
+  const small = packAgyEagerBudget(
+    allAgyItems.slice(0, tools.length + 126),
+    AGY_EAGER_MCP_BUDGET_BYTES,
+  );
+  assert.equal(small.dropped.size, 0, [...small.dropped].join(", "));
+  const topic = tools.find((t) => t.name === "topics")!;
+  const schema = JSON.stringify(topic.inputSchema);
+  for (const field of [
+    "items",
+    "id",
+    "name",
+    "project",
+    "note",
+    "goal",
+    "decisions",
+    "next",
+  ])
+    assert.ok(schema.includes(`"${field}"`));
+  assert.equal(
+    (
+      await broker.executeTool(grant, "topics", {
+        action: "handoff",
+        id: 82,
+        note: { goal: "only" },
+      })
+    ).isError,
+    true,
+  );
   const { kept, dropped } = packAgyEagerBudget(
     allAgyItems,
     AGY_EAGER_MCP_BUDGET_BYTES,
@@ -306,6 +335,7 @@ test("compact iva-tools schemas keep tasks, goal, and all core tools inside agy 
     "write_card",
     "schedule",
     "colleague",
+    "topics",
     "memory_search",
     "remind",
     "send_file",

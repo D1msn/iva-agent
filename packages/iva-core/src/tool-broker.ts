@@ -141,7 +141,8 @@ const COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
     "Load full instructions of one or more skills in one call (name='...' or names=['a','b']).",
   tasks: "Manage user tasks in Vault.",
   goal: "Manage autonomous goals (start, list, update, resume, close, verdict).",
-  colleague: "Manage Telegram colleagues, delegate, or read untrusted outcome(id = assignment.id) in the owner’s private Iva chat.",
+  colleague: "Private owner chat: delegate(bot_id,task); untrusted outcome(id=assignment.id).",
+  topics: "Owner: list link bind handoff icons icon create rename archive restore; uncertain=stop",
   todo: "Maintain a session checklist surviving compaction (list, set, add, done).",
   connection_search:
     "Search connected MCP integrations by query to get exact tool names & schemas, then call via connection_call or codemode.",
@@ -475,12 +476,25 @@ export class ToolBroker {
 
     for (const [name, tool] of this.tools.entries()) {
       if (nativeSkip.has(name) || !fitsNameLimit(name)) continue;
+      const inputSchema = extractJsonSchema(tool.inputSchema, compact);
+      // ACP ranks by bytes. Keep every typed field (including note and batch
+      // entries), list the actions once in the description, validate with Zod.
+      if (compact && name === "topics" && isRecord(inputSchema.properties)) {
+        const { action, note, items } = inputSchema.properties;
+        if (isRecord(action)) delete action.enum;
+        if (isRecord(note)) delete note.required;
+        if (isRecord(items) && isRecord(items.items)) {
+          delete items.minItems;
+          delete items.maxItems;
+          delete items.items.required;
+        }
+      }
       specs.push({
         name,
-        description: compact && name !== "topics"
+        description: compact
           ? (COMPACT_DESCRIPTIONS[name] ?? (tool.description ?? "").slice(0, 180))
           : (tool.description ?? ""),
-        inputSchema: extractJsonSchema(tool.inputSchema, compact),
+        inputSchema,
       });
     }
 
