@@ -75,6 +75,7 @@ void test("authenticated Reply without outer topic keeps original through webhoo
 });
 
 void test("primary owner: explicit topic wins, General is not a fabricated topic, no guessing from activity", async () => {
+  let id = 10;
   for (const [fields, want] of [
     [
       {
@@ -89,16 +90,24 @@ void test("primary owner: explicit topic wins, General is not a fabricated topic
       { message_thread_id: original.message_id, reply_to_message: original },
       "41:83",
     ],
+    [{}, "41:"],
     [{ message_thread_id: 1 }, "41:"],
     [{ is_topic_message: false }, "41:"],
   ] as const) {
-    const u = incoming(fields);
+    const u = incoming({ message_id: id++, ...fields });
     assert.equal(await routePrivateTopic(u, bot, env), undefined);
     assert.equal(chatKey(u), want);
   }
   for (const fields of [
-    {},
     { message_thread_id: -2 },
+    { is_topic_message: true },
+    { reply_to_message: null },
+    { quote: { text: "quote" } },
+    { reply_to_story: {} },
+    { reply_markup: {} },
+    { external_reply: {} },
+    { forward_origin: {} },
+    { via_bot: author },
     { reply_to_message: { ...original, from: { ...author, id: 80 } } },
     { reply_to_message: { ...original, chat: { ...chat, id: 42 } } },
     { reply_to_message: { ...original, forward_origin: {} } },
@@ -111,11 +120,62 @@ void test("primary owner: explicit topic wins, General is not a fabricated topic
     },
     { external_reply: {}, reply_to_message: original },
   ]) {
-    const u = incoming(fields);
+    const u = incoming({ message_id: id++, ...fields });
     const q = await routePrivateTopic(u, bot, env);
     assert.match(q?.text ?? "", /В какой теме/u);
     assert.doesNotMatch(q!.text, /next|first/u);
   }
+});
+
+void test("topic-less owner posts bind General even before discovery; conflicting evidence never rewrites a binding", async () => {
+  const p = { ...bot, botId: "77" };
+  const route = (id: number, fields: Record<string, unknown> = {}) =>
+    routePrivateTopic(incoming({ message_id: id, ...fields }), p, env);
+  assert.equal(await route(10), undefined);
+  assert.equal(await route(11, { message_thread_id: 83 }), undefined);
+  assert.equal(
+    await route(12, { text: undefined, voice: { file_id: "voice" } }),
+    undefined,
+  );
+  assert.equal(
+    await route(13, {
+      reply_to_message: { chat, from: owner, message_id: 10 },
+    }),
+    undefined,
+  );
+  assert.ok(await route(11));
+  assert.ok(
+    await route(14, { reply_to_message: { ...original, message_id: 10 } }),
+  );
+  assert.equal(
+    await route(15, { text: undefined, forum_topic_closed: {} }),
+    undefined,
+  );
+  assert.equal(
+    await route(16, { text: undefined, pinned_message: original }),
+    undefined,
+  );
+  assert.equal(await route(17, { text: "/stop" }), undefined);
+  assert.ok(
+    await route(18, {
+      reply_to_message: {
+        chat,
+        from: owner,
+        message_id: 10,
+        is_topic_message: true,
+      },
+    }),
+  );
+  const file = await readFile(
+    join(dataDir(), "private-topics", "77-41.json"),
+    "utf8",
+  );
+  assert.deepEqual((JSON.parse(file) as { messages: unknown }).messages, {
+    10: null,
+    11: 83,
+    12: null,
+    13: null,
+  });
 });
 
 void test("confirmed posts, not guesses: same IDs scoped to bot, owner, root and topic; no text in storage", async () => {
@@ -146,6 +206,7 @@ void test("confirmed posts, not guesses: same IDs scoped to bot, owner, root and
   assert.doesNotMatch(contents, /do not persist|777/u);
   const reply = (id: number) =>
     incoming({
+      message_id: id + 100,
       reply_to_message: { chat, from: { ...author, id: 75 }, message_id: id },
     });
   for (const [i, want] of ["41:", "41:92", "41:93"].entries()) {
@@ -175,14 +236,10 @@ void test("confirmed posts, not guesses: same IDs scoped to bot, owner, root and
     assert.equal(await routePrivateTopic(u, p, env), undefined);
     assert.deepEqual(u, before);
   }
-  const other = reply(101);
-  assert.ok(
-    await routePrivateTopic(
-      other,
-      { ...bot, botId: "76" },
-      { ...env, TELEGRAM_PRIVATE_TOPICS: "on" },
-    ),
-  );
+  const cold = { ...bot, botId: "76" };
+  const strict = { ...env, TELEGRAM_PRIVATE_TOPICS: "on" };
+  assert.ok(await routePrivateTopic(reply(101), cold, strict));
+  assert.equal(await routePrivateTopic(incoming(), cold, strict), undefined);
   const cb = {
     update_id: 71,
     callback_query: {
@@ -221,6 +278,7 @@ void test("poller resolves before control and enqueue; choice never enters eithe
     incoming({ reply_to_message: original }),
     incoming({ message_thread_id: 84 }),
     incoming(),
+    incoming({ is_topic_message: true }),
     incoming({ message_thread_id: 1 }),
   ].entries()) {
     u.update_id += idx;
@@ -255,6 +313,8 @@ void test("poller resolves before control and enqueue; choice never enters eithe
     "41:83:41",
     "control:41:84",
     "41:84:41",
+    "control:41:",
+    "41::41",
     "ask",
     "control:41:",
     "41::41",

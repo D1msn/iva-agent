@@ -17,7 +17,7 @@ import {
 } from "./security-gate.ts";
 import { dataDir } from "./data-dir.ts";
 import { acquireLock, releaseLock, saveJsonAtomic } from "./json-store.ts";
-import { TELEGRAM_BUTTON_TAP_FIELD } from "./telegram-parts.ts";
+import { mediaFromRaw, TELEGRAM_BUTTON_TAP_FIELD } from "./telegram-parts.ts";
 
 type Raw = Record<string, unknown>;
 type Bot = Pick<TelegramBotConfig, "isPrimary" | "botId" | "username">;
@@ -232,12 +232,41 @@ function hasForeignOrigin(raw: Raw) {
     "forward_origin",
     "forward_from",
     "forward_from_chat",
+    "forward_sender_name",
+    "is_automatic_forward",
+    "guest_query_id",
+    "sender_business_bot",
     "sender_chat",
     "external_reply",
     "business_connection_id",
     "via_bot",
   ].some((k) => raw[k] !== undefined);
 }
+
+// Bot API omits BOTH topic fields on a new General post. Missing fields
+// on a reply, quoted original or button are not evidence of General.
+function freshGeneralPost(msg: Raw): boolean {
+  return (
+    msg.message_thread_id === undefined &&
+    msg.is_topic_message === undefined &&
+    !hasForeignOrigin(msg) &&
+    msg.quote === undefined &&
+    msg.direct_messages_topic === undefined &&
+    msg.web_app_data === undefined &&
+    msg.edit_date === undefined &&
+    !Object.keys(msg).some(
+      (key) =>
+        msg[key] !== undefined &&
+        (key.startsWith("reply_") || key.startsWith("iva_")),
+    ) &&
+    ((typeof msg.text === "string" && !!msg.text.trim()) ||
+      (typeof msg.caption === "string" && !!msg.caption.trim()) ||
+      isRecord(msg.rich_message) ||
+      isRecord(msg.location) ||
+      mediaFromRaw(msg) !== null)
+  );
+}
+
 function originalTopic(
   raw: Raw,
   addr: Address,
@@ -264,21 +293,20 @@ function originalTopic(
   const saved = book.messages[raw.message_id];
   const wire = raw.message_thread_id;
   if (wire !== undefined && !positive(wire)) return;
-  const topic =
-    isRecord(raw.forum_topic_created) && named(raw.message_id)
-      ? raw.message_id
-      : named(wire) && raw.is_topic_message !== false
-        ? wire
-        : undefined;
+  const created = isRecord(raw.forum_topic_created);
   if (
-    saved !== undefined &&
-    ((topic !== undefined && saved !== topic) || (wire === 1 && saved !== null))
+    created &&
+    (!named(raw.message_id) || (wire !== undefined && wire !== raw.message_id))
   )
     return;
-  if (saved !== undefined) return saved;
-  if (topic !== undefined) return topic;
-  if (wire === 1 || raw.is_topic_message === false) return null;
-  return;
+  let topic: Topic | undefined = saved;
+  if (created) topic = raw.message_id;
+  else if (wire !== undefined) topic = wire === 1 ? null : wire;
+  else if (raw.is_topic_message === false) topic = null;
+  if (saved !== undefined && topic !== saved) return;
+  if (topic === null && raw.is_topic_message === true) return;
+  if (named(topic) && raw.is_topic_message === false) return;
+  return topic;
 }
 
 // Mutate only the authenticated Telegram envelope, before choosing a queue,
@@ -322,6 +350,17 @@ export async function routePrivateTopic(
       typeof cb.id !== "string" ||
       typeof cb.data !== "string" ||
       cb.data.startsWith("iva_"))
+  )
+    return;
+  // These envelopes are only metadata, not new conversation turns.
+  if (
+    !cb &&
+    (msg.forum_topic_closed !== undefined ||
+      msg.forum_topic_reopened !== undefined ||
+      msg.general_forum_topic_hidden !== undefined ||
+      msg.general_forum_topic_unhidden !== undefined ||
+      msg.pinned_message !== undefined ||
+      msg.message_auto_delete_timer_changed !== undefined)
   )
     return;
   const wire = msg.message_thread_id;
@@ -395,29 +434,25 @@ export async function routePrivateTopic(
       if (wire !== undefined && !positive(wire)) return ask();
       let target: Topic | undefined;
       if (cb && hasForeignOrigin(msg)) return ask();
-      if (
-        cb &&
-        explicit &&
-        book.messages[id] !== undefined &&
-        book.messages[id] !== wire
-      )
-        return ask();
       if (explicit) target = wire;
       else if (cb) target = originalTopic(msg, addr, book, true);
       else if (reply && !hasForeignOrigin(msg))
         target = originalTopic(reply, addr, book, false);
       else if (general) target = null;
-      else if (!service && !telegramCommand(msg)?.control && active)
+      else if (
+        service ||
+        (!reply && wire === undefined && telegramCommand(msg)?.control)
+      )
+        return;
+      else if (update.callback_query === undefined && freshGeneralPost(msg))
+        target = null;
+      if (target === undefined) return active && !service ? ask() : undefined;
+      // A repeated update may confirm its own address, never overwrite it.
+      if (
+        (target === null && msg.is_topic_message === true) ||
+        (book.messages[id] !== undefined && book.messages[id] !== target)
+      )
         return ask();
-      if (target === undefined) {
-        if (!active && !service) return;
-        if (
-          service ||
-          (!cb && !reply && telegramCommand(msg)?.control && wire === undefined)
-        )
-          return;
-        return ask();
-      }
       if (!cb && !hasForeignOrigin(msg)) {
         bind(book, id, target);
         if (reply && !explicit && positive(reply.message_id))

@@ -651,7 +651,7 @@ void test("send_file and outboxTransport sendWidget use the recipient colleague 
   }
 });
 
-void test("private Reply from All and subsequent Reply to the confirmed answer reuse the topic, never root", async () => {
+void test("private Reply from All reuses the topic; fresh posts and their answers stay in General", async () => {
   const { calls, stubFetch } = createStubBotApi();
   const channel = createTelegramChannel({
     api: { fetch: stubFetch },
@@ -703,9 +703,11 @@ void test("private Reply from All and subsequent Reply to the confirmed answer r
       message: "Topic answer",
     },
   );
-  const sent = calls.find(
-    (c) => c.method === "sendMessage" || c.method === "sendRichMessage",
-  );
+  const replies = () =>
+    calls.filter(
+      (c) => c.method === "sendMessage" || c.method === "sendRichMessage",
+    );
+  const [sent] = replies();
   assert.ok(sent);
   assert.equal(sent.token, IVA_TOKEN);
   assert.equal(sent.body.message_thread_id, 61);
@@ -719,13 +721,29 @@ void test("private Reply from All and subsequent Reply to the confirmed answer r
     },
   });
   assert.deepEqual([...byAddress.keys()], ["42:61:"]);
-  assert.equal(
-    calls.filter(
-      (c) => c.method === "sendMessage" || c.method === "sendRichMessage",
-    ).length,
-    1,
-  );
+  assert.equal(replies().length, 1);
   await send(863, {});
-  assert.deepEqual([...byAddress.keys()], ["42:61:"]);
-  assert.match(String(calls.at(-1)?.body.text), /В какой теме/u);
+  const root = byAddress.get("42::");
+  assert.ok(root);
+  assert.notEqual(root.id, session.id);
+  await runChannelEvent(adapter, "message.completed", root.id, root.state, {
+    turnId: "turn-general",
+    stepIndex: 0,
+    finishReason: "stop",
+    message: "General answer",
+  });
+  assert.equal(replies().length, 2);
+  const [, answer] = replies();
+  assert.equal(answer.token, IVA_TOKEN);
+  assert.equal("message_thread_id" in answer.body, false);
+  assert.match(JSON.stringify(answer.body), /General answer/u);
+  await send(864, {
+    reply_to_message: {
+      chat,
+      from: { id: Number(IVA_BOT_ID), is_bot: true, first_name: "Bot" },
+      message_id: 101 + calls.indexOf(answer),
+    },
+  });
+  assert.deepEqual([...byAddress.keys()], ["42:61:", "42::"]);
+  assert.equal(replies().length, 2);
 });
