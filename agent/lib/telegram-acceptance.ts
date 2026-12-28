@@ -8,7 +8,11 @@ import type {
   TelegramInboundResultOrPromise,
   TelegramMessage,
 } from "eve/channels/telegram";
-import { rememberPrivatePost, routePrivateTopic } from "./private-topics.ts";
+import {
+  privateTopicService,
+  rememberPrivatePost,
+  routePrivateTopic,
+} from "./private-topics.ts";
 import { callTelegramApi, parseTelegramUpdate } from "eve/channels/telegram";
 import type { ChannelSource, RouteHandlerArgs } from "eve/channels";
 import {
@@ -267,13 +271,27 @@ export async function preparePeerBotWebhookRequest(
                 text: pick.text,
                 show_alert: true,
               }
-            : { chat_id: pick.chatId, text: pick.text },
+            : {
+                chat_id: pick.chatId,
+                text: pick.text,
+                ...(pick.thread === undefined
+                  ? {}
+                  : { message_thread_id: pick.thread }),
+              },
         });
         if (!pick.callbackId && response.ok)
-          await rememberPrivatePost(bot, pick.chatId, null, response.body, env);
+          await rememberPrivatePost(
+            bot,
+            pick.chatId,
+            pick.thread ?? null,
+            response.body,
+            env,
+          );
       } catch {
         console.warn("[telegram] private clarification unavailable");
       }
+    }
+    if (pick || privateTopicService(body.message, bot, env)) {
       return {
         request,
         peerBot: null,

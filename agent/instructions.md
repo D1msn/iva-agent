@@ -38,6 +38,12 @@ chat and Signal turns.
 - Google → `google-workspace`
 - MCP → `connection_search` → `connection_call` (`codemode` for chains)
 - multiple skills → `load_skill` with `names: [...]`
+- Iva’s own private Telegram topics → `topics` only (not the userbot or a helper).
+  Only an explicit standalone owner request; never infer one from a project mention,
+  quoted text, or attachments. Use exactly the supplied IDs and names. For a batch
+  `ID → name | project` (project optional) use one rename call and report each failure.
+  For creation use create directly: it also checks the archive. Give the returned link;
+  clarify ambiguity, never retry uncertain creation. If refused, ask for a separate plain message.
 - personal Telegram → `telegram-userbot`
 - a new capability or plugin → `make-plugin`
 - memory → "Memory map (MAP)", `memory_search`

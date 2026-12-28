@@ -1,0 +1,323 @@
+// A Telegram address book, not a second session store. No message bodies or
+// callback payloads. An absent binding is different from a confirmed root.
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
+import { ownerChat } from "../../packages/notification-chat/index.ts";
+import {
+  validTelegramBotId,
+  type TelegramBotConfig,
+} from "../../packages/telegram-bots/index.ts";
+import {
+  hasInboundAttackSignal,
+  sanitizeInbound,
+  scanOutbound,
+} from "./security-gate.ts";
+import { dataDir } from "./data-dir.ts";
+import { acquireLock, releaseLock, saveJsonAtomic } from "./json-store.ts";
+
+export type Bot = Pick<TelegramBotConfig, "isPrimary" | "botId" | "username">;
+export type Address = { botId: string; chatId: string };
+export type Topic = number | null;
+// Existing v1 labels only have name + event. Keep field clocks independent:
+// an icon-only edit must not erase or block the corresponding name event.
+type Attempt = {
+  request: number;
+  status: "uncertain" | "rejected" | "confirmed";
+};
+export type Label = {
+  renameAttempt?: Attempt;
+  iconAttempt?: Attempt;
+  name?: string;
+  event?: number;
+  icon?: string;
+  iconEvent?: number;
+  project?: string;
+  archived?: boolean;
+  archiveEvent?: number;
+  createdBy?: number;
+};
+export type Reservation = { name: string; project: string; request: number };
+export type Book = {
+  version: 1;
+  // Older builds could use the service message itself as a thread. Keep
+  // ambiguous evidence for recovery, never as active routing information.
+  addressed?: true;
+  legacy?: { id: number; row?: Label; receipts: number[] }[];
+  topics: number[];
+  messages: Record<string, Topic>;
+  labels?: Record<string, Label>;
+  pending?: Reservation[];
+};
+export const positive = (n: unknown): n is number =>
+  isSafeInteger(n) && n > 0 && n < 2 ** 52;
+export const named = (n: unknown): n is number => positive(n) && n !== 1;
+export const scope = (
+  bot: Bot | null,
+  chatId: unknown,
+  env: NodeJS.ProcessEnv,
+): Address | undefined => {
+  if (
+    !bot?.isPrimary ||
+    !validTelegramBotId(bot.botId) ||
+    !positive(Number(chatId)) ||
+    String(Number(chatId)) !== String(chatId) ||
+    String(chatId) !== ownerChat(env) ||
+    env.TELEGRAM_PRIVATE_TOPICS === "off"
+  )
+    return;
+  return { botId: bot.botId, chatId: String(chatId) };
+};
+
+function validAttempt(value: unknown) {
+  return (
+    value === undefined ||
+    (isRecord(value) &&
+      positive(value.request) &&
+      (value.status === "uncertain" ||
+        value.status === "rejected" ||
+        value.status === "confirmed"))
+  );
+}
+function validRow(v: unknown) {
+  return (
+    isRecord(v) &&
+    validAttempt(v.renameAttempt) &&
+    validAttempt(v.iconAttempt) &&
+    (v.event === undefined
+      ? v.name === undefined
+      : positive(v.event) &&
+        typeof v.name === "string" &&
+        v.name.length <= 256) &&
+    (v.iconEvent === undefined
+      ? v.icon === undefined
+      : positive(v.iconEvent) && validIcon(v.icon)) &&
+    (v.project === undefined || validText(v.project)) &&
+    (v.createdBy === undefined || positive(v.createdBy)) &&
+    (v.archiveEvent === undefined
+      ? v.archived === undefined
+      : positive(v.archiveEvent) && typeof v.archived === "boolean")
+  );
+}
+
+// A v1 self-receipt can be either a genuine equal-ID thread or an invented
+// one. Even other replies may have inherited the guess. Never mass-retarget
+// them, copy their metadata to a different topic, or rewrite sessions.
+function isolateLegacy(book: Book) {
+  if (book.addressed) return;
+  const suspect = new Map<number, number[]>();
+  for (const id of book.topics) {
+    if (book.messages[id] === id || book.labels?.[id]?.event === id)
+      suspect.set(id, []);
+  }
+  for (const [k, v] of Object.entries(book.messages)) {
+    if (v === null) continue;
+    const receipts = suspect.get(v);
+    if (receipts) {
+      receipts.push(Number(k));
+      delete book.messages[k];
+    }
+  }
+  for (const [id, receipts] of suspect) {
+    const row = book.labels?.[id];
+    (book.legacy ??= []).push({ id, row, receipts });
+    if (book.labels) delete book.labels[id];
+  }
+  book.topics = book.topics.filter((id) => !suspect.has(id));
+  book.addressed = true;
+}
+
+// One atomic, bounded index per primary bot/owner pair, shared with the bridge.
+export async function edit<T>(
+  addr: Address,
+  use: (book: Book) => T,
+): Promise<T> {
+  const dir = join(dataDir(), "private-topics");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `${addr.botId}-${addr.chatId}.json`);
+  const lock = file + ".lock";
+  const held = await acquireLock(lock);
+  try {
+    // Keep damaged state in place: the next attempt must not turn a failed
+    // lookup into a fresh root conversation.
+    const source = await readFile(file, "utf8").catch(
+      (err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return null;
+        throw err;
+      },
+    );
+    const book: Book =
+      source === null
+        ? { version: 1, addressed: true, topics: [], messages: {} }
+        : (JSON.parse(source) as Book);
+    if (
+      book?.version !== 1 ||
+      !Array.isArray(book.topics) ||
+      !book.topics.every(named) ||
+      new Set(book.topics).size !== book.topics.length ||
+      (book.pending !== undefined &&
+        (!Array.isArray(book.pending) ||
+          !book.pending.every(
+            (r) =>
+              isRecord(r) &&
+              positive(r.request) &&
+              validText(r.name) &&
+              validText(r.project),
+          ))) ||
+      (book.labels !== undefined &&
+        (!isRecord(book.labels) ||
+          !Object.entries(book.labels).every(
+            ([k, v]) =>
+              book.topics.includes(Number(k)) &&
+              String(Number(k)) === k &&
+              validRow(v),
+          ))) ||
+      (book.addressed !== undefined && book.addressed !== true) ||
+      (book.legacy !== undefined &&
+        (!book.addressed ||
+          !Array.isArray(book.legacy) ||
+          !book.legacy.every(
+            (v) =>
+              isRecord(v) &&
+              named(v.id) &&
+              (v.row === undefined || validRow(v.row)) &&
+              Array.isArray(v.receipts) &&
+              v.receipts.every(positive),
+          ))) ||
+      !isRecord(book.messages) ||
+      !Object.entries(book.messages).every(
+        ([key, v]) =>
+          positive(Number(key)) &&
+          String(Number(key)) === key &&
+          (v === null || named(v)),
+      )
+    )
+      throw new Error("Invalid private topic index");
+    const before = JSON.stringify(book);
+    isolateLegacy(book);
+    const value = use(book);
+    if (JSON.stringify(book) !== before) {
+      // Telegram message IDs increase within a chat; prune by ID, never by activity.
+      const ids = Object.keys(book.messages)
+        .map(Number)
+        .sort((a, b) => a - b);
+      for (const id of ids.slice(0, -2048)) delete book.messages[id];
+      await saveJsonAtomic(file, book, { mode: 0o600 });
+    }
+    return value;
+  } finally {
+    releaseLock(lock, held);
+  }
+}
+export function bind(book: Book, id: number, topic: Topic) {
+  if (book.messages[id] !== undefined && book.messages[id] !== topic)
+    return false;
+  if (topic !== null && !book.topics.includes(topic)) book.topics.push(topic);
+  book.messages[id] = topic;
+  return true;
+}
+
+export function safeLabel(value: unknown): string | undefined {
+  if (
+    typeof value !== "string" ||
+    value.length > 256 ||
+    !/^[\p{L}\p{N}\p{M}\p{So} ()+_.,—-]+$/u.test(value) ||
+    /\.[^ ]/u.test(value)
+  )
+    return;
+  const filtered = sanitizeInbound(value, 256);
+  if (
+    filtered.blocked ||
+    hasInboundAttackSignal(filtered) ||
+    filtered.text !== value ||
+    scanOutbound(value).findings.length
+  )
+    return;
+  return value.normalize("NFC").trim().replace(/ +/gu, " ") || undefined;
+}
+
+function validText(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && value.length <= 256;
+}
+export function validIcon(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    (value === "" || /^[1-9]\d{0,19}$/u.test(value))
+  );
+}
+export function label(book: Book, id: number): Label {
+  book.labels ??= {};
+  return (book.labels[id] ??= {});
+}
+export function observe(
+  book: Book,
+  topic: number,
+  event: number,
+  created: boolean,
+  data: Record<string, unknown>,
+) {
+  if (!bind(book, event, topic)) return;
+  const row = label(book, topic);
+  // Creation is baseline information only. Delayed creation must not undo
+  // an edit, even when the service message has a higher ID than the thread.
+  if (
+    data.name !== undefined &&
+    (row.event === undefined || (!created && row.event < event))
+  ) {
+    row.name = safeLabel(data.name) ?? "";
+    row.event = event;
+  }
+  const icon = data.icon_custom_emoji_id;
+  if (
+    validIcon(icon) &&
+    (row.iconEvent === undefined || (!created && row.iconEvent < event))
+  ) {
+    row.icon = icon;
+    row.iconEvent = event;
+  }
+}
+export function key(value: string) {
+  return value.normalize("NFC").trim().toLowerCase().replace(/ +/gu, " ");
+}
+export function matches(row: Label | undefined, ...queries: string[]) {
+  const keys = queries.map(key);
+  return [row?.name, row?.project].some((s) => !!s && keys.includes(key(s)));
+}
+export function describe(book: Book, bot: Bot, id: number) {
+  const username = bot.username?.replace(/^@/u, "");
+  const row = book.labels?.[id];
+  return {
+    id,
+    name: safeLabel(row?.name) ?? null,
+    project: safeLabel(row?.project) ?? null,
+    icon: row?.icon || null,
+    archived: row?.archived === true,
+    link:
+      username && /^[a-zA-Z0-9_]{5,32}$/u.test(username)
+        ? `https://t.me/${username}/${id}`
+        : null,
+  };
+}
+export function page(
+  book: Book,
+  bot: Bot,
+  query: string,
+  archive: boolean,
+  number: number,
+) {
+  const ids = book.topics.filter((id) => {
+    const row = book.labels?.[id];
+    return (
+      (row?.archived === true) === archive &&
+      (!query || query === String(id) || matches(row, query))
+    );
+  });
+  const size = 6; // including two labels and a link per row, under 4096 UTF-16 units
+  return {
+    total: ids.length,
+    next: ids.length > number * size ? number + 1 : null,
+    topics: ids
+      .slice((number - 1) * size, number * size)
+      .map((id) => describe(book, bot, id)),
+  };
+}

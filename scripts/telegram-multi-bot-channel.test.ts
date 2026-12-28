@@ -737,13 +737,46 @@ void test("private Reply from All reuses the topic; fresh posts and their answer
   assert.equal(answer.token, IVA_TOKEN);
   assert.equal("message_thread_id" in answer.body, false);
   assert.match(JSON.stringify(answer.body), /General answer/u);
-  await send(864, {
+  await send(864, { message_thread_id: 61, is_topic_message: true });
+  await send(865, {
+    message_thread_id: 62,
+    is_topic_message: true,
+    text: "Покажи темы",
+  });
+  const second = byAddress.get("42:62:");
+  assert.ok(second);
+  const auth =
+    second.auth as import("#lib/owner-action-auth.ts").AuthPrincipalLike;
+  const { topicsExecute } = await import("#lib/topics-tool.ts");
+  const list = await topicsExecute(
+    { action: "list" },
+    {
+      session: {
+        id: second.id,
+        turn: { id: "t" },
+        auth: { initiator: auth, current: auth },
+      },
+    },
+    { fetchImpl: stubFetch },
+  );
+  assert.ok(
+    list.ok && "topics" in list && list.topics.some((t) => t.id === 62),
+  );
+  await send(866, {
     reply_to_message: {
       chat,
       from: { id: Number(IVA_BOT_ID), is_bot: true, first_name: "Bot" },
       message_id: 101 + calls.indexOf(answer),
     },
   });
-  assert.deepEqual([...byAddress.keys()], ["42:61:", "42::"]);
+  assert.deepEqual([...byAddress.keys()], ["42:61:", "42::", "42:62:"]);
   assert.equal(replies().length, 2);
+  await runChannelEvent(adapter, "message.completed", root.id, root.state, {
+    turnId: "turn-general-reply",
+    stepIndex: 0,
+    finishReason: "stop",
+    message: "After two topics",
+  });
+  assert.equal(replies().length, 3);
+  assert.equal("message_thread_id" in replies()[2].body, false);
 });

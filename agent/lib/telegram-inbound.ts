@@ -5,6 +5,8 @@
 //
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
+import { ownerChat } from "../../packages/notification-chat/index.ts";
+import { topicRequest } from "./topic-request.ts";
 import { freeTopicFor } from "../../packages/telegram-bots/free-topics.ts";
 import {
   canUseBotReply,
@@ -1052,6 +1054,22 @@ export async function runTelegramInbound(
       recordDaily,
     );
     if (carrier.attackFlagged) untrustedSource = true;
+    const principal = auth();
+    if (
+      principal &&
+      !untrustedSource &&
+      !carrier.flagged &&
+      !effects.botId &&
+      selfBotId &&
+      !peerOrigin &&
+      !isGroupChat &&
+      message.chat.id === ownerChat() &&
+      process.env.TELEGRAM_PRIVATE_TOPICS !== "off" &&
+      raw.text === message.text
+    ) {
+      const key = topicRequest(raw, selfBotId);
+      if (key) principal.attributes.iva_topic_request = key;
+    }
 
     await startTypingIfAddressed();
 
@@ -1060,8 +1078,8 @@ export async function runTelegramInbound(
     // Пересылку переопределяем всегда: eve несёт модели голый текст, и без контекстной
     // записи метка до модели не доедет.
     if ((carrier.flagged || label !== null) && carrier.entries.length)
-      return withPre({ auth: auth(), context: carrier.entries });
-    return withPre({ auth: auth() });
+      return withPre({ auth: principal, context: carrier.entries });
+    return withPre({ auth: principal });
   }
 
   await startTypingIfAddressed();

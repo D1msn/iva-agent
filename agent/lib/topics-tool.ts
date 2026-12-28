@@ -1,0 +1,433 @@
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { callTelegramApi } from "eve/channels/telegram";
+import { isRecord } from "../../packages/guards/index.ts";
+import {
+  resolveTelegramBot,
+  type TelegramBotConfig,
+} from "../../packages/telegram-bots/index.ts";
+import { dataDir } from "./data-dir.ts";
+import { acquireLock, releaseLock } from "./json-store.ts";
+import {
+  ownerChatOriginOf,
+  type TurnContextLike,
+} from "./owner-action-auth.ts";
+import {
+  describe,
+  edit,
+  key,
+  label,
+  matches,
+  named,
+  page,
+  positive,
+  safeLabel,
+  scope,
+  validIcon,
+  type Address,
+  type Book,
+  type Reservation,
+} from "./private-topic-book.ts";
+import { requestKey, topicInput, type TopicInput } from "./topic-request.ts";
+
+type Receiver = {
+  bot: TelegramBotConfig;
+  address: Address;
+  message: number;
+  fetchImpl: typeof fetch;
+};
+const denied = {
+  ok: false,
+  error:
+    "Требуется отдельная прямая просьба владельца в личном чате Ивы. Проверьте действие, ID и имена.",
+} as const;
+const uncertain = {
+  ok: false,
+  status: "uncertain",
+  error:
+    "Результат не подтверждён. Сначала сверьте тему в Telegram; не повторяйте запрос.",
+} as const;
+const rejected = {
+  ok: false,
+  status: "rejected",
+  error: "Telegram отклонил запрос.",
+} as const;
+const conflict = {
+  ok: false,
+  status: "conflict",
+  error: "Проверьте ID, проект и более свежие изменения.",
+} as const;
+
+function receiver(
+  input: TopicInput,
+  ctx: TurnContextLike,
+  env: NodeJS.ProcessEnv,
+  fetchImpl: typeof fetch,
+): Receiver | undefined {
+  const origin = ownerChatOriginOf(ctx);
+  const auth = ctx?.session?.auth;
+  if (
+    !origin ||
+    !auth ||
+    origin.turnId === "unknown-turn" ||
+    origin.sessionId === "unknown-session"
+  )
+    return;
+  const bot = resolveTelegramBot(null, env);
+  const address = scope(bot, origin.chatId, env);
+  if (!bot || !address) return;
+  const a = auth.current?.attributes;
+  const msg = a?.message_id;
+  const thread = a?.message_thread_id;
+  if (
+    typeof msg !== "string" ||
+    !positive(Number(msg)) ||
+    String(Number(msg)) !== msg ||
+    (thread !== undefined &&
+      (typeof thread !== "string" ||
+        !named(Number(thread)) ||
+        String(Number(thread)) !== thread))
+  )
+    return;
+  const expected = requestKey(
+    input,
+    address.botId,
+    address.chatId,
+    msg,
+    thread,
+  );
+  for (const p of [auth.initiator, auth.current]) {
+    const attrs = p?.attributes;
+    if (
+      !attrs ||
+      p?.principalId !== `telegram:${address.chatId}` ||
+      attrs.chat_id !== address.chatId ||
+      attrs.user_id !== address.chatId ||
+      attrs.bot_id !== undefined ||
+      attrs.peer_bot_id !== undefined ||
+      attrs.message_id !== msg ||
+      attrs.message_thread_id !== thread ||
+      attrs.iva_topic_request !== expected
+    )
+      return;
+  }
+  return { bot, address, message: Number(msg), fetchImpl };
+}
+
+// No custom base URL, proxy, redirects, automatic retry or raw error text.
+async function api(
+  r: Receiver,
+  method: "createForumTopic" | "editForumTopic" | "getForumTopicIconStickers",
+  body: Record<string, string | number>,
+) {
+  try {
+    const response = await callTelegramApi({
+      botToken: r.bot.token,
+      method,
+      body,
+      fetch: (url, init) =>
+        r.fetchImpl(url, {
+          ...init,
+          redirect: "error",
+          signal: AbortSignal.timeout(10000),
+        }),
+    });
+    const data = response.body;
+    if (isRecord(data) && data.ok === true && response.ok)
+      return { ok: true, result: data.result } as const;
+    if (
+      isRecord(data) &&
+      data.ok === false &&
+      response.status >= 400 &&
+      response.status < 500 &&
+      response.status !== 408 &&
+      data.error_code === response.status
+    )
+      return rejected;
+  } catch {
+    /* No negative acknowledgement. Keep the durable create reservation. */
+  }
+  return uncertain;
+}
+
+async function icons(r: Receiver) {
+  const response = await api(r, "getForumTopicIconStickers", {});
+  if (!response.ok) return response;
+  if (!Array.isArray(response.result)) return uncertain;
+  return {
+    ok: true,
+    icons: response.result.flatMap((sticker) => {
+      if (
+        !isRecord(sticker) ||
+        !validIcon(sticker.custom_emoji_id) ||
+        !sticker.custom_emoji_id
+      )
+        return [];
+      return [
+        {
+          id: sticker.custom_emoji_id,
+          emoji: safeLabel(sticker.emoji) ?? null,
+        },
+      ];
+    }),
+  } as const;
+}
+
+async function create(r: Receiver, job: Reservation) {
+  const { address, bot } = r;
+  // Write intent before POST, under the same lock used by both ingress paths.
+  // Never hold the address book lock while waiting for the network.
+  const existing = await edit(address, (book) => {
+    const replay = book.topics.find(
+      (id) => book.labels?.[id]?.createdBy === job.request,
+    );
+    if (replay)
+      return {
+        ok: true,
+        status: "existing",
+        topic: describe(book, bot, replay),
+      };
+    const ids = book.topics.filter((id) =>
+      matches(book.labels?.[id], job.name, job.project),
+    );
+    const topics = ids.map((id) => describe(book, bot, id));
+    if (ids.length > 1) return { ok: false, status: "ambiguous", topics };
+    if (ids.length) return { ok: true, status: "existing", topic: topics[0] };
+    // A quarantined name is not an address or proof of absence. Do not
+    // create a possible duplicate before a real thread has been observed.
+    if (book.legacy?.some((entry) => matches(entry.row, job.name, job.project)))
+      return conflict;
+    if (
+      book.pending?.some(
+        (p) => matches(p, job.name, job.project) || p.request === job.request,
+      )
+    )
+      return uncertain;
+    (book.pending ??= []).push(job);
+    return null;
+  });
+  if (existing) return existing;
+  const response = await api(r, "createForumTopic", {
+    chat_id: address.chatId,
+    name: job.name,
+  });
+  if (!response.ok && response.status === "uncertain") return response;
+  return edit(address, (book) => {
+    const pending = book.pending?.findIndex(
+      (p) =>
+        p.request === job.request &&
+        p.project === job.project &&
+        p.name === job.name,
+    );
+    if (pending === undefined || pending < 0) return uncertain;
+    if (!response.ok) {
+      book.pending!.splice(pending, 1);
+      return response;
+    }
+    const result = response.result;
+    if (
+      !isRecord(result) ||
+      !named(result.message_thread_id) ||
+      (result.name !== undefined && result.name !== job.name)
+    )
+      return uncertain;
+    const id = result.message_thread_id;
+    if (!book.topics.includes(id)) book.topics.push(id);
+    const row = label(book, id);
+    if (
+      row.createdBy !== undefined ||
+      (row.project && key(row.project) !== key(job.project))
+    )
+      return conflict;
+    row.createdBy = job.request;
+    row.project = job.project;
+    if ((row.event ?? 0) <= job.request) {
+      row.event = job.request;
+      row.name = job.name;
+    }
+    if (
+      validIcon(result.icon_custom_emoji_id) &&
+      (row.iconEvent ?? 0) <= job.request
+    ) {
+      row.iconEvent = job.request;
+      row.icon = result.icon_custom_emoji_id;
+    }
+    book.pending!.splice(pending, 1);
+    return { ok: true, status: "created", topic: describe(book, bot, id) };
+  });
+}
+
+type Change =
+  { id: number; name: string; project?: string } | { id: number; icon: string };
+// A request is scoped to one owner message, with distinct IDs in a batch.
+// Persist the per-field attempt BEFORE the POST, even if its outcome is lost.
+// An older replay never displaces a newer request for the same field.
+function checkChange(book: Book, r: Receiver, item: Change) {
+  const { id } = item;
+  if (!book.topics.includes(id)) return conflict;
+  const row = book.labels?.[id];
+  const icon = "icon" in item;
+  const event = icon ? row?.iconEvent : row?.event;
+  const prior = icon ? row?.iconAttempt : row?.renameAttempt;
+  if ((event ?? 0) > r.message || (prior?.request ?? 0) > r.message)
+    return conflict;
+  if (
+    !icon &&
+    row?.project &&
+    item.project &&
+    key(row.project) !== key(item.project)
+  )
+    return conflict;
+  if (prior?.request !== r.message) return;
+  if (prior.status === "rejected") return rejected;
+  if (prior.status !== "confirmed") return uncertain;
+  return { ok: true, topic: describe(book, r.bot, id) };
+}
+async function change(r: Receiver, item: Change) {
+  const { address, message, bot } = r;
+  const id = item.id;
+  const field = "icon" in item ? "iconAttempt" : "renameAttempt";
+  if ("icon" in item && item.icon) {
+    const skip = await edit(address, (book) => checkChange(book, r, item));
+    if (skip) return skip;
+    const available = await icons(r);
+    if (!available.ok) return available;
+    if (!available.icons.some((i) => i.id === item.icon))
+      return { ok: false, error: "Значок не поддерживается Telegram." };
+  }
+  // Recheck after the sticker lookup: the bridge can receive a newer icon
+  // during that HTTP call. Do not send an edit based on an old snapshot.
+  const skip = await edit(address, (book) => {
+    const result = checkChange(book, r, item);
+    if (result) return result;
+    label(book, id)[field] = { request: message, status: "uncertain" };
+    return undefined;
+  });
+  if (skip) return skip;
+  const response = await api(r, "editForumTopic", {
+    chat_id: address.chatId,
+    message_thread_id: id,
+    ...("icon" in item
+      ? { icon_custom_emoji_id: item.icon }
+      : { name: item.name }),
+  });
+  if (!response.ok && response.status === "uncertain") return uncertain;
+  if (response.ok && response.result !== true) return uncertain;
+  // Re-read after the HTTP call: the poller may have observed a more recent
+  // event or appended receipts while the request was in flight.
+  return edit(address, (book) => {
+    if (!book.topics.includes(id)) return uncertain;
+    const row = label(book, id);
+    const attempt = row[field];
+    if (attempt?.request !== message) return conflict;
+    if (!response.ok) {
+      attempt.status = "rejected";
+      return response;
+    }
+    if ("icon" in item) {
+      if ((row.iconEvent ?? 0) > message && row.icon !== item.icon)
+        return conflict;
+      row.iconEvent = Math.max(row.iconEvent ?? 0, message);
+      row.icon = item.icon;
+    } else {
+      if ((row.event ?? 0) > message && row.name !== item.name) return conflict;
+      row.event = Math.max(row.event ?? 0, message);
+      row.name = item.name;
+      row.project ??= item.project ?? item.name;
+      // An explicit successful ID → name + project binding can settle a
+      // previously uncertain create. Mere similarity or a timeout cannot.
+      if (book.pending)
+        book.pending = book.pending.filter(
+          (p) =>
+            key(p.name) !== key(item.name) ||
+            key(p.project) !== key(row.project!),
+        );
+    }
+    attempt.status = "confirmed";
+    return { ok: true, topic: describe(book, bot, id) };
+  });
+}
+
+async function mutate(r: Receiver, input: TopicInput) {
+  const { address, bot } = r;
+  switch (input.action) {
+    case "archive":
+    case "restore":
+      return edit(address, (book) => {
+        const id = input.id!;
+        if (!book.topics.includes(id)) return conflict;
+        const row = label(book, id);
+        if ((row.archiveEvent ?? 0) > r.message) return conflict;
+        row.archiveEvent = r.message;
+        row.archived = input.action === "archive";
+        return { ok: true, topic: describe(book, bot, id) };
+      });
+    case "create":
+      return create(r, {
+        name: safeLabel(input.name)!,
+        project: safeLabel(input.project ?? input.name)!,
+        request: r.message,
+      });
+    case "icon":
+      return change(r, { id: input.id!, icon: input.icon! });
+    case "rename": {
+      const results = [];
+      for (const item of input.items!) {
+        try {
+          results.push({
+            id: item.id,
+            ...(await change(r, {
+              id: item.id,
+              name: safeLabel(item.name)!,
+              project: safeLabel(item.project),
+            })),
+          });
+        } catch {
+          results.push({ id: item.id, ...uncertain });
+        }
+      }
+      return { ok: results.every((row) => row.ok), results };
+    }
+    default:
+      return denied;
+  }
+}
+export async function topicsExecute(
+  raw: unknown,
+  ctx: TurnContextLike,
+  deps: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch } = {},
+) {
+  const parsed = topicInput.safeParse(raw);
+  if (!parsed.success) return denied;
+  const input = parsed.data;
+  const r = receiver(
+    input,
+    ctx,
+    deps.env ?? process.env,
+    deps.fetchImpl ?? fetch,
+  );
+  if (!r) return denied;
+  const { address, bot } = r;
+  try {
+    if (input.action === "list")
+      return await edit(address, (book) => ({
+        ok: true,
+        ...page(book, bot, input.query ?? "", !!input.archive, input.page ?? 1),
+      }));
+    if (input.action === "icons") return await icons(r);
+    // Serialize management per bot/owner across workers. The hot routing lock
+    // is separate, so delivery and event ingestion continue during HTTP calls.
+    const dir = join(dataDir(), "private-topics");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const lock = join(dir, `${address.botId}-${address.chatId}.manage.lock`);
+    const held = await acquireLock(lock);
+    try {
+      if (!ownerChatOriginOf(ctx)) return denied;
+      return await mutate(r, input);
+    } finally {
+      releaseLock(lock, held);
+    }
+  } catch {
+    return uncertain;
+  }
+}

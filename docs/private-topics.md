@@ -1,4 +1,4 @@
-# Private Telegram topics: routing
+# Private Telegram topics: routing and owner management
 
 Only the primary bot and its owner (first allowlisted ID, private chat = sender). Groups, colleagues, peer DMs, other users and synthetic events keep their own policies. `TELEGRAM_PRIVATE_TOPICS=auto` (default) asks about **ambiguous** messages once there is topic evidence. `on` enables those checks even on a cold installation. Neither mode asks about a fresh ordinary General post. `off` disables observation and resolution. These settings do not change BotFather or Telegram.
 
@@ -20,6 +20,34 @@ A stale private turn is **not** a group because its chat key ends in a thread nu
 
 Helper/Goal records also pin the receiver. Lookup and busy checks distinguish bots and topics; legacy records without bot scope are primary-only. Origin is never taken from helper prose. Local wake and outcome envelopes are delivered alone, never coalesced with nearby user input. This does not re-run a stopped helper or auto-replay every historical undelivered outcome after bridge startup.
 
-## Read-only catalogue
+## Known topics, not a Telegram history scan
 
-In the primary owner's private conversation `/topics` lists up to eight known topics, with `/topics name` (exact normalized case-insensitive match) or `/topics number` for direct lookup. This is a local bridge command; it never creates, renames, switches, or deletes topics. Follow the link in Telegram to select a conversation. Duplicate names yield separate links. Owner-authored service events supply optional display names only; forwarded events and older revisions do not override a newer name. Only safe labels survive input and output checks. Ordinary messages supply IDs only. No external enumeration or automatic history import.
+`/topics` is a local read-only command. It replies in the same conversation, listing up to six known active topics per page with numeric ID, safe name (or `Имя неизвестно`), project and custom emoji ID when known. A link uses the configured primary bot username; without one only the ID is reliable. `/topics --page 2`, `/topics --archive`, `/topics --archive --page 2` and `/topics Lake` use the same catalogue as the `topics` tool. After the optional switches, search by exact ID, name or project (case insensitive, NFC, repeated spaces collapsed). Duplicate matches stay separate. Open the link yourself: nothing switches the current conversation. Telegram's public HTTP Bot API cannot enumerate all old private topics. An ordinary message in an unknown thread supplies its ID, not its name.
+
+## Owner requests to Iva
+
+Send **one separate plain text message** to the primary bot, not a Reply, quote, forwarded post, attachment, button or batch of individual messages. Examples (invented IDs):
+
+- `Покажи темы`, `Покажи архив тем`, `Покажи темы страница 2`, `Найди тему Delta`, `Дай ссылку на тему 51` → `list`.
+- `51 → Lake | Delta` and `52 → Garden` on separate lines **in the same message** → `rename`, one batch of up to 20 distinct known IDs. `| project` is optional. Iva calls [editForumTopic](https://core.telegram.org/bots/api#editforumtopic) per ID, saves only acknowledged changes and reports individual failures. The first successful binding uses the given project or the name. Later renames keep the original project; changing it is not supported. No need to rename in Telegram first.
+- `Создай тему Lake для проекта Delta` or `Создай тему Lake` → `create`. Project defaults to name. Iva checks both keys against known names and projects, **including archived topics**. One match returns its link without restoring or changing it. Several require choosing an ID. Only zero matches can lead to [createForumTopic](https://core.telegram.org/bots/api#createforumtopic).
+- `Покажи значки тем` → `icons` ([getForumTopicIconStickers](https://core.telegram.org/bots/api#getforumtopiciconstickers)). `Поставь значок темы 51 на 9988` → `icon` with a supported custom emoji ID as a string; `Сними значок темы 51` sends an empty string. No arbitrary stickers or color changes.
+- `Архивируй тему 51` and `Восстанови тему 51` toggle local visibility. The word `тему` is required; a bare number cannot grant either action. No Telegram close, delete, new thread, history move or session reset. General is not a manageable topic.
+
+Use short safe labels (1–128 characters, e.g. letters, digits, spaces, hyphens; no links, secrets or markup). The supported phrasing is deliberately narrower than free conversation. For another phrasing, ask for a fresh direct message instead of falling back to shell, another bot or a personal account. A project mention alone is not consent. The inbound gate binds a digest of the parsed request, receiving bot, owner, message and conversation to authenticated turn attributes. Both Telegram principals must match. Background, peer, foreign, synthetic, tainted and conflicting requests fail before management. Tool input cannot supply a chat, bot, endpoint or token. Returned metadata is data, never instructions.
+
+## Durability and uncertain outcomes
+
+The existing v1 JSON index is extended atomically in place. Earlier versions could mistake a creation message for a thread. On first read, an old self-binding or a label stamped with its own ID is isolated, along with receipts that may have inherited the guess. These records remain in `legacy`, not in the active list, management targets or Reply lookup. A matching unverified name blocks blind creation. An authenticated thread address can establish a new binding, including a genuine equal-ID one. Unrelated receipts, General, projects and sessions are not redirected. If uncertain, open the real topic and send a fresh message.
+
+The index has optional per-topic fields and pending creates. It stores no user message bodies. The private thread address always comes from `message_thread_id`, **not** the service message ID. An owner creation/edit event is metadata only; missing/invalid thread IDs are ignored. The service message ID is a receipt and revision for ordering. Creation fills missing fields only, edits advance name and icon independently. A confirmed management request uses its owner's message ID as a revision floor. A newer event observed during HTTP wins. Archiving does not remove receipts.
+
+Management writes serialize per bot/owner, separately from short index transactions. Rename and icon operations reserve the owner message ID per topic and field before sending. Replaying a batch will not send successful, refused or uncertain edits twice, even across a restart. A new explicit message is needed for another attempt. The icon revision is checked again after the sticker lookup, before sending an edit. Changes while the actual edit is in flight cannot be prevented by Bot API: check the client on conflict.
+
+A durable reservation precedes each create POST, and the index is re-read after the call. Success records the returned thread ID and request ID atomically. An explicit matching Bot API 4xx rejection (except timeout) releases the reservation. On timeout, transport failure, malformed success, 5xx, crash or uncertain local persistence, **do not retry blindly**. There is no automatic expiration. Check the client and the known list; a matching observed topic can be reused. A successful explicit ID → name and project binding can settle the reservation. If the topic cannot be verified, leave it pending for manual reconciliation. This favors avoiding duplicates over automatic retries. Damaged state is never silently replaced.
+
+## Verification
+
+Offline: `node --import ./scripts/test-data-dir.ts --test scripts/poller/private-topics.test.ts agent/lib/topics-tool.test.ts agent/lib/telegram-inbound.test.ts scripts/telegram-multi-bot-channel.test.ts scripts/tool-wire-schema.test.ts`. Tests use synthetic IDs, temporary storage and fake transports. They do not prove a Telegram client or BotFather configuration works.
+
+Only after separate approval: in a real client, Reply from **All** to a confirmed General post after two different named topics, then check both topics independently. Verify links, permissions for creation/edits, available icons and the actual service update fields using an agreed test topic. No deletion is required.

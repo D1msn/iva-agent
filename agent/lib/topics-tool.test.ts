@@ -1,0 +1,675 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
+import { markTurnUntrustedData } from "./owner-action-auth.ts";
+import { topicRequest } from "./topic-request.ts";
+import { topicsExecute } from "./topics-tool.ts";
+import { routePrivateTopic } from "./private-topics.ts";
+
+const dir = tempDir("iva-private-catalogue-");
+process.env.ASSISTANT_DATA_DIR = dir;
+const chat = { type: "private", id: 41 };
+const from = { id: 41, is_bot: false };
+const ok = (result: unknown) => Response.json({ ok: true, result });
+const reject = () =>
+  Response.json(
+    { ok: false, error_code: 400, description: "internal details" },
+    { status: 400 },
+  );
+type Body = Record<string, unknown>;
+function fixture(
+  botId: string,
+  handler?: (method: string, body: Body) => Response | Promise<Response>,
+) {
+  const bot = { botId, isPrimary: true, username: "sample_bot" };
+  const env = {
+    TELEGRAM_ALLOWED_USER_IDS: "41,42",
+    TELEGRAM_BOT_TOKEN: `${botId}:test`,
+    TELEGRAM_BOT_USERNAME: bot.username,
+  };
+  const file = join(dir, "private-topics", `${botId}-41.json`);
+  const calls: Body[] = [];
+  const fetchImpl: typeof fetch = (url, init) => {
+    assert.ok(typeof url === "string" && typeof init?.body === "string");
+    const method = url.split("/").at(-1)!;
+    const body = JSON.parse(init.body) as Body;
+    calls.push({ method, ...body });
+    assert.equal(url, `https://api.telegram.org/bot${botId}:test/${method}`);
+    assert.equal(init?.redirect, "error");
+    assert.equal(init?.method, "POST");
+    assert.ok(init?.signal);
+    if (!handler) throw new Error("unexpected API");
+    return Promise.resolve(handler(method, body));
+  };
+  const context = (text: string, message_id: number) => {
+    const req = topicRequest({ message_id, chat, from, text }, botId);
+    assert.ok(req, text);
+    const p = {
+      authenticator: "telegram-webhook",
+      principalType: "user",
+      principalId: "telegram:41",
+      attributes: {
+        chat_id: "41",
+        chat_type: "private",
+        user_id: "41",
+        message_id: String(message_id),
+        iva_topic_request: req,
+      },
+    };
+    return {
+      session: {
+        id: `s-${botId}`,
+        turn: { id: `t-${message_id}` },
+        auth: { initiator: p, current: p },
+      },
+    };
+  };
+  const run = (text: string, message_id: number, input: unknown) =>
+    topicsExecute(input, context(text, message_id), { env, fetchImpl });
+  const route = (message_id: number, fields: Body) =>
+    routePrivateTopic(
+      { update_id: message_id, message: { message_id, chat, from, ...fields } },
+      bot,
+      env,
+    );
+  const list = async (q = "") =>
+    (await route(901, { text: `/topics ${q}` }))!.text;
+  return { run, calls, route, list, context, env, fetchImpl, file };
+}
+
+void test("legacy index, batch binding with partial failure, project-preserving rename, restart and independent event clocks", async () => {
+  const f = fixture("101", (_method, b) =>
+    b.message_thread_id === 52 ? reject() : ok(true),
+  );
+  await mkdir(join(dir, "private-topics"), { recursive: true });
+  await writeFile(
+    f.file,
+    JSON.stringify({
+      version: 1,
+      topics: [51, 52],
+      messages: { 10: null, 11: 51, 12: 52 },
+      labels: { 52: { name: "Untouched", event: 12 } },
+    }),
+  );
+  const result = await f.run(
+    "Переименуй темы:\n51 → Lake | Delta\n52 → Field\n53 → Unknown",
+    100,
+    {
+      action: "rename",
+      items: [
+        { id: 51, name: "Lake", project: "Delta" },
+        { id: 52, name: "Field" },
+        { id: 53, name: "Unknown" },
+      ],
+    },
+  );
+  assert.ok(!result.ok && "results" in result);
+  assert.deepEqual(
+    result.results.map((r) => [r.id, r.ok]),
+    [
+      [51, true],
+      [52, false],
+      [53, false],
+    ],
+  );
+  assert.deepEqual(
+    f.calls,
+    [51, 52].map((id, i) => ({
+      method: "editForumTopic",
+      chat_id: "41",
+      message_thread_id: id,
+      name: ["Lake", "Field"][i],
+    })),
+  );
+  assert.doesNotMatch(JSON.stringify(result), /internal details/u);
+  assert.equal(
+    (
+      await f.run("51 → Coast", 101, {
+        action: "rename",
+        items: [{ id: 51, name: "Coast" }],
+      })
+    ).ok,
+    true,
+  );
+  await f.route(99, {
+    message_thread_id: 51,
+    forum_topic_edited: { name: "Obsolete" },
+  });
+  await f.route(105, {
+    message_thread_id: 51,
+    forum_topic_created: { name: "Late" },
+  });
+  await f.route(107, {
+    message_thread_id: 51,
+    forum_topic_edited: { icon_custom_emoji_id: "991" },
+  });
+  await f.route(106, {
+    message_thread_id: 51,
+    forum_topic_edited: { icon_custom_emoji_id: "990" },
+  });
+  const listed = await f.list();
+  assert.match(listed, /Coast .*Delta .*991 .*sample_bot\/51/u);
+  assert.match(listed, /Untouched .*sample_bot\/52/u);
+  assert.doesNotMatch(listed, /Obsolete|Late|Unknown|Field|990/u);
+  const entries = await f.run("Найди тему delta", 108, {
+    action: "list",
+    query: "delta",
+  });
+  assert.ok(entries.ok && "topics" in entries);
+  assert.deepEqual(entries.topics, [
+    {
+      id: 51,
+      name: "Coast",
+      project: "Delta",
+      icon: "991",
+      archived: false,
+      link: "https://t.me/sample_bot/51",
+    },
+  ]);
+  const persisted = JSON.parse(await readFile(f.file, "utf8")) as {
+    messages: Body;
+  };
+  assert.deepEqual(
+    [persisted.messages[10], persisted.messages[11], persisted.messages[12]],
+    [null, 51, 52],
+  );
+  // Start an independent reader, with no inherited in-memory catalogue.
+  const fresh = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import { routePrivateTopic } from './agent/lib/private-topics.ts';
+    const post = {chat:{id:41,type:'private'},from:{id:41,is_bot:false},message_id:902,text:'/topics'};
+    const result = await routePrivateTopic({update_id:902,message:post},{botId:'101',isPrimary:true,username:'sample_bot'},{TELEGRAM_ALLOWED_USER_IDS:'41'});
+    process.stdout.write(result.text);
+  `,
+    ],
+    { encoding: "utf8", env: { ASSISTANT_DATA_DIR: dir } },
+  );
+  assert.equal(fresh, listed);
+});
+
+void test("two concurrent creates, rename, icon support/removal and reversible archive do not create a second topic", async () => {
+  const f = fixture("102", (method) => {
+    if (method === "getForumTopicIconStickers")
+      return ok([{ custom_emoji_id: "9988", emoji: "⭐" }]);
+    if (method === "createForumTopic")
+      return ok({ message_thread_id: 77, name: "Lake" });
+    return ok(true);
+  });
+  const create = (id: number) =>
+    f.run("Создай тему Lake для проекта Delta", id, {
+      action: "create",
+      name: "Lake",
+      project: "Delta",
+    });
+  const results = await Promise.all([create(50), create(51)]);
+  assert.deepEqual(results.map((r) => "status" in r && r.status).sort(), [
+    "created",
+    "existing",
+  ]);
+  assert.deepEqual(f.calls, [
+    { method: "createForumTopic", chat_id: "41", name: "Lake" },
+  ]);
+  assert.ok((await f.run("Покажи значки тем", 52, { action: "icons" })).ok);
+  assert.ok(
+    !(
+      await f.run("Значок 77 → 1234", 53, {
+        action: "icon",
+        id: 77,
+        icon: "1234",
+      })
+    ).ok,
+  );
+  assert.ok(
+    (
+      await f.run("Поставь значок темы 77 на 9988", 54, {
+        action: "icon",
+        id: 77,
+        icon: "9988",
+      })
+    ).ok,
+  );
+  assert.match(await f.list(), /9988/u);
+  assert.ok(
+    (
+      await f.run("Сними значок темы 77", 55, {
+        action: "icon",
+        id: 77,
+        icon: "",
+      })
+    ).ok,
+  );
+  assert.doesNotMatch(await f.list(), /9988/u);
+  assert.deepEqual(
+    f.calls.filter((c) => c.method === "editForumTopic"),
+    ["9988", ""].map((icon_custom_emoji_id) => ({
+      method: "editForumTopic",
+      chat_id: "41",
+      message_thread_id: 77,
+      icon_custom_emoji_id,
+    })),
+  );
+  assert.ok(
+    (await f.run("Архивируй тему 77", 56, { action: "archive", id: 77 })).ok,
+  );
+  assert.doesNotMatch(await f.list(), /Lake/u);
+  assert.match(await f.list("--archive"), /Lake .*Delta/u);
+  const reused = await f.run("Создай тему delta", 57, {
+    action: "create",
+    name: "delta",
+  });
+  assert.ok(reused.ok && "topic" in reused && reused.topic?.archived);
+  assert.equal(reused.topic.link, "https://t.me/sample_bot/77");
+  assert.doesNotMatch(await f.list(), /Lake/u);
+  assert.ok(
+    (await f.run("Восстанови тему 77", 58, { action: "restore", id: 77 })).ok,
+  );
+  assert.match(await f.list(), /Lake .*Delta/u);
+  assert.equal(
+    (await f.run("Архивируй тему 77", 56, { action: "archive", id: 77 })).ok,
+    false,
+  );
+  assert.match(await f.list(), /Lake .*Delta/u);
+  assert.equal(
+    f.calls.filter((c) => c.method === "createForumTopic").length,
+    1,
+  );
+  await f.route(70, {
+    message_thread_id: 79,
+    forum_topic_created: { name: "DELTA" },
+  });
+  const ambiguous = await create(71);
+  assert.ok(
+    !ambiguous.ok && "status" in ambiguous && ambiguous.status === "ambiguous",
+  );
+  assert.equal(
+    f.calls.filter((c) => c.method === "createForumTopic").length,
+    1,
+  );
+});
+
+void test("uncertain create survives restart and overlapping project/name requests; only explicit rejection permits retry", async () => {
+  const f = fixture("103", () => {
+    throw new Error("secret test endpoint");
+  });
+  const input = { action: "create", name: "Lake", project: "Delta" };
+  const first = await f.run("Создай тему Lake | Delta", 100, input);
+  assert.ok(!first.ok && "status" in first && first.status === "uncertain");
+  assert.doesNotMatch(
+    JSON.stringify(first) + (await readFile(f.file, "utf8")),
+    /secret|endpoint|:test/u,
+  );
+  const retry = fixture("103", () => ok({ message_thread_id: 101 }));
+  assert.equal(
+    (await retry.run("Создай тему Lake | Delta", 100, input)).ok,
+    false,
+  );
+  assert.equal(
+    (
+      await retry.run("Создай тему BAY | delta", 102, {
+        action: "create",
+        name: "BAY",
+        project: "delta",
+      })
+    ).ok,
+    false,
+  );
+  assert.equal(
+    (
+      await retry.run("Создай тему LAKE", 103, {
+        action: "create",
+        name: "LAKE",
+      })
+    ).ok,
+    false,
+  );
+  assert.equal(retry.calls.length, 0);
+  await retry.route(104, {
+    message_thread_id: 74,
+    forum_topic_created: { name: "Lake" },
+  });
+  const discovered = await retry.run("Создай тему Lake | Delta", 105, input);
+  assert.ok(
+    discovered.ok && "topic" in discovered && discovered.topic?.id === 74,
+  );
+  assert.equal(retry.calls.length, 0);
+  let count = 0;
+  const g = fixture("104", () =>
+    ++count === 1 ? reject() : ok({ message_thread_id: 49 }),
+  );
+  for (const [i, want] of [false, true, true].entries())
+    assert.equal(
+      (await g.run("Создай тему Lake | Delta", 100 + i, input)).ok,
+      want,
+    );
+  assert.equal(g.calls.length, 2);
+  const h = fixture("105", () => ok({ message_thread_id: 1 }));
+  for (const id of [100, 101])
+    assert.equal(
+      (await h.run("Создай тему Lake | Delta", id, input)).ok,
+      false,
+    );
+  assert.equal(h.calls.length, 1);
+});
+
+void test("a race with service events during HTTP never overwrites newer evidence or loses unrelated receipts", async () => {
+  const f = fixture("106", async (method) => {
+    await f.route(method === "createForumTopic" ? 201 : 210, {
+      message_thread_id: 72,
+      forum_topic_edited: {
+        name: method === "createForumTopic" ? "Current" : "Latest",
+      },
+    });
+    await f.route(211, { text: "Other", message_thread_id: 76 });
+    return ok(method === "createForumTopic" ? { message_thread_id: 72 } : true);
+  });
+  assert.ok(
+    (await f.run("Создай тему Lake", 200, { action: "create", name: "Lake" }))
+      .ok,
+  );
+  assert.match(await f.list(), /Current .*Lake/u);
+  assert.equal(
+    (
+      await f.run("72 → River", 209, {
+        action: "rename",
+        items: [{ id: 72, name: "River" }],
+      })
+    ).ok,
+    false,
+  );
+  assert.match(await f.list(), /Latest .*Lake/u);
+  assert.match(await f.list(), /Имя неизвестно .*76/u);
+  const reply = {
+    message_id: 212,
+    chat,
+    from,
+    text: "Reply",
+    reply_to_message: { message_id: 211, chat, from },
+  };
+  await routePrivateTopic(
+    { update_id: 212, message: reply },
+    { botId: "106", isPrimary: true },
+    f.env,
+  );
+  assert.equal((reply as Body).message_thread_id, 76);
+});
+
+void test("fail closed: principals, synthetic events, tainted turns, address overrides, nested and stale requests", async () => {
+  const f = fixture("107");
+  const ctx = f.context("Создай тему Jasmine", 110);
+  const input = { action: "create", name: "Jasmine" };
+  const deps = { env: f.env, fetchImpl: f.fetchImpl };
+  for (const extra of [
+    { bot_id: "107" },
+    { chat_id: 41 },
+    { user_id: "42" },
+    { chat_type: "group" },
+    { peer_bot_id: "3" },
+    { message_id: "111" },
+    { message_id: String(2 ** 52) },
+    { message_thread_id: "17" },
+    { iva_turn: "helper" },
+    { iva_turn: "reminder" },
+    { iva_turn: "watch" },
+    { untrusted_source: true },
+    { iva_topic_request: undefined },
+  ]) {
+    for (const role of ["initiator", "current"] as const) {
+      const p = ctx.session.auth[role];
+      const altered = {
+        session: {
+          ...ctx.session,
+          auth: {
+            ...ctx.session.auth,
+            [role]: { ...p, attributes: { ...p.attributes, ...extra } },
+          },
+        },
+      };
+      assert.equal((await topicsExecute(input, altered, deps)).ok, false);
+    }
+  }
+  for (const altered of [
+    { ...input, name: "Other" },
+    { ...input, project: "Other" },
+    { ...input, chat_id: "44" },
+    { ...input, botId: "107" },
+    { ...input, message_thread_id: 99 },
+    { action: "delete", id: 71 },
+    { action: "archive", id: 1 },
+    { action: "list" },
+  ])
+    assert.equal((await topicsExecute(altered, ctx, deps)).ok, false);
+  for (const extra of [
+    { TELEGRAM_BOT_TOKEN: "108:test" },
+    { TELEGRAM_PRIVATE_TOPICS: "off" },
+    { TELEGRAM_ALLOWED_USER_IDS: "42,41" },
+  ])
+    assert.equal(
+      (
+        await topicsExecute(input, ctx, {
+          ...deps,
+          env: { ...f.env, ...extra },
+        })
+      ).ok,
+      false,
+    );
+  markTurnUntrustedData(ctx.session.id, ctx.session.turn.id);
+  assert.equal((await topicsExecute(input, ctx, deps)).ok, false);
+  assert.deepEqual(f.calls, []);
+  await assert.rejects(readFile(f.file), { code: "ENOENT" });
+});
+
+void test("malformed durable state is not replaced and never authorizes a new HTTP creation", async () => {
+  const f = fixture("108");
+  await mkdir(join(dir, "private-topics"), { recursive: true });
+  for (const data of [
+    "{",
+    JSON.stringify({
+      version: 1,
+      topics: [61],
+      messages: { 1: 61 },
+      pending: [{}],
+    }),
+  ]) {
+    await writeFile(f.file, data);
+    assert.equal(
+      (await f.run("Создай тему Lake", 100, { action: "create", name: "Lake" }))
+        .ok,
+      false,
+    );
+    assert.equal(await readFile(f.file, "utf8"), data);
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+void test("legacy service aliases stay isolated until the original supplies a real address", async () => {
+  const f = fixture("109");
+  await mkdir(join(dir, "private-topics"), { recursive: true });
+  const old = { event: 700, name: "First" };
+  await writeFile(
+    f.file,
+    JSON.stringify({
+      version: 1,
+      topics: [700, 51],
+      messages: { 700: 700, 701: 700, 702: null, 703: 51 },
+      labels: { 700: old, 51: { name: "Other", event: 703 } },
+    }),
+  );
+  const service = {
+    message_id: 700,
+    chat,
+    from,
+    forum_topic_created: { name: "First" },
+  };
+  const reply = async (id: number, original: Body) => {
+    const message: Body = {
+      message_id: id,
+      chat,
+      from,
+      text: "Reply",
+      reply_to_message: original,
+    };
+    const choice = await routePrivateTopic(
+      { update_id: id, message },
+      { botId: "109", isPrimary: true },
+      f.env,
+    );
+    return choice ? "ask" : (message.message_thread_id ?? null);
+  };
+  assert.equal(await reply(710, service), "ask");
+  assert.doesNotMatch(await f.list(), /First|700/u);
+  assert.equal(
+    (
+      await f.run("700 → Lake", 711, {
+        action: "rename",
+        items: [{ id: 700, name: "Lake" }],
+      })
+    ).ok,
+    false,
+  );
+  assert.equal(
+    (await f.run("Создай тему First", 712, { action: "create", name: "First" }))
+      .ok,
+    false,
+  );
+  assert.deepEqual(f.calls, []);
+  await f.route(700, {
+    ...service,
+    message_thread_id: 44,
+    is_topic_message: true,
+  });
+  assert.equal(await reply(713, service), 44);
+  assert.equal(await reply(714, { ...service, message_thread_id: 55 }), "ask");
+  assert.equal(await reply(715, { chat, from, message_id: 701 }), "ask");
+  assert.equal(await reply(716, { chat, from, message_id: 702 }), null);
+  assert.equal(await reply(717, { chat, from, message_id: 703 }), 51);
+  assert.match(await f.list(), /First .*sample_bot\/44/u);
+  assert.doesNotMatch(await f.list(), /700/u);
+  const data = JSON.parse(await readFile(f.file, "utf8")) as {
+    legacy: unknown;
+    messages: Body;
+  };
+  assert.deepEqual(data.legacy, [{ id: 700, row: old, receipts: [700, 701] }]);
+  assert.equal(data.messages[700], 44);
+  // New evidence can prove the other case, too: a real equal-ID thread.
+  await f.route(770, {
+    message_thread_id: 770,
+    forum_topic_created: { name: "Equal" },
+  });
+  assert.equal(await reply(771, { ...service, message_id: 770 }), 770);
+  assert.match(await f.list(), /Equal .*sample_bot\/770/u);
+});
+
+void test("an isolated legacy alias without any other topic never falls back to General", async () => {
+  const f = fixture("110");
+  await mkdir(join(dir, "private-topics"), { recursive: true });
+  await writeFile(
+    f.file,
+    JSON.stringify({
+      version: 1,
+      topics: [700],
+      messages: {},
+      labels: { 700: { event: 700, name: "Pruned" } },
+    }),
+  );
+  const original = {
+    message_id: 700,
+    chat,
+    from,
+    forum_topic_created: { name: "Pruned" },
+  };
+  assert.ok(await f.route(720, { text: "Reply", reply_to_message: original }));
+  assert.doesNotMatch(await f.list(), /Pruned|700/u);
+  assert.equal(
+    await f.route(721, {
+      text: "Reply",
+      reply_to_message: { ...original, message_thread_id: 44 },
+    }),
+    undefined,
+  );
+  assert.match(await f.list(), /sample_bot\/44/u);
+  assert.equal(await f.route(722, { text: "General" }), undefined);
+});
+
+void test("one batch makes at most one POST per item, including rejection and lost acknowledgement", async () => {
+  const f = fixture("111", (_method, b) => {
+    if (b.message_thread_id === 53) throw new Error("lost acknowledgement");
+    return b.message_thread_id === 52 ? reject() : ok(true);
+  });
+  const items = [
+    { id: 51, name: "Lake" },
+    { id: 52, name: "Field" },
+    { id: 53, name: "Hill" },
+  ];
+  for (const { id } of items)
+    await f.route(id + 10, { text: "Known", message_thread_id: id });
+  const again = () =>
+    f.run("51 → Lake\n52 → Field\n53 → Hill", 130, { action: "rename", items });
+  const [first, duplicate] = await Promise.all([again(), again()]);
+  assert.deepEqual(duplicate, first);
+  assert.ok("results" in first);
+  assert.deepEqual(
+    first.results.map((row) => ("status" in row ? row.status : row.ok)),
+    [true, "rejected", "uncertain"],
+  );
+  const fresh = fixture("111");
+  assert.deepEqual(
+    await fresh.run("51 → Lake\n52 → Field\n53 → Hill", 130, {
+      action: "rename",
+      items,
+    }),
+    first,
+  );
+  assert.deepEqual(fresh.calls, []);
+  assert.deepEqual(
+    f.calls.map((c) => c.message_thread_id),
+    [51, 52, 53],
+  );
+  assert.doesNotMatch(await f.list(), /Field|Hill/u);
+  assert.ok(
+    (
+      await f.run("51 → Garden", 131, {
+        action: "rename",
+        items: [{ id: 51, name: "Garden" }],
+      })
+    ).ok,
+  );
+  await again();
+  assert.equal(f.calls.length, 4);
+  assert.match(await f.list(), /Garden .*Lake/u);
+});
+
+void test("newer icon arriving during sticker lookup cancels the edit before POST", async () => {
+  const f = fixture("112", async (method) => {
+    if (method !== "getForumTopicIconStickers") throw new Error("stale edit");
+    await f.route(145, {
+      message_thread_id: 51,
+      forum_topic_edited: { icon_custom_emoji_id: "3333" },
+    });
+    return ok([{ custom_emoji_id: "2222", emoji: "⭐" }]);
+  });
+  await f.route(105, {
+    message_thread_id: 51,
+    forum_topic_edited: { icon_custom_emoji_id: "1111" },
+  });
+  const change = () =>
+    f.run("Поставь значок темы 51 на 2222", 140, {
+      action: "icon",
+      id: 51,
+      icon: "2222",
+    });
+  const result = await change();
+  assert.ok("status" in result && result.status === "conflict");
+  assert.deepEqual(await change(), result);
+  assert.deepEqual(
+    f.calls.map((c) => c.method),
+    ["getForumTopicIconStickers"],
+  );
+  assert.match(await f.list(), /3333/u);
+});

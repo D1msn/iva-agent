@@ -382,3 +382,192 @@ void test("owner catalogue observes create/edit, ignores duplicate and stale cha
   );
   assert.equal(spoof, undefined);
 });
+
+void test("All: Reply to a confirmed General post after two different topics keeps all three contexts", async () => {
+  const p = { ...bot, botId: "78" };
+  for (const [message_id, topic] of [
+    [120, null],
+    [122, 85],
+    [124, 86],
+  ] as const) {
+    if (topic !== null) {
+      const post = incoming({
+        message_id: message_id - 1,
+        message_thread_id: topic,
+      });
+      assert.equal(await routePrivateTopic(post, p, env), undefined);
+      assert.equal(chatKey(post), `41:${topic}`);
+    }
+    await rememberPrivatePost(
+      p,
+      "41",
+      topic,
+      { ok: true, result: { chat, message_id } },
+      env,
+    );
+  }
+  for (const [message_id, topic] of [
+    [120, undefined],
+    [122, 85],
+    [124, 86],
+  ] as const) {
+    const reply = incoming({
+      message_id: message_id + 10,
+      reply_to_message: {
+        message_id,
+        chat,
+        from: { ...author, id: 78 },
+        date: 1,
+        text: "posted",
+      },
+    });
+    const prepared = await preparePeerBotWebhookRequest(request(reply), {
+      env,
+      resolvedBot: p,
+      authenticated: true,
+      fetchImpl: () => {
+        throw new Error("unexpected API");
+      },
+    });
+    assert.ok(!prepared.topicHandled);
+    const update = (await prepared.request.json()) as TelegramQueueUpdate;
+    assert.equal(update.message!.message_thread_id, topic);
+    assert.equal(chatKey(update), `41:${topic ?? ""}`);
+    assert.equal(inboxKeyFor(update), `41:${topic ?? ""}:41`);
+    const parsed = parseTelegramUpdate(update);
+    assert.ok(parsed?.kind === "message");
+    assert.equal(
+      telegramContinuationToken({
+        chatId: parsed.message.chat.id,
+        messageThreadId: parsed.message.messageThreadId,
+      }),
+      `41:${topic ?? ""}:`,
+    );
+  }
+});
+
+void test("private service message ID is only a receipt; owner service never dispatches, including absent thread", async (t) => {
+  const p = { ...bot, botId: "79" };
+  const old = process.env.TELEGRAM_ALLOWED_USER_IDS;
+  process.env.TELEGRAM_ALLOWED_USER_IDS = "41";
+  t.after(() => {
+    if (old === undefined) delete process.env.TELEGRAM_ALLOWED_USER_IDS;
+    else process.env.TELEGRAM_ALLOWED_USER_IDS = old;
+  });
+  let calls = 0;
+  const unexpected = () => {
+    calls++;
+    throw new Error("No dispatch");
+  };
+  t.mock.method(globalThis, "fetch", unexpected);
+  for (const [index, fields] of [
+    { message_thread_id: 44, forum_topic_created: { name: "First" } },
+    { message_thread_id: 44, forum_topic_edited: { name: "Next" } },
+    { forum_topic_created: { name: "No address" } },
+    { message_thread_id: 1, forum_topic_created: { name: "Wrong" } },
+    {
+      message_thread_id: 44,
+      forum_topic_edited: { name: "Foreign" },
+      forward_origin: {},
+    },
+    {
+      message_thread_id: 44,
+      forum_topic_edited: { name: "Mixed" },
+      text: "/topics",
+    },
+  ].entries()) {
+    const update = incoming({
+      text: undefined,
+      message_id: 700 + index,
+      ...fields,
+    });
+    update.update_id += index;
+    const result = await processTelegramUpdate(update, update.update_id, {
+      topicBot: p,
+      saveOffsetImpl: () => Promise.resolve(),
+      askTopicImpl: unexpected,
+      handleControlImpl: unexpected,
+      admitImpl: unexpected,
+    });
+    assert.equal(result.offset, update.update_id + 1);
+    const prepared = await preparePeerBotWebhookRequest(request(update), {
+      env,
+      resolvedBot: p,
+      authenticated: true,
+      fetchImpl: unexpected,
+    });
+    assert.equal(prepared.topicHandled, true);
+  }
+  assert.equal(calls, 0);
+  const listing = await routePrivateTopic(
+    incoming({ text: "/topics" }),
+    p,
+    env,
+  );
+  assert.match(listing!.text, /Next .*sample_bot\/44/u);
+  assert.doesNotMatch(
+    listing!.text,
+    /No address|Foreign|Wrong|Mixed|First|70\d/u,
+  );
+  for (const [message_id, message_thread_id, expected] of [
+    [700, undefined, 44],
+    [702, undefined, null],
+    [703, 48, 48],
+  ] as const) {
+    const update = incoming({
+      message_id: message_id + 20,
+      reply_to_message: {
+        chat,
+        from: owner,
+        message_id,
+        message_thread_id,
+        forum_topic_created: { name: "A" },
+      },
+    });
+    const choice = await routePrivateTopic(update, p, env);
+    if (expected === null) assert.ok(choice);
+    else {
+      assert.equal(choice, undefined);
+      assert.equal(update.message!.message_thread_id, expected);
+    }
+  }
+});
+
+void test("/topics response and receipt stay in the originating thread through the direct webhook", async () => {
+  const p = { ...bot, botId: "80" };
+  const sent: unknown[] = [];
+  const prepared = await preparePeerBotWebhookRequest(
+    request(
+      incoming({ message_id: 700, message_thread_id: 91, text: "/topics" }),
+    ),
+    {
+      env,
+      resolvedBot: p,
+      authenticated: true,
+      fetchImpl: (_url, init) => {
+        assert.ok(typeof init?.body === "string");
+        sent.push(JSON.parse(init.body));
+        return Promise.resolve(
+          Response.json({
+            ok: true,
+            result: { chat, message_id: 701, message_thread_id: 91 },
+          }),
+        );
+      },
+    },
+  );
+  assert.equal(prepared.topicHandled, true);
+  assert.deepEqual(sent, [
+    {
+      chat_id: "41",
+      message_thread_id: 91,
+      text: "Известные темы:\nИмя неизвестно (ID 91) https://t.me/sample_bot/91",
+    },
+  ]);
+  const u = incoming({
+    message_id: 702,
+    reply_to_message: { chat, from: { ...author, id: 80 }, message_id: 701 },
+  });
+  assert.equal(await routePrivateTopic(u, p, env), undefined);
+  assert.equal(chatKey(u), "41:91");
+});

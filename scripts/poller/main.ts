@@ -1,5 +1,6 @@
 import {
   routePrivateTopic,
+  privateTopicService,
   rememberPrivatePost,
   type TopicChoice,
 } from "#lib/private-topics.ts";
@@ -240,12 +241,12 @@ async function askPrivateTopic(pick: TopicChoice) {
     });
     return;
   }
-  const result = await reply(pick.chatId, pick.text);
+  const result = await reply(pick.chatId, pick.text, { thread: pick.thread });
   if (!result) throw new Error("topic clarification failed");
   await rememberPrivatePost(
     BOTS.find((b) => b.isPrimary) ?? null,
     pick.chatId,
-    null,
+    pick.thread ?? null,
     { ok: true, result },
   );
 }
@@ -273,8 +274,12 @@ export async function processTelegramUpdate(
   // not fall through to a model or the ordinary control retry/release policy.
   let consumed = false;
   try {
-    // Secret collection and bridge-only flows keep their existing priority.
-    if (
+    // Service events are not answers to an open wizard. Secret collection
+    // and bridge-only flows still have priority on all actual user input.
+    if (privateTopicService(update.message, topicBot ?? null)) {
+      await routePrivateTopic(update, topicBot ?? null);
+      consumed = true;
+    } else if (
       topicBot?.isPrimary &&
       !(
         update.message?.chat?.type === "private" &&

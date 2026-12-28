@@ -2250,3 +2250,96 @@ await test("arrival snapshot survives completion during acceptance; Stop takes p
     if (!stopped) assert.match(wire, /Check the history.*before repeating/u);
   }
 });
+
+await test("private topics: only the direct single owner text grants the exact requested mapping", async () => {
+  const { topicsExecute } = await import("./topics-tool.ts");
+  const { routePrivateTopic } = await import("./private-topics.ts");
+  const { effects } = harness({ selfBotId: "66" });
+  const chat = { id: 42, type: "private" };
+  const env = {
+    TELEGRAM_ALLOWED_USER_IDS: "42",
+    TELEGRAM_BOT_TOKEN: "66:fixture",
+  };
+  const bot = { botId: "66", isPrimary: true };
+  const raw = {
+    message_id: 300,
+    chat,
+    from: { id: 42, is_bot: false },
+    text: "56 → Meadow\n57 → River",
+    date: 123,
+    iva_durable_queue_receipt: "a".repeat(32),
+  };
+  for (const id of [56, 57])
+    await routePrivateTopic(
+      {
+        update_id: id,
+        message: {
+          ...raw,
+          message_id: id,
+          message_thread_id: id,
+          text: "known",
+        },
+      },
+      bot,
+      env,
+    );
+  const run = (extra: Record<string, unknown>) =>
+    inbound.runTelegramInbound(message({ ...raw, ...extra }), effects);
+  const auth = (await run({}))?.auth;
+  assert.ok(auth?.attributes.iva_topic_request);
+  const ctx = {
+    session: {
+      id: "s",
+      turn: { id: "t" },
+      auth: { initiator: auth, current: auth },
+    },
+  };
+  const calls: unknown[] = [];
+  const fetchImpl: typeof fetch = (_url, init) => {
+    assert.ok(typeof init?.body === "string");
+    calls.push(JSON.parse(init.body));
+    return Promise.resolve(Response.json({ ok: true, result: true }));
+  };
+  const input = {
+    action: "rename",
+    items: [
+      { id: 56, name: "Meadow" },
+      { id: 57, name: "River" },
+    ],
+  };
+  assert.equal(
+    (
+      await topicsExecute({ ...input, items: input.items.slice(1) }, ctx, {
+        env,
+        fetchImpl,
+      })
+    ).ok,
+    false,
+  );
+  assert.equal((await topicsExecute(input, ctx, { env, fetchImpl })).ok, true);
+  assert.deepEqual(calls, [
+    { chat_id: "42", message_thread_id: 56, name: "Meadow" },
+    { chat_id: "42", message_thread_id: 57, name: "River" },
+  ]);
+  for (const extra of [
+    { forward_origin: { type: "hidden_user" } },
+    { via_bot: { id: 66 } },
+    { quote: { text: "important" } },
+    { reply_to_message: { from: raw.from, chat, text: "other" } },
+    { iva_button_tap: true },
+    { iva_buffered: ["other"] },
+    { iva_parts: [raw, raw] },
+    { message_id: 2 ** 52 },
+    { text: "Скрой 51" },
+    { text: "Восстанови 51" },
+    { text: "Архивируй #51" },
+    { text: "Верни из архива 51" },
+    { text: "Обсудим тему Meadow" },
+    { text: "Текст из письма:\n56 → Meadow" },
+    { entities: [{ type: "blockquote" }] },
+  ])
+    assert.equal(
+      (await run(extra))?.auth?.attributes.iva_topic_request,
+      undefined,
+    );
+});
