@@ -1,5 +1,6 @@
 import {
   hasForeignOrigin,
+  privatePostId,
   rememberPrivatePost,
 } from "../lib/private-topics.ts";
 import { isRecord } from "../../packages/guards/index.ts";
@@ -33,6 +34,7 @@ import {
 import { POST, type ChannelSource, type RouteHandlerArgs } from "eve/channels";
 import {
   botIdFromUpdate,
+  botIdFromToken,
   botScopedKey,
   isConfiguredPeerBot,
   liveTelegramEnv,
@@ -165,7 +167,11 @@ import {
 
 // Only an explicit Bot API rejection can authorize a different rendering.
 const refused = (status: number, body: unknown) =>
-  status >= 400 && status < 500 && isRecord(body) && body.ok === false;
+  status >= 400 &&
+  status < 500 &&
+  status !== 408 &&
+  isRecord(body) &&
+  body.ok === false;
 const uncertain: OutboxAck = {
   ok: false,
   retryPlain: false,
@@ -255,6 +261,25 @@ export function outboxTransport(
     stop: true,
     error: "group discussion stopped",
   };
+  const token =
+    botToken ?? activeTelegramBot()?.token ?? process.env.TELEGRAM_BOT_TOKEN;
+  const acknowledge = async (
+    raw: unknown,
+    fallback: string,
+  ): Promise<OutboxAck> => {
+    if (
+      !tg.chatId.startsWith("-") &&
+      !privatePostId(
+        raw,
+        botIdFromToken(token),
+        tg.chatId,
+        tg.messageThreadId ?? null,
+      )
+    )
+      return uncertain;
+    await confirmed?.(raw, fallback);
+    return { ok: true };
+  };
   const transport: OutboxTransport = {
     async sendHtml(html) {
       if (isStopped()) return skipped;
@@ -267,8 +292,7 @@ export function outboxTransport(
           parse_mode: "HTML",
           ...(silent ? { disable_notification: true } : {}),
         } as TelegramMessageBody & { parse_mode: "HTML" });
-        await confirmed?.(sent.raw, html);
-        return { ok: true };
+        return await acknowledge(sent.raw, html);
       } catch (err) {
         if (accessRestricted(err)) return restricted;
         if (
@@ -286,8 +310,7 @@ export function outboxTransport(
         const sent = await tg.post(
           silent ? { text, disable_notification: true } : text,
         );
-        await confirmed?.(sent.raw, text);
-        return { ok: true };
+        return await acknowledge(sent.raw, text);
       } catch (e2) {
         if (accessRestricted(e2)) return restricted;
         console.error("[telegram] plain-фолбэк тоже упал:", e2);
@@ -311,8 +334,7 @@ export function outboxTransport(
         ...(silent ? { disable_notification: true } : {}),
       });
       if (res.ok) {
-        await confirmed?.(res.body, markdown);
-        return { ok: true };
+        return await acknowledge(res.body, markdown);
       }
       if (
         accessRestricted(
@@ -352,13 +374,11 @@ export function outboxTransport(
                 error: "TELEGRAM_RICH_REPLIES=never",
                 retryPlain: false,
               };
-  const token =
-    botToken ?? activeTelegramBot()?.token ?? process.env.TELEGRAM_BOT_TOKEN;
   if (TELEGRAM_WIDGETS === "auto" && token)
     transport.sendWidget = (html, caption) =>
       isStopped()
         ? Promise.resolve(skipped)
-        : sendWidget(token, tg, html, caption, silent, confirmed);
+        : sendWidget(token, tg, html, caption, silent, acknowledge);
   return transport;
 }
 
@@ -465,7 +485,7 @@ async function sendWidget(
   html: string,
   caption: string,
   silent: boolean,
-  confirmed?: ConfirmedPost,
+  acknowledge: (raw: unknown, caption: string) => Promise<OutboxAck>,
 ): Promise<OutboxAck> {
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/sendWidget`, {
@@ -482,11 +502,8 @@ async function sendWidget(
         ...(silent ? { disable_notification: true } : {}),
       }),
     });
-    if (res.ok) {
-      if (confirmed)
-        await confirmed(await res.json().catch(() => null), caption);
-      return { ok: true };
-    }
+    if (res.ok)
+      return await acknowledge(await res.json().catch(() => null), caption);
     const body = (await res.json().catch(() => null)) as {
       description?: unknown;
     } | null;

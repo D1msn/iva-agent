@@ -48,15 +48,23 @@ type Call = { url: string; method: string; form: FormData };
 
 // Ответы по очереди, последний повторяется.
 function stubFetch(t: TestContext, ...replies: unknown[]): Call[] {
-  const queue =
-    replies.length > 0 ? replies : [{ ok: true, result: { message_id: 77 } }];
+  const queue = replies;
   const calls: Call[] = [];
   t.mock.method(
     globalThis,
     "fetch",
     (url: string, init: { method: string; body: FormData }) => {
       calls.push({ url, method: init.method, form: init.body });
-      const reply = queue[calls.length - 1] ?? queue.at(-1);
+      const reply = queue[calls.length - 1] ??
+        queue.at(-1) ?? {
+          ok: true,
+          result: {
+            message_id: 77,
+            chat: { type: "private", id: Number(init.body.get("chat_id")) },
+            message_thread_id:
+              Number(init.body.get("message_thread_id")) || undefined,
+          },
+        };
       return Promise.resolve(
         reply instanceof Response ? reply : Response.json(reply),
       );
@@ -371,7 +379,7 @@ void test("отказ sendPhoto - тот же файл уходит докуме
       },
       { status: 400 },
     ),
-    { ok: true, result: { message_id: 78 } },
+    { ok: true, result: { message_id: 78, chat: { type: "private", id: 1 } } },
   );
   const answer = await run(
     { path: writeAttachment("wide.png", "img") },
@@ -395,7 +403,14 @@ void test("отказ sendPhoto - тот же файл уходит докуме
 void test("отказ и фото, и документа - ошибка документа", async (t) => {
   stubFetch(
     t,
-    { ok: false, description: "Bad Request: PHOTO_INVALID_DIMENSIONS" },
+    Response.json(
+      {
+        ok: false,
+        error_code: 400,
+        description: "Bad Request: PHOTO_INVALID_DIMENSIONS",
+      },
+      { status: 400 },
+    ),
     { ok: false, description: "Bad Request: chat not found" },
   );
   const answer = await run(
@@ -514,8 +529,30 @@ void test("pinned helper file and outcome: no notification fallback, even after 
   const { routePrivateTopic } = await import("../agent/lib/private-topics.ts");
   const calls = stubFetch(
     t,
-    { ok: true, result: { message_id: 501 } },
-    { ok: false, description: "message thread not found" },
+    {
+      ok: true,
+      result: {
+        message_id: 501,
+        chat: { type: "private", id: 41 },
+        message_thread_id: 82,
+      },
+    },
+    {
+      ok: true,
+      result: {
+        message_id: 502,
+        chat: { type: "private", id: 41 },
+        is_topic_message: false,
+      },
+    },
+    {
+      ok: true,
+      result: {
+        message_id: 503,
+        chat: { type: "private", id: 41 },
+        message_thread_id: 82,
+      },
+    },
   );
   const origin = (thread: string, message = "199") => ({
     authenticator: "telegram-webhook",
@@ -607,9 +644,25 @@ void test("pinned helper file and outcome: no notification fallback, even after 
     assert.equal(call.form.get("message_thread_id"), "82");
     assert.equal(call.url, `${API}sendDocument`);
   }
+  await s.mutateHelpers((state) => {
+    s.deliveryFor(state, added).attempted = true;
+    return { save: true, value: undefined };
+  });
+  const readAgain = async (sid: string) => {
+    const owner = ctx(origin("82"), sid);
+    const outcome = await helperExecute({ action: "outcome", id }, owner);
+    assert.match(outcome, /"files":\[501,"unconfirmed"\]/u);
+    assert.equal((await run(input, owner)).ok, false);
+    assert.equal((await run(other, owner)).ok, false);
+  };
+  await readAgain("unconfirmed");
   await s.markHelperDelivered(id, added.chat, 1200);
+  await readAgain("delivered");
   assert.equal((await run(input, target)).ok, false);
   assert.equal(calls.length, 2);
+  // New owner request without an outcome read is not a replay.
+  assert.equal((await run(input, ctx(origin("82", "200"), "new"))).ok, true);
+  assert.equal(calls.length, 3);
 });
 
 void test("a fired task's file uses its stored topic, never a different firing or digest", async (t) => {

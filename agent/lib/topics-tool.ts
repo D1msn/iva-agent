@@ -6,6 +6,7 @@ import {
   resolveTelegramBot,
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
+import { privatePostId } from "./private-topics.ts";
 import { dataDir } from "./data-dir.ts";
 import { acquireLock, releaseLock } from "./json-store.ts";
 import {
@@ -446,24 +447,15 @@ async function handoff(r: Receiver, input: TopicInput) {
       await settleNote(address, id, { request, status: "rejected" });
     return response ?? uncertain;
   }
+  const sent = privatePostId(response, address.botId, address.chatId, id);
   const m = response.result;
   if (
+    !sent ||
+    sent <= request ||
     !isRecord(m) ||
-    !positive(m.message_id) ||
-    m.message_id <= request ||
-    !isRecord(m.chat) ||
-    String(m.chat.id) !== address.chatId ||
-    m.chat.type !== "private" ||
-    m.message_thread_id !== id ||
-    m.is_topic_message === false ||
-    (m.text !== undefined && m.text !== text) ||
-    (m.from !== undefined &&
-      (!isRecord(m.from) ||
-        m.from.is_bot !== true ||
-        String(m.from.id) !== address.botId))
+    (m.text !== undefined && m.text !== text)
   )
     return uncertain;
-  const sent = m.message_id;
   if (!(await edit(address, (book) => bind(book, sent, id)))) return uncertain;
   await settleNote(address, id, { request, status: "ready", post: sent, note });
   return { ok: true, status: "sent", topic };

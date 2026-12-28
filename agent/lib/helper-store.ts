@@ -76,6 +76,7 @@ const documentSchema = z
         helperIdSchema,
         z.strictObject({
           createdAt: integer,
+          pendingWake: z.literal(true).optional(),
           attempted: z.literal(true).optional(),
           files: z
             .array(
@@ -444,7 +445,34 @@ function finishRow(
     run: null,
     finishedAt: now,
   });
-  return r.goal === null ? null : settleGoal(s, r, now);
+  const rule = r.goal === null ? null : settleGoal(s, r, now);
+  // Commit the notification intent in the same write as the tellable outcome.
+  // No marker on historical rows: a restart must not replay old outcomes.
+  if (ready(r)) deliveryFor(s, r).pendingWake = true;
+  return rule;
+}
+// This callback only writes to the local durable inbox. Serialize it with
+// close, ordinary replies and competing scans. A crash before save retries
+// the same inbox key/update ID; the inbox deduplicates before promotion.
+export async function admitHelperWake(
+  row: HelperRow,
+  admit: () => Promise<boolean>,
+) {
+  await locked(async (s) => {
+    const live = s.rows.find((r) => r.id === row.id);
+    if (
+      !live ||
+      live.createdAt !== row.createdAt ||
+      !ready(live) ||
+      !sameChat(live.chat, row.chat)
+    )
+      return;
+    const delivery = deliveryOf(s, live);
+    if (!delivery?.pendingWake || delivery.attempted || !(await admit()))
+      return;
+    delete delivery.pendingWake;
+    await save(s);
+  });
 }
 export const finalizeHelper = (
   id: string,

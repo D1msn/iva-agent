@@ -9,7 +9,13 @@ import { injectionWarning } from "./telegram-gate-notice.ts";
 type TurnKey = Record<"sessionId" | "turnId", string>;
 const reads = new Map<
   string,
-  { ids: Set<string>; reply: boolean; chat: s.HelperChat; sessionId: string }
+  {
+    fileIds: Set<string>;
+    ids: Set<string>;
+    reply: boolean;
+    chat: s.HelperChat;
+    sessionId: string;
+  }
 >();
 const turnKey = (key: TurnKey) => JSON.stringify([key.sessionId, key.turnId]);
 // Only the bridge owns this update-ID range. Never extract a job ID from prose.
@@ -20,7 +26,7 @@ export function helperWakeId(raw: unknown) {
     : undefined;
 }
 export function singleOutcome(key: TurnKey) {
-  const ids = reads.get(turnKey(key))?.ids;
+  const ids = reads.get(turnKey(key))?.fileIds;
   return ids ? (ids.size === 1 ? [...ids][0] : null) : undefined;
 }
 export async function allowHelperReply(
@@ -38,9 +44,9 @@ export async function allowHelperReply(
     (entry.chat.receiver && !destination.receiver)
   )
     return false;
-  // Private-topic replies race with idle wakes and ordinary owner turns.
+  if (!entry.ids.size) return true;
+  // Owner turns (including General) race with idle wakes.
   // Reserve before Outbox, independently of the later deliveredAt ACK.
-  if (!destination.threadId || !destination.receiver?.isPrimary) return true;
   return s.mutateHelpers((state) => {
     const rows = state.rows.filter((r) => entry.ids.has(r.id));
     if (
@@ -53,7 +59,11 @@ export async function allowHelperReply(
       )
     )
       return { save: false, value: false };
-    for (const row of rows) s.deliveryFor(state, row).attempted = true;
+    for (const row of rows) {
+      const delivery = s.deliveryFor(state, row);
+      delete delivery.pendingWake;
+      delivery.attempted = true;
+    }
     return { save: true, value: true };
   });
 }
@@ -115,20 +125,18 @@ export async function readHelperOutcome(
     asked_at: new Date(r.createdAt).toISOString(),
     finished_at: new Date(r.finishedAt!).toISOString(),
   });
-  if (
-    r.status === "finished" &&
-    r.deliveredAt === null &&
-    !result.delivery?.attempted
-  ) {
-    const entry = reads.get(turnKey(key)) ?? {
-      ids: new Set<string>(),
-      reply: false,
-      chat,
-      sessionId: key.sessionId,
-    };
-    entry.ids.add(id);
-    reads.set(turnKey(key), entry);
-  }
+  // Every read pins file deduplication, even when the summary was already
+  // attempted. Only outstanding summaries may consume the text reply.
+  const entry = reads.get(turnKey(key)) ?? {
+    fileIds: new Set<string>(),
+    ids: new Set<string>(),
+    reply: false,
+    chat,
+    sessionId: key.sessionId,
+  };
+  entry.fileIds.add(id);
+  if (s.ready(r) && !result.delivery?.attempted) entry.ids.add(id);
+  reads.set(turnKey(key), entry);
   return (
     (content.some((v) => v && hasInboundAttackSignal(v))
       ? injectionWarning() + "\n"

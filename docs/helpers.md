@@ -53,14 +53,17 @@ keeps one place available for an owner helper.
 Closing a delivered row without a Goal removes it immediately. Pending work,
 unreported outcomes and Goal rows stay intact during this removal. Directory cleanup
 failures after saving are logged; the row operation succeeds.
-One system event announces
-completion when the chat is idle. Unreported outcomes appear in the next chat
+A new reportable outcome saves its pending notification in the same transaction.
+When the original chat is idle, the bridge hands it to the durable inbox under a
+stable update ID. Restart and inbox write failures retry admission, not a Telegram
+send. Older outcomes without this marker are not replayed on startup.
+Unreported outcomes appear in the next chat
 instruction; Iva chooses when and how many to tell. Read outcomes are marked
 delivered after a confirmed nonempty answer and completion of the reading turn.
-In the primary bot’s named [private topics](private-topics.md#background-results),
+In [private chats and topics](private-topics.md#background-results),
 a durable pre-send reservation prevents an automatic replay of a result or file
-on lost acknowledgement. The outcome remains readable. Outside that path,
-restart between reading and answering allows a repeated summary. A slot is released by the helper tick after a terminal event, delivered cancellation
+on lost acknowledgement. The outcome remains readable. A slot is released by
+the helper tick after a terminal event, delivered cancellation
 after restart, or the 47-minute hard ceiling. The tick creates the session and
 reads its finite durable snapshot. A lost session id can leave a server tail
 bounded by the configured helper runaway step (320 by default). Recovery after restart can finish an already started action

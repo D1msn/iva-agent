@@ -81,15 +81,15 @@ export async function backgroundFile(ctx: ToolContext) {
   }
   const worker = isHelperTurn(ctx);
   const wake = helperWakeId(current?.message_id);
-  const id = worker
-    ? current?.iva_helper
-    : (wake ??
-      (ctx.session?.turn
-        ? singleOutcome({
-            sessionId: ctx.session.id,
-            turnId: ctx.session.turn.id,
-          })
-        : undefined));
+  const read =
+    !worker && ctx.session?.turn
+      ? singleOutcome({
+          sessionId: ctx.session.id,
+          turnId: ctx.session.turn.id,
+        })
+      : undefined;
+  if (read === null || (wake && read && read !== wake)) return unavailable();
+  const id = worker ? current?.iva_helper : (wake ?? read);
   if (!worker && id === undefined) return;
   if (typeof id !== "string") return unavailable();
   const row = await getHelper(id);
@@ -118,7 +118,9 @@ export async function backgroundFile(ctx: ToolContext) {
             p.attributes?.iva_turn === "helper" &&
             p.attributes.iva_helper === id,
         )
-      : ready(r) && !!parent && sameChat(parent, r.chat);
+      : (wake ? ready(r) : r.status === "finished") &&
+        !!parent &&
+        sameChat(parent, r.chat);
   if (!allowed(row)) return unavailable();
   return {
     chat,
@@ -131,7 +133,7 @@ export async function backgroundFile(ctx: ToolContext) {
         if (
           !live ||
           !allowed(live) ||
-          deliveryOf(s, live)?.attempted ||
+          (wake && deliveryOf(s, live)?.attempted) ||
           !sameChat(live.chat, chat) ||
           live.createdAt !== row.createdAt
         )

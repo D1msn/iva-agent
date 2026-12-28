@@ -121,7 +121,8 @@ function createStubBotApi() {
           ok: true,
           result: {
             message_id: messageId,
-            chat: { id: body.chat_id ?? 42, type: "private" },
+            chat: { id: Number(body.chat_id ?? 42), type: "private" },
+            message_thread_id: body.message_thread_id,
           },
         }),
         { status: 200, headers: { "content-type": "application/json" } },
@@ -605,10 +606,16 @@ void test("send_file and outboxTransport sendWidget use the recipient colleague 
   globalThis.fetch = (input: string | URL | Request) => {
     urls.push(input instanceof Request ? input.url : String(input));
     return Promise.resolve(
-      new Response(JSON.stringify({ ok: true, result: { message_id: 55 } }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+      new Response(
+        JSON.stringify({
+          ok: true,
+          result: { message_id: 55, chat: { id: 42, type: "private" } },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
     );
   };
 

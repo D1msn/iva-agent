@@ -95,7 +95,7 @@ function installBotApiDouble(calls: WiringCall[]): () => void {
     });
     return Response.json({
       ok: true,
-      result: { message_id: 1, chat: { id: 1, type: "private" } },
+      result: { message_id: 1, chat: { id: 77, type: "private" } },
     });
   };
   return () => {
@@ -105,6 +105,10 @@ function installBotApiDouble(calls: WiringCall[]): () => void {
 
 // Двойник хендла eve: помнит вызовы Bot API, отвечает успехом.
 function telegramDouble() {
+  const raw = {
+    ok: true,
+    result: { message_id: 1, chat: { id: 1, type: "private" } },
+  };
   const calls: ApiCall[] = [];
   const tg: Pick<
     TelegramHandle,
@@ -114,14 +118,14 @@ function telegramDouble() {
     messageThreadId: undefined,
     request: async (method, body): Promise<TelegramApiResponse> => {
       calls.push({ kind: "request", method, body });
-      return { ok: true, status: 200, body: {} };
+      return { ok: true, status: 200, body: raw };
     },
     post: async (body) => {
       calls.push({
         kind: "post",
         body: typeof body === "string" ? { text: body } : { ...body },
       });
-      return { id: "1", raw: {} };
+      return { id: "1", raw };
     },
   };
   return { calls, tg };
@@ -414,7 +418,7 @@ function installStrictBotApi(calls: WiringCall[]): () => void {
         )
       : Response.json({
           ok: true,
-          result: { message_id: 1, chat: { id: 1, type: "private" } },
+          result: { message_id: 1, chat: { id: 77, type: "private" } },
         });
   };
   return () => {
@@ -473,6 +477,39 @@ void test("провод: кнопка с data в 75 байт уходит одн
   assert.ok(Buffer.byteLength(data) <= 64, data);
   assert.ok(LONG_DATA.startsWith(data));
   assert.match(markdown, />Закрыть<\/tg-button> — закрою оба\./u);
+});
+
+void test("General and named topic confirmations do not substitute for each other", async () => {
+  const { outboxTransport } = await loadChannel();
+  for (const thread of [undefined, 82]) {
+    for (const text of ["plain", TABLE]) {
+      const { tg, calls } = telegramDouble();
+      const raw = {
+        ok: true,
+        result: {
+          chat: { id: 1, type: "private" },
+          message_id: 7,
+          message_thread_id: thread ? 1 : 82,
+        },
+      };
+      const transport = outboxTransport(
+        {
+          ...tg,
+          messageThreadId: thread,
+          post: async (body) => ({ ...(await tg.post(body)), raw }),
+          request: async (method, body) => ({
+            ...(await tg.request(method, body)),
+            body: raw,
+          }),
+        },
+        "auto",
+      );
+      const result = await sendThroughOutbox(text, transport);
+      assert.equal(result.ok, false);
+      assert.equal(result.fellBack, false);
+      assert.equal(calls.length, 1);
+    }
+  }
 });
 
 void test("lost acknowledgement stops delivery without sending a second rendering", async () => {

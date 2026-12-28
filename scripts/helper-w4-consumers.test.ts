@@ -84,7 +84,10 @@ let sendOk = true;
 const oldFetch = globalThis.fetch;
 globalThis.fetch = async () => {
   if (!sendOk) throw new Error("Telegram unavailable");
-  return Response.json({ ok: true, result: { message_id: 12, date: 2 } });
+  return Response.json({
+    ok: true,
+    result: { message_id: 12, date: 2, chat: { id: 41, type: "private" } },
+  });
 };
 after(async () => {
   globalThis.fetch = oldFetch;
@@ -258,22 +261,26 @@ test("seeded property: only the complete session/turn pair with a nonempty reply
     { seed, numRuns: 30 },
   );
 });
-test("Bridge attempts one ordinary ingress per newly finished id and keeps lost events visible", async () => {
+test("Bridge retries failed writes after restart and admits only one event per newly finished id", async () => {
   await fresh();
   const row = await add();
-  const scan = createHelperOutcomeScan();
-  await scan();
   await finish(row.id);
   const updates: unknown[] = [];
-  await scan(async (update) => {
-    updates.push(update);
+  const failed: unknown[] = [];
+  await createHelperOutcomeScan()(async (update) => {
+    failed.push(update);
     return "write-failed";
   });
-  await scan(async (update) => {
+  const admit = async (update: unknown) => {
     updates.push(update);
-    return "owned";
-  });
+    return "owned" as const;
+  };
+  await Promise.all([
+    createHelperOutcomeScan()(admit),
+    createHelperOutcomeScan()(admit),
+  ]);
   assert.equal(updates.length, 1);
+  assert.deepEqual(failed, updates);
   const u = updates[0] as {
     update_id: number;
     message: { from: { id: number }; date: number; text: string };
@@ -292,6 +299,13 @@ test("Bridge attempts one ordinary ingress per newly finished id and keeps lost 
     ),
     new RegExp(row.id),
   );
+  // An old, never-marked row must stay visible without replay on startup.
+  const legacy = await add();
+  await finish(legacy.id);
+  await s.mutateHelpers((state) => {
+    delete state.deliveries?.[legacy.id];
+    return { save: true, value: undefined };
+  });
   const restarted = createHelperOutcomeScan();
   await restarted(async (update) => {
     updates.push(update);
@@ -329,7 +343,16 @@ for (const mode of ["queue", "steer"] as const)
       sessionId: null,
       turnId: null,
     });
-    await scan();
+    // Crash after the durable inbox write but before clearing pendingWake.
+    const { admitTelegramUpdate } = await import("./poller/inbox.ts");
+    await assert.rejects(
+      scan(async (u, opts) => {
+        assert.equal(await admitTelegramUpdate(u, opts), "owned");
+        throw new Error("lost admission receipt");
+      }),
+      /lost admission receipt/,
+    );
+    await createHelperOutcomeScan()();
     await scan();
     const deliveries: unknown[] = [];
     await promoteReadyInbox({
@@ -523,30 +546,46 @@ test("one private topic result after a rename: no stale wake, sibling, root or f
   await fresh();
   const { routePrivateTopic } = await import("../agent/lib/private-topics.ts");
   const posts: unknown[] = [];
-  let reject = false;
+  let ack: unknown;
   t.mock.method(globalThis, "fetch", (_url: string, init: { body: string }) => {
     const body = JSON.parse(init.body) as Record<string, unknown>;
     if (body.text === "Result") posts.push(body.message_thread_id);
-    if (reject)
+    if (!ack)
       return Promise.resolve(
         Response.json(
           { ok: false, error_code: 403, description: "Forbidden" },
           { status: 403 },
         ),
       );
-    return Promise.resolve(
-      Response.json({
-        ok: true,
-        result: { message_id: 211, message_thread_id: 82 },
-      }),
-    );
+    return Promise.resolve(Response.json(ack));
   });
   const chat = {
     id: "41",
     threadId: "82",
     receiver: { botId: "73002", isPrimary: true },
   };
-  for (reject of [false, true]) {
+  const good = {
+    message_id: 211,
+    message_thread_id: 82,
+    chat: { id: 41, type: "private" },
+    from: { id: 73002, is_bot: true },
+  };
+  const success = { ok: true, result: good };
+  for (ack of [
+    success,
+    null,
+    { ok: true },
+    ...[
+      { message_id: 0 },
+      { message_id: "210" },
+      { message_thread_id: 83 },
+      { message_thread_id: undefined },
+      { is_topic_message: false },
+      { chat: { id: 42, type: "private" } },
+      { from: { id: 73003, is_bot: true } },
+    ].map((patch) => ({ ok: true, result: { ...good, ...patch } })),
+  ]) {
+    const reject = ack !== success;
     const r = await s.addHelper({ task: "test", may: "", chat }, 1000);
     assert.ok(r.ok);
     const scan = createHelperOutcomeScan();

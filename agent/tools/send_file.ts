@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { backgroundFile } from "../lib/helper-file.ts";
 import type { Stats } from "node:fs";
-import { rememberPrivatePost } from "../lib/private-topics.ts";
+import { privatePostId, rememberPrivatePost } from "../lib/private-topics.ts";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, relative, sep } from "node:path";
@@ -14,6 +14,7 @@ import {
 } from "../../packages/secret-redaction/index.ts";
 import {
   allTelegramBotTokens,
+  botIdFromToken,
   liveTelegramEnv,
   resolveTelegramBot,
   validTelegramBotId,
@@ -210,7 +211,6 @@ type Delivery = {
   readonly file: Readable;
   readonly signal: AbortSignal | undefined;
   readonly asDocument: boolean;
-  readonly pinned?: boolean;
 };
 
 // Картинка уходит фото, чтобы Telegram показал её в ленте, остальное - документом.
@@ -285,31 +285,29 @@ async function postToTelegram(
   const json: Promise<unknown> = response.json();
   const body = await (field === "photo" ? json : json.catch(() => null));
   const ok = (body as { ok?: unknown } | null)?.ok;
-  if (delivery.pinned && ok === true) {
-    const receipt = (
-      body as {
-        result?: { chat?: { id?: unknown }; message_thread_id?: unknown };
-      }
-    ).result;
-    if (
-      (receipt?.chat && String(receipt.chat.id) !== chat.id) ||
-      (receipt?.message_thread_id !== undefined &&
-        receipt.message_thread_id !== Number(chat.threadId ?? "1"))
+  if (
+    response.ok &&
+    ok === true &&
+    !chat.id.startsWith("-") &&
+    !privatePostId(
+      body,
+      botIdFromToken(token),
+      chat.id,
+      chat.threadId === null ? null : Number(chat.threadId),
     )
-      throw new Error(
-        "Адрес в подтверждении Telegram не совпадает. Не повторяй.",
-      );
-  }
+  )
+    throw new Error(
+      "Нет подтверждения доставки файла по нужному адресу. Не повторяй.",
+    );
 
   return {
     ok: response.ok && ok === true,
     rejected:
       ok === false &&
-      (!delivery.pinned ||
-        (response.status === 400 &&
-          !/thread|topic|chat not found/iu.test(
-            telegramError(body, response.status),
-          ))),
+      response.status === 400 &&
+      !/thread|topic|chat not found/iu.test(
+        telegramError(body, response.status),
+      ),
     status: response.status,
     body,
   };
@@ -402,7 +400,6 @@ export async function sendFile(
     file,
     signal,
     asDocument,
-    pinned: !!background,
     messageId,
   });
   if (digest && result.ok) {
