@@ -10,6 +10,11 @@ import {
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
 import { telegramCommand } from "../../packages/telegram-bots/address.ts";
+import {
+  hasInboundAttackSignal,
+  sanitizeInbound,
+  scanOutbound,
+} from "./security-gate.ts";
 import { dataDir } from "./data-dir.ts";
 import { acquireLock, releaseLock, saveJsonAtomic } from "./json-store.ts";
 import { TELEGRAM_BUTTON_TAP_FIELD } from "./telegram-parts.ts";
@@ -18,7 +23,13 @@ type Raw = Record<string, unknown>;
 type Bot = Pick<TelegramBotConfig, "isPrimary" | "botId" | "username">;
 type Address = { botId: string; chatId: string };
 type Topic = number | null;
-type Book = { version: 1; topics: number[]; messages: Record<string, Topic> };
+type Label = { name: string; event: number };
+type Book = {
+  version: 1;
+  topics: number[];
+  messages: Record<string, Topic>;
+  labels?: Record<string, Label>;
+};
 const positive = (n: unknown): n is number =>
   isSafeInteger(n) && n > 0 && n < 2 ** 52;
 const named = (n: unknown): n is number => positive(n) && n !== 1;
@@ -62,6 +73,16 @@ async function edit<T>(addr: Address, use: (book: Book) => T): Promise<T> {
       book?.version !== 1 ||
       !Array.isArray(book.topics) ||
       !book.topics.every(named) ||
+      (book.labels !== undefined &&
+        (!isRecord(book.labels) ||
+          !Object.entries(book.labels).every(
+            ([k, v]) =>
+              book.topics.includes(Number(k)) &&
+              isRecord(v) &&
+              positive(v.event) &&
+              typeof v.name === "string" &&
+              v.name.length <= 256,
+          ))) ||
       !isRecord(book.messages) ||
       !Object.entries(book.messages).every(
         ([key, v]) =>
@@ -135,10 +156,67 @@ export async function rememberPrivatePost(
 }
 
 export type TopicChoice = { chatId: string; text: string; callbackId?: string };
+function safeLabel(value: unknown): string | undefined {
+  if (
+    typeof value !== "string" ||
+    value.length > 256 ||
+    !/^[\p{L}\p{N}\p{M}\p{So} ()+_.,—-]+$/u.test(value) ||
+    /\.[^ ]/u.test(value)
+  )
+    return;
+  const filtered = sanitizeInbound(value, 256);
+  if (
+    hasInboundAttackSignal(filtered) ||
+    filtered.text !== value ||
+    scanOutbound(value).findings.length
+  )
+    return;
+  return value.normalize("NFC").trim().replace(/ +/gu, " ") || undefined;
+}
+function listing(
+  addr: Address,
+  bot: Bot,
+  book: Book,
+  query: string | undefined,
+): TopicChoice {
+  const username = bot.username?.replace(/^@/u, "");
+  const link = (id: number) =>
+    username && /^[a-zA-Z0-9_]{5,32}$/u.test(username)
+      ? ` https://t.me/${username}/${id}`
+      : "";
+  const filter = query
+    ?.normalize("NFC")
+    .toLowerCase()
+    .trim()
+    .replace(/ +/gu, " ");
+  const lines: string[] = [];
+  for (const id of book.topics) {
+    const name = safeLabel(book.labels?.[id]?.name);
+    if (filter && filter !== String(id) && filter !== name?.toLowerCase())
+      continue;
+    lines.push(`${name ?? "Без названия"} (${id})${link(id)}`);
+  }
+  const ask = query === undefined;
+  const title = ask
+    ? "В какой теме продолжить? Откройте нужную тему и повторите сообщение там. Для общего чата ответьте на это сообщение."
+    : filter && lines.length > 1
+      ? "Совпадений несколько. Какую тему открыть?"
+      : lines.length
+        ? "Известные темы:"
+        : "Такая тема пока не известна. Откройте её и напишите там.";
+  return {
+    chatId: addr.chatId,
+    text: [
+      title,
+      ...lines.slice(0, 8),
+      ...(lines.length > 8 ? ["Для поиска: /topics название или номер."] : []),
+    ].join("\n"),
+  };
+}
 function choice(
   addr: Address,
   bot: Bot,
-  topics: number[],
+  book: Book,
   callback: Raw | null,
 ): TopicChoice {
   if (callback)
@@ -147,18 +225,7 @@ function choice(
       callbackId: String(callback.id),
       text: "В какой теме продолжить? Откройте её и напишите там.",
     };
-  const username = bot.username?.replace(/^@/u, "");
-  const links =
-    username && /^[a-zA-Z0-9_]{5,32}$/u.test(username)
-      ? topics.slice(0, 8).map((id) => `https://t.me/${username}/${id}`)
-      : [];
-  return {
-    chatId: addr.chatId,
-    text: [
-      "В какой теме продолжить? Откройте нужную тему и повторите сообщение там. Для общего чата ответьте на это сообщение.",
-      ...links,
-    ].join("\n"),
-  };
+  return listing(addr, bot, book, undefined);
 }
 function hasForeignOrigin(raw: Raw) {
   return [
@@ -275,6 +342,48 @@ export async function routePrivateTopic(
     isRecord(msg.forum_topic_created) || isRecord(msg.forum_topic_edited);
   try {
     return await edit(addr, (book) => {
+      // Service messages normally fail the content check. Record only the
+      // owner's authenticated metadata before that check, never use a name
+      // as authority and never promote service text to a model instruction.
+      if (
+        !cb &&
+        !hasForeignOrigin(msg) &&
+        !reply &&
+        service &&
+        msg.text === undefined &&
+        msg.caption === undefined
+      ) {
+        const created = isRecord(msg.forum_topic_created);
+        const data = created ? msg.forum_topic_created : msg.forum_topic_edited;
+        const topic = wire ?? (created ? id : undefined);
+        if (named(topic) && isRecord(data) && (!created || topic === id)) {
+          bind(book, id, topic);
+          const prev = book.labels?.[topic];
+          if (
+            data.name !== undefined &&
+            (!prev || (!created && prev.event < id))
+          ) {
+            book.labels ??= {};
+            book.labels[topic] = {
+              event: id,
+              name: safeLabel(data.name) ?? "",
+            };
+          }
+        }
+        return;
+      }
+      if (
+        !cb &&
+        !hasForeignOrigin(msg) &&
+        !reply &&
+        typeof msg.text === "string"
+      ) {
+        const command = /^\/topics(?: +([^\r\n]{1,256}))? *$/u.exec(msg.text);
+        if (command) {
+          if (explicit) bind(book, id, wire);
+          return listing(addr, bot, book, command[1] ?? "");
+        }
+      }
       const active =
         env.TELEGRAM_PRIVATE_TOPICS === "on" ||
         book.topics.length > 0 ||
@@ -282,7 +391,7 @@ export async function routePrivateTopic(
         reply?.is_topic_message === true ||
         msg.is_topic_message === true ||
         wire !== undefined;
-      const ask = () => choice(addr, bot, book.topics, cb);
+      const ask = () => choice(addr, bot, book, cb);
       if (wire !== undefined && !positive(wire)) return ask();
       let target: Topic | undefined;
       if (cb && hasForeignOrigin(msg)) return ask();
@@ -320,11 +429,12 @@ export async function routePrivateTopic(
     });
   } catch {
     console.warn("[telegram] private topic index unavailable");
-    if (explicit) return;
+    if (service) throw new Error("topic metadata not durable");
+    if (explicit && !cb) return;
     if (general && !reply && !cb) {
       Reflect.deleteProperty(msg, "message_thread_id");
       return;
     }
-    return choice(addr, bot, [], cb);
+    return choice(addr, bot, { version: 1, topics: [], messages: {} }, cb);
   }
 }

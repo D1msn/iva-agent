@@ -280,3 +280,45 @@ void test("webhook: no routing from unverified or colleague payloads, and no reb
     );
   }
 });
+
+void test("owner catalogue observes create/edit, ignores duplicate and stale changes and never guesses a duplicate name", async () => {
+  const p = { ...bot, botId: "74" };
+  const observe = (topic: number, id: number, name: string) =>
+    routePrivateTopic(
+      incoming({
+        text: undefined,
+        message_id: id,
+        message_thread_id: topic,
+        [id === topic ? "forum_topic_created" : "forum_topic_edited"]: { name },
+      }),
+      p,
+      env,
+    );
+  assert.equal(await observe(51, 51, "A"), undefined);
+  await observe(51, 72, "Sample Meadow");
+  await observe(51, 71, "old");
+  await observe(51, 51, "A");
+  await observe(53, 53, "Sample Meadow");
+  await observe(54, 54, "https://unsafe.invalid");
+  const resolve = (q: string) =>
+    routePrivateTopic(incoming({ text: `/topics ${q}` }), p, env);
+  const listed = await resolve("sample   meadow");
+  assert.match(listed!.text, /несколько/u);
+  assert.match(listed!.text, /sample_bot\/51/u);
+  assert.match(listed!.text, /sample_bot\/53/u);
+  assert.doesNotMatch((await resolve(""))!.text, /old|unsafe/u);
+  assert.doesNotMatch((await resolve("53"))!.text, /\/51/u);
+  assert.doesNotMatch((await resolve("sample"))!.text, /t\.me/u);
+  const other = await routePrivateTopic(
+    incoming({ text: "/topics" }),
+    { ...p, botId: "73" },
+    env,
+  );
+  assert.doesNotMatch(other!.text, /Sample Meadow/u);
+  const spoof = await routePrivateTopic(
+    incoming({ text: "/topics", forward_origin: {}, message_thread_id: 54 }),
+    p,
+    env,
+  );
+  assert.equal(spoof, undefined);
+});
