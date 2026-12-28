@@ -28,12 +28,24 @@ import {
   type Book,
   type Reservation,
 } from "./private-topic-book.ts";
-import { requestKey, topicInput, type TopicInput } from "./topic-request.ts";
+import type { ToolContext } from "eve/tools";
+import { scanOutbound } from "./security-gate.ts";
+import {
+  sourceKey,
+  topicPreview,
+  topicInput,
+  type TopicInput,
+} from "./topic-request.ts";
 
+type TopicTurn = TurnContextLike &
+  Pick<ToolContext, "channel" | "approval" | "requestApproval"> & {
+    abortSignal?: AbortSignal;
+  };
 type Receiver = {
   bot: TelegramBotConfig;
   address: Address;
   message: number;
+  source: string;
   fetchImpl: typeof fetch;
 };
 const denied = {
@@ -60,13 +72,15 @@ const conflict = {
 
 function receiver(
   input: TopicInput,
-  ctx: TurnContextLike,
+  ctx: TopicTurn,
   env: NodeJS.ProcessEnv,
   fetchImpl: typeof fetch,
 ): Receiver | undefined {
   const origin = ownerChatOriginOf(ctx);
   const auth = ctx?.session?.auth;
   if (
+    ctx.channel?.kind !== "channel:telegram" ||
+    ctx.abortSignal?.aborted ||
     !origin ||
     !auth ||
     origin.turnId === "unknown-turn" ||
@@ -89,13 +103,20 @@ function receiver(
         String(Number(thread)) !== thread))
   )
     return;
-  const expected = requestKey(
-    input,
-    address.botId,
-    address.chatId,
-    msg,
-    thread,
-  );
+  const approval = ctx.approval;
+  const message = approval ? approval.source.split(":")[2] : msg;
+  if (!positive(Number(message)) || String(Number(message)) !== message) return;
+  const source = sourceKey(address.botId, address.chatId, message, thread);
+  if (
+    approval &&
+    (approval.tool !== "topics" ||
+      approval.source !== source ||
+      approval.args !== JSON.stringify(input) ||
+      !a?.iva_topic_tap ||
+      input.action === "list" ||
+      input.action === "icons")
+  )
+    return;
   for (const p of [auth.initiator, auth.current]) {
     const attrs = p?.attributes;
     if (
@@ -107,11 +128,14 @@ function receiver(
       attrs.peer_bot_id !== undefined ||
       attrs.message_id !== msg ||
       attrs.message_thread_id !== thread ||
-      attrs.iva_topic_request !== expected
+      (approval
+        ? attrs.iva_topic_tap !== a?.iva_topic_tap ||
+          attrs.iva_topic_bot !== address.botId
+        : attrs.iva_topic_source !== source)
     )
       return;
   }
-  return { bot, address, message: Number(msg), fetchImpl };
+  return { bot, address, message: Number(message), source, fetchImpl };
 }
 
 // No custom base URL, proxy, redirects, automatic retry or raw error text.
@@ -394,7 +418,7 @@ async function mutate(r: Receiver, input: TopicInput) {
 }
 export async function topicsExecute(
   raw: unknown,
-  ctx: TurnContextLike,
+  ctx: TopicTurn,
   deps: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch } = {},
 ) {
   const parsed = topicInput.safeParse(raw);
@@ -415,6 +439,19 @@ export async function topicsExecute(
         ...page(book, bot, input.query ?? "", !!input.archive, input.page ?? 1),
       }));
     if (input.action === "icons") return await icons(r);
+    if (!ctx.approval) {
+      if (!ctx.requestApproval) return denied;
+      const prompt = topicPreview(input);
+      if (!prompt || prompt.length > 3900 || !scanOutbound(prompt).clean)
+        return {
+          ok: false,
+          error:
+            "Нельзя показать изменения целиком. Попроси меньшую группу или более короткие безопасные названия.",
+        };
+      // Core parks this turn. No form of tool input can approve its own proposal.
+      await ctx.requestApproval(r.source, prompt);
+      return denied;
+    }
     // Serialize management per bot/owner across workers. The hot routing lock
     // is separate, so delivery and event ingestion continue during HTTP calls.
     const dir = join(dataDir(), "private-topics");
@@ -422,7 +459,7 @@ export async function topicsExecute(
     const lock = join(dir, `${address.botId}-${address.chatId}.manage.lock`);
     const held = await acquireLock(lock);
     try {
-      if (!ownerChatOriginOf(ctx)) return denied;
+      if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
       return await mutate(r, input);
     } finally {
       releaseLock(lock, held);

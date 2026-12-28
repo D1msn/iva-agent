@@ -6,7 +6,7 @@
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
 import { ownerChat } from "../../packages/notification-chat/index.ts";
-import { topicRequest } from "./topic-request.ts";
+import { topicSource } from "./topic-request.ts";
 import { freeTopicFor } from "../../packages/telegram-bots/free-topics.ts";
 import {
   canUseBotReply,
@@ -1065,10 +1065,11 @@ export async function runTelegramInbound(
       !isGroupChat &&
       message.chat.id === ownerChat() &&
       process.env.TELEGRAM_PRIVATE_TOPICS !== "off" &&
+      !replyContext &&
       raw.text === message.text
     ) {
-      const key = topicRequest(raw, selfBotId);
-      if (key) principal.attributes.iva_topic_request = key;
+      const key = topicSource(raw, selfBotId);
+      if (key) principal.attributes.iva_topic_source = key;
     }
 
     await startTypingIfAddressed();

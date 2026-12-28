@@ -274,19 +274,10 @@ export async function preparePeerBotWebhookRequest(
             : {
                 chat_id: pick.chatId,
                 text: pick.text,
-                ...(pick.thread === undefined
-                  ? {}
-                  : { message_thread_id: pick.thread }),
               },
         });
         if (!pick.callbackId && response.ok)
-          await rememberPrivatePost(
-            bot,
-            pick.chatId,
-            pick.thread ?? null,
-            response.body,
-            env,
-          );
+          await rememberPrivatePost(bot, pick.chatId, null, response.body, env);
       } catch {
         console.warn("[telegram] private clarification unavailable");
       }

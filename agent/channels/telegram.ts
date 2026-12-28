@@ -1,4 +1,7 @@
-import { rememberPrivatePost } from "../lib/private-topics.ts";
+import {
+  hasForeignOrigin,
+  rememberPrivatePost,
+} from "../lib/private-topics.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { allowedTelegramUsers } from "../lib/telegram-allowlist.ts";
 import { readTelegramMessageText } from "../lib/telegram-rich-message.ts";
@@ -797,11 +800,31 @@ export function createTelegramChannel(
     },
     resolveCallbackAuth: (_ctx, query) => {
       if (!query.message) return null;
-      const colleagueId = colleagueBotIdOf(activeTelegramBot(getEnv()));
-      return buildAuth(
+      const bot = activeTelegramBot(getEnv());
+      const auth = buildAuth(
         { ...query.message, from: query.from },
-        colleagueId ?? undefined,
+        colleagueBotIdOf(bot) ?? undefined,
       );
+      if (
+        auth &&
+        bot?.isPrimary &&
+        bot.botId &&
+        query.message.from?.isBot &&
+        query.message.from.id === bot.botId &&
+        query.data &&
+        isRecord(query.raw.from) &&
+        query.raw.from.is_bot === false &&
+        isRecord(query.raw.message) &&
+        !hasForeignOrigin(query.raw.message) &&
+        !query.raw.message.quote &&
+        query.message.chat.type === "private" &&
+        query.from.id === query.message.chat.id &&
+        !query.from.isBot
+      ) {
+        auth.attributes.iva_topic_tap = query.data;
+        auth.attributes.iva_topic_bot = bot.botId;
+      }
+      return auth;
     },
     // Unknown callbacks receive a quiet acknowledgement.
     onCallbackQuery: async (ctx, query) => {

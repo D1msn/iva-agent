@@ -106,7 +106,10 @@ export interface TurnBrokerGrant {
   readonly skills: ReadonlyMap<string, SkillDefinition>;
   readonly emit: (event: MessageStreamEvent) => void;
   readonly onProgress?: (progress: BrokerProgressEvent) => void;
+  readonly singleMessage?: boolean;
+  readonly approval?: ToolContext["approval"];
   readonly onAskQuestion?: (input: {
+    readonly approval?: ToolContext["approval"];
     readonly prompt: string;
     readonly options?: readonly { readonly id: string; readonly label: string }[];
     readonly input: Record<string, unknown>;
@@ -474,7 +477,7 @@ export class ToolBroker {
       if (nativeSkip.has(name) || !fitsNameLimit(name)) continue;
       specs.push({
         name,
-        description: compact
+        description: compact && name !== "topics"
           ? (COMPACT_DESCRIPTIONS[name] ?? (tool.description ?? "").slice(0, 180))
           : (tool.description ?? ""),
         inputSchema: extractJsonSchema(tool.inputSchema, compact),
@@ -985,6 +988,8 @@ export class ToolBroker {
     const tool = this.tools.get(toolName);
     if (!tool) throw new Error(`Unknown tool: ${toolName}`);
     const validated = await validateToolInput(tool.inputSchema, rawArgs);
+    if (toolName === "topics" && !grant.singleMessage && !grant.approval)
+      return { ok: false, error: "Нужна отдельная просьба владельца, не связка сообщений или продолжение." };
     const ctx: ToolContext = {
       abortSignal: grant.abortController.signal,
       callId,
@@ -994,6 +999,16 @@ export class ToolBroker {
         auth: grant.auth ?? { initiator: null, current: null },
       },
       channel: { kind: grant.channelKind },
+      ...(grant.approval?.tool === toolName ? { approval: grant.approval } : {}),
+      ...(toolName === "topics" && grant.singleMessage && grant.onAskQuestion ? {
+        requestApproval: (source: string, prompt: string) => {
+          const options = [{ id: "apply", label: "Подтвердить" }, { id: "cancel", label: "Отмена" }];
+          return grant.onAskQuestion!({
+            prompt, options, callId: randomUUID(), input: { prompt, options },
+            approval: { tool: toolName, source, args: JSON.stringify(validated) },
+          });
+        },
+      } : {}),
     };
     const invoke = () => {
       grant.checkFence?.();

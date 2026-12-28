@@ -241,12 +241,12 @@ async function askPrivateTopic(pick: TopicChoice) {
     });
     return;
   }
-  const result = await reply(pick.chatId, pick.text, { thread: pick.thread });
+  const result = await reply(pick.chatId, pick.text);
   if (!result) throw new Error("topic clarification failed");
   await rememberPrivatePost(
     BOTS.find((b) => b.isPrimary) ?? null,
     pick.chatId,
-    pick.thread ?? null,
+    null,
     { ok: true, result },
   );
 }

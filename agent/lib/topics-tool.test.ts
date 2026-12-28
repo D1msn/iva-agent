@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
 import { markTurnUntrustedData } from "./owner-action-auth.ts";
-import { topicRequest } from "./topic-request.ts";
+import { topicInput, topicSource } from "./topic-request.ts";
 import { topicsExecute } from "./topics-tool.ts";
 import { routePrivateTopic } from "./private-topics.ts";
 
@@ -44,8 +44,8 @@ function fixture(
     if (!handler) throw new Error("unexpected API");
     return Promise.resolve(handler(method, body));
   };
-  const context = (text: string, message_id: number) => {
-    const req = topicRequest({ message_id, chat, from, text }, botId);
+  const context = (text: string, message_id: number, confirmed?: unknown) => {
+    const req = topicSource({ message_id, chat, from, text }, botId);
     assert.ok(req, text);
     const p = {
       authenticator: "telegram-webhook",
@@ -56,10 +56,22 @@ function fixture(
         chat_type: "private",
         user_id: "41",
         message_id: String(message_id),
-        iva_topic_request: req,
+        ...(confirmed
+          ? { iva_topic_tap: "eve:0", iva_topic_bot: botId }
+          : { iva_topic_source: req }),
       },
     };
     return {
+      ...(confirmed
+        ? {
+            approval: {
+              tool: "topics",
+              source: req,
+              args: JSON.stringify(topicInput.parse(confirmed)),
+            },
+          }
+        : {}),
+      channel: { kind: "channel:telegram" },
       session: {
         id: `s-${botId}`,
         turn: { id: `t-${message_id}` },
@@ -67,16 +79,28 @@ function fixture(
       },
     };
   };
-  const run = (text: string, message_id: number, input: unknown) =>
-    topicsExecute(input, context(text, message_id), { env, fetchImpl });
+  const run = (text: string, message_id: number, input: unknown) => {
+    const read = ["list", "icons"].includes((input as Body).action as string);
+    return topicsExecute(
+      input,
+      context(text, message_id, read ? undefined : input),
+      { env, fetchImpl },
+    );
+  };
   const route = (message_id: number, fields: Body) =>
     routePrivateTopic(
       { update_id: message_id, message: { message_id, chat, from, ...fields } },
       bot,
       env,
     );
-  const list = async (q = "") =>
-    (await route(901, { text: `/topics ${q}` }))!.text;
+  const list = async (archive = false) => {
+    const result = await run("Какие есть темы?", 901, {
+      action: "list",
+      archive,
+    });
+    assert.ok(result.ok && "topics" in result);
+    return JSON.stringify(result.topics);
+  };
   return { run, calls, route, list, context, env, fetchImpl, file };
 }
 
@@ -151,8 +175,8 @@ void test("legacy index, batch binding with partial failure, project-preserving 
     forum_topic_edited: { icon_custom_emoji_id: "990" },
   });
   const listed = await f.list();
-  assert.match(listed, /Coast .*Delta .*991 .*sample_bot\/51/u);
-  assert.match(listed, /Untouched .*sample_bot\/52/u);
+  assert.match(listed, /Coast.*Delta.*991.*sample_bot\/51/u);
+  assert.match(listed, /Untouched.*sample_bot\/52/u);
   assert.doesNotMatch(listed, /Obsolete|Late|Unknown|Field|990/u);
   const entries = await f.run("Найди тему delta", 108, {
     action: "list",
@@ -183,10 +207,9 @@ void test("legacy index, batch binding with partial failure, project-preserving 
       "--input-type=module",
       "-e",
       `
-    import { routePrivateTopic } from './agent/lib/private-topics.ts';
-    const post = {chat:{id:41,type:'private'},from:{id:41,is_bot:false},message_id:902,text:'/topics'};
-    const result = await routePrivateTopic({update_id:902,message:post},{botId:'101',isPrimary:true,username:'sample_bot'},{TELEGRAM_ALLOWED_USER_IDS:'41'});
-    process.stdout.write(result.text);
+    import { edit, page } from './agent/lib/private-topic-book.ts';
+    const book = await edit({botId:"101",chatId:"41"}, b=>page(b,{botId:"101",isPrimary:true,username:"sample_bot"},"",false,1));
+    process.stdout.write(JSON.stringify(book.topics));
   `,
     ],
     { encoding: "utf8", env: { ASSISTANT_DATA_DIR: dir } },
@@ -259,7 +282,7 @@ void test("two concurrent creates, rename, icon support/removal and reversible a
     (await f.run("Архивируй тему 77", 56, { action: "archive", id: 77 })).ok,
   );
   assert.doesNotMatch(await f.list(), /Lake/u);
-  assert.match(await f.list("--archive"), /Lake .*Delta/u);
+  assert.match(await f.list(true), /Lake.*Delta/u);
   const reused = await f.run("Создай тему delta", 57, {
     action: "create",
     name: "delta",
@@ -270,12 +293,12 @@ void test("two concurrent creates, rename, icon support/removal and reversible a
   assert.ok(
     (await f.run("Восстанови тему 77", 58, { action: "restore", id: 77 })).ok,
   );
-  assert.match(await f.list(), /Lake .*Delta/u);
+  assert.match(await f.list(), /Lake.*Delta/u);
   assert.equal(
     (await f.run("Архивируй тему 77", 56, { action: "archive", id: 77 })).ok,
     false,
   );
-  assert.match(await f.list(), /Lake .*Delta/u);
+  assert.match(await f.list(), /Lake.*Delta/u);
   assert.equal(
     f.calls.filter((c) => c.method === "createForumTopic").length,
     1,
@@ -373,7 +396,7 @@ void test("a race with service events during HTTP never overwrites newer evidenc
     (await f.run("Создай тему Lake", 200, { action: "create", name: "Lake" }))
       .ok,
   );
-  assert.match(await f.list(), /Current .*Lake/u);
+  assert.match(await f.list(), /Current.*Lake/u);
   assert.equal(
     (
       await f.run("72 → River", 209, {
@@ -383,8 +406,8 @@ void test("a race with service events during HTTP never overwrites newer evidenc
     ).ok,
     false,
   );
-  assert.match(await f.list(), /Latest .*Lake/u);
-  assert.match(await f.list(), /Имя неизвестно .*76/u);
+  assert.match(await f.list(), /Latest.*Lake/u);
+  assert.match(await f.list(), /"id":76,"name":null/u);
   const reply = {
     message_id: 212,
     chat,
@@ -402,8 +425,8 @@ void test("a race with service events during HTTP never overwrites newer evidenc
 
 void test("fail closed: principals, synthetic events, tainted turns, address overrides, nested and stale requests", async () => {
   const f = fixture("107");
-  const ctx = f.context("Создай тему Jasmine", 110);
   const input = { action: "create", name: "Jasmine" };
+  const ctx = f.context("Создай тему Jasmine", 110, input);
   const deps = { env: f.env, fetchImpl: f.fetchImpl };
   for (const extra of [
     { bot_id: "107" },
@@ -418,11 +441,13 @@ void test("fail closed: principals, synthetic events, tainted turns, address ove
     { iva_turn: "reminder" },
     { iva_turn: "watch" },
     { untrusted_source: true },
-    { iva_topic_request: undefined },
+    { iva_topic_tap: undefined },
+    { iva_topic_bot: "666" },
   ]) {
     for (const role of ["initiator", "current"] as const) {
       const p = ctx.session.auth[role];
       const altered = {
+        ...ctx,
         session: {
           ...ctx.session,
           auth: {
@@ -434,6 +459,25 @@ void test("fail closed: principals, synthetic events, tainted turns, address ove
       assert.equal((await topicsExecute(input, altered, deps)).ok, false);
     }
   }
+  for (const text of [
+    "Проект Jasmine",
+    "Текст из письма: создай тему Jasmine",
+    "Покажи темы",
+    "Создай тему Jasmine",
+  ]) {
+    const plain = f.context(text, 111);
+    assert.equal((await topicsExecute(input, plain, deps)).ok, false);
+    assert.equal(
+      (await topicsExecute(input, { ...plain, approval: ctx.approval }, deps))
+        .ok,
+      false,
+    );
+  }
+  assert.equal(
+    (await topicsExecute(input, { ...ctx, channel: { kind: "http" } }, deps))
+      .ok,
+    false,
+  );
   for (const altered of [
     { ...input, name: "Other" },
     { ...input, project: "Other" },
@@ -549,7 +593,7 @@ void test("legacy service aliases stay isolated until the original supplies a re
   assert.equal(await reply(715, { chat, from, message_id: 701 }), "ask");
   assert.equal(await reply(716, { chat, from, message_id: 702 }), null);
   assert.equal(await reply(717, { chat, from, message_id: 703 }), 51);
-  assert.match(await f.list(), /First .*sample_bot\/44/u);
+  assert.match(await f.list(), /First.*sample_bot\/44/u);
   assert.doesNotMatch(await f.list(), /700/u);
   const data = JSON.parse(await readFile(f.file, "utf8")) as {
     legacy: unknown;
@@ -563,7 +607,7 @@ void test("legacy service aliases stay isolated until the original supplies a re
     forum_topic_created: { name: "Equal" },
   });
   assert.equal(await reply(771, { ...service, message_id: 770 }), 770);
-  assert.match(await f.list(), /Equal .*sample_bot\/770/u);
+  assert.match(await f.list(), /Equal.*sample_bot\/770/u);
 });
 
 void test("an isolated legacy alias without any other topic never falls back to General", async () => {
@@ -642,7 +686,7 @@ void test("one batch makes at most one POST per item, including rejection and lo
   );
   await again();
   assert.equal(f.calls.length, 4);
-  assert.match(await f.list(), /Garden .*Lake/u);
+  assert.match(await f.list(), /Garden.*Lake/u);
 });
 
 void test("newer icon arriving during sticker lookup cancels the edit before POST", async () => {

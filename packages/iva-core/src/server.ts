@@ -55,7 +55,7 @@ import { createMcpConnectionClient } from "./mcp-client.ts";
 import { SessionManager, type PendingInputRequest, type StoredSessionRecord } from "./sessions.ts";
 import { ToolBroker } from "./tool-broker.ts";
 import { TelegramTopics, topicKey, topicRule, topicBudget, guardTopicModel, quotedPost, type PublicPost } from "./telegram-topic.ts";
-import { resolveTelegramInputResponses, telegramContinuationToken, telegramPeerAssignment } from "./telegram.ts";
+import { resolveTelegramInputResponses, telegramContinuationToken, telegramPeerAssignment, TELEGRAM_CALLBACK_RESPONSE_PREFIX } from "./telegram.ts";
 import { defaultTurnStepPolicy, legacyTurnStepPolicy, sanitizeTurnStepPolicy } from "./step-ceiling.ts";
 import {
   applyPendingBackgroundCheckpoint,
@@ -787,6 +787,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         stepIndex: call.stepIndex,
         callId: call.callId,
         toolName: "ask_question",
+        ...(call.approval ? { approval: call.approval } : {}),
         prompt: call.prompt,
         ...(call.options !== undefined ? { options: call.options } : {}),
         input: call.input,
@@ -816,6 +817,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     );
     return {
       status: "answered",
+      ...(pending.approval && response?.optionId === "apply"
+        ? { confirmedTool: pending.approval.tool, arguments: pending.approval.args } : {}),
       requestId: pending.requestId,
       ...(response?.optionId !== undefined
         ? { optionId: response.optionId }
@@ -1068,6 +1071,26 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       record.auth = snap.auth;
     };
     let snap = captureInputState();
+    // A callback slot can be reused. Require a tap on this exact preview,
+    // before resolving (and consuming) its slot. Ordinary text cannot approve.
+    const proposal = record.pendingInputs?.find(p => p.approval && !p.response);
+    if (proposal) {
+      const tap = normalizeSessionAuth(auth)?.current?.attributes;
+      const state = record.channelState as {
+        hitlCallbacks?: Record<string, InputResponse>;
+        questionPreviews?: Record<string, { messageId?: string | number }>;
+      };
+      for (const r of inputResponses) {
+        if (!r.requestId.startsWith(TELEGRAM_CALLBACK_RESPONSE_PREFIX)) {
+          if (r.optionId !== undefined) return false;
+          continue;
+        }
+        const data = r.requestId.slice(TELEGRAM_CALLBACK_RESPONSE_PREFIX.length);
+        const post = state.questionPreviews?.[proposal.requestId]?.messageId;
+        if (!post || tap?.message_id !== String(post) || tap.iva_topic_tap !== data ||
+            state.hitlCallbacks?.[data]?.requestId !== proposal.requestId) return false;
+      }
+    }
     const responses = resolveRecordInputResponses(record, inputResponses);
     let accepted = false;
     for (const response of responses) {
@@ -1370,7 +1393,12 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       if (key) instructionParts.push(topicRule);
       const systemPrompt = instructionParts.join("\n\n");
 
+      const approved = first.inputBatchId && requests.length === 1 && continuation
+        ? record.pendingInputs?.find(p => p.batchId === first.inputBatchId && p.response?.optionId === "apply")?.approval
+        : undefined;
       const grant = broker.issueGrant({
+        singleMessage: requests.length === 1 && !continuation && !!first.opts.auth,
+        approval: approved,
         ...(publicKey(record) ? { checkFence: check } : {}),
         sessionId: record.id,
         turnId,
@@ -1379,10 +1407,12 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         abortController,
         skills,
         emit,
-        onAskQuestion: async ({ prompt, options, input, callId }) => {
+        onAskQuestion: async ({ prompt, options, input, callId, approval }) => {
+          abortController.signal.throwIfAborted();
           registerPendingInputCalls(record, turnId, [
             {
               requestId: `q_${callId}`,
+              ...(approval ? { approval } : {}),
               callId,
               toolName: "ask_question",
               prompt,

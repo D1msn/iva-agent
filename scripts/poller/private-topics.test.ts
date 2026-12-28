@@ -1,3 +1,4 @@
+import { edit, page } from "#lib/private-topic-book.ts";
 import { rememberPrivatePost, routePrivateTopic } from "#lib/private-topics.ts";
 import { processTelegramUpdate } from "./main.ts";
 import { admitTelegramUpdate } from "./inbox.ts";
@@ -360,27 +361,24 @@ void test("owner catalogue observes create/edit, ignores duplicate and stale cha
   await observe(51, 51, "A");
   await observe(53, 53, "Sample Meadow");
   await observe(54, 54, "https://unsafe.invalid");
-  const resolve = (q: string) =>
-    routePrivateTopic(incoming({ text: `/topics ${q}` }), p, env);
+  const resolve = (q: string, botId = p.botId) =>
+    edit({ botId, chatId: "41" }, (book) => page(book, p, q, false, 1));
   const listed = await resolve("sample   meadow");
-  assert.match(listed!.text, /несколько/u);
-  assert.match(listed!.text, /sample_bot\/51/u);
-  assert.match(listed!.text, /sample_bot\/53/u);
-  assert.doesNotMatch((await resolve(""))!.text, /old|unsafe/u);
-  assert.doesNotMatch((await resolve("53"))!.text, /\/51/u);
-  assert.doesNotMatch((await resolve("sample"))!.text, /t\.me/u);
-  const other = await routePrivateTopic(
-    incoming({ text: "/topics" }),
-    { ...p, botId: "73" },
-    env,
+  assert.equal(listed.total, 2);
+  assert.deepEqual(
+    listed.topics.map((t) => t.link),
+    ["https://t.me/sample_bot/51", "https://t.me/sample_bot/53"],
   );
-  assert.doesNotMatch(other!.text, /Sample Meadow/u);
-  const spoof = await routePrivateTopic(
-    incoming({ text: "/topics", forward_origin: {}, message_thread_id: 54 }),
-    p,
-    env,
+  assert.doesNotMatch(JSON.stringify(await resolve("")), /old|unsafe/u);
+  assert.deepEqual(
+    (await resolve("53")).topics.map((t) => t.id),
+    [53],
   );
-  assert.equal(spoof, undefined);
+  assert.equal((await resolve("sample")).total, 0);
+  assert.doesNotMatch(
+    JSON.stringify(await resolve("", "73")),
+    /Sample Meadow/u,
+  );
 });
 
 void test("All: Reply to a confirmed General post after two different topics keeps all three contexts", async () => {
@@ -499,15 +497,12 @@ void test("private service message ID is only a receipt; owner service never dis
     assert.equal(prepared.topicHandled, true);
   }
   assert.equal(calls, 0);
-  const listing = await routePrivateTopic(
-    incoming({ text: "/topics" }),
-    p,
-    env,
+  const listing = await edit({ botId: p.botId, chatId: "41" }, (book) =>
+    page(book, p, "", false, 1),
   );
-  assert.match(listing!.text, /Next .*sample_bot\/44/u);
-  assert.doesNotMatch(
-    listing!.text,
-    /No address|Foreign|Wrong|Mixed|First|70\d/u,
+  assert.deepEqual(
+    listing.topics.map((t) => [t.name, t.link]),
+    [["Next", "https://t.me/sample_bot/44"]],
   );
   for (const [message_id, message_thread_id, expected] of [
     [700, undefined, 44],
@@ -533,41 +528,22 @@ void test("private service message ID is only a receipt; owner service never dis
   }
 });
 
-void test("/topics response and receipt stay in the originating thread through the direct webhook", async () => {
-  const p = { ...bot, botId: "80" };
-  const sent: unknown[] = [];
+void test("no local command bypasses the agent; the direct webhook preserves the thread", async () => {
   const prepared = await preparePeerBotWebhookRequest(
     request(
       incoming({ message_id: 700, message_thread_id: 91, text: "/topics" }),
     ),
     {
       env,
-      resolvedBot: p,
+      resolvedBot: { ...bot, botId: "80" },
       authenticated: true,
-      fetchImpl: (_url, init) => {
-        assert.ok(typeof init?.body === "string");
-        sent.push(JSON.parse(init.body));
-        return Promise.resolve(
-          Response.json({
-            ok: true,
-            result: { chat, message_id: 701, message_thread_id: 91 },
-          }),
-        );
+      fetchImpl: () => {
+        throw new Error("no direct listing");
       },
     },
   );
-  assert.equal(prepared.topicHandled, true);
-  assert.deepEqual(sent, [
-    {
-      chat_id: "41",
-      message_thread_id: 91,
-      text: "Известные темы:\nИмя неизвестно (ID 91) https://t.me/sample_bot/91",
-    },
-  ]);
-  const u = incoming({
-    message_id: 702,
-    reply_to_message: { chat, from: { ...author, id: 80 }, message_id: 701 },
-  });
-  assert.equal(await routePrivateTopic(u, p, env), undefined);
-  assert.equal(chatKey(u), "41:91");
+  assert.ok(!prepared.topicHandled);
+  const update = parseTelegramUpdate(await prepared.request.json());
+  assert.ok(update?.kind === "message");
+  assert.equal(update.message.messageThreadId, 91);
 });

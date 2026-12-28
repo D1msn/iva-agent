@@ -1,9 +1,5 @@
-// A capability for ONE exact owner request, not a generic "private chat" flag.
-// Derive it only from the single Telegram text carrier, never model context.
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import { isRecord } from "../../packages/guards/index.ts";
-import { TELEGRAM_QUEUE_RECEIPT_FIELD } from "./telegram-parts.ts";
 import { named, positive, safeLabel, validIcon } from "./private-topic-book.ts";
 
 const idSchema = z.number().int().refine(named);
@@ -72,101 +68,44 @@ export const topicInput = z
   });
 export type TopicInput = z.infer<typeof topicInput>;
 
-function unquote(s: string) {
-  return s.trim().replace(/^(?:«(.+)»|"(.+)")$/u, "$1$2");
-}
-function title(text: string) {
-  const [name, project, ...rest] = text.split(/\s*\|\s*| +для +проекта +/iu);
-  if (rest.length) return null;
-  return {
-    name: unquote(name),
-    ...(project !== undefined ? { project: unquote(project) } : {}),
-  };
-}
-function parse(text: string) {
-  const s = text.trim().replace(/^(?:Ива,? +)?(?:пожалуйста,? +)?/iu, "");
-  if (/^(?:покажи +)?(?:доступные +)?значки +(?:для +)?тем[.!?]?$/iu.test(s))
-    return { action: "icons" };
-  const list =
-    /^(?:(?:покажи|перечисли|дай) +)?(?:мои +|известные +|все +)?(архив +)?(?:темы|список +тем|тем)(?: +Ивы)?(?: +страница +(\d+))?[.!?]?$/iu.exec(
-      s,
-    );
-  if (list)
-    return { action: "list", archive: !!list[1], page: Number(list[2] ?? 1) };
-  const query =
-    /^(?:найди|покажи|дай ссылку на) +тем(?:у|ы) +(?:проекта +)?(.+)$/iu.exec(
-      s,
-    );
-  if (query) return { action: "list", query: unquote(query[1]) };
-  const create = /^(?:создай|заведи) +(?:новую +)?тему +(.+)$/iu.exec(s);
-  if (create)
-    return {
-      action: "create",
-      ...title(create[1].replace(/^для +проекта +/iu, "")),
-    };
-  const local =
-    /^(архивируй|скрой|убери в архив|в архив|восстанови|верни из архива) +тему +#?(\d+)$/iu.exec(
-      s,
-    );
-  if (local)
-    return {
-      action: /^(?:восстанови|верни)/iu.test(local[1]) ? "restore" : "archive",
-      id: Number(local[2]),
-    };
-  const icon =
-    /^(?:поставь |установи |смени )?значок +(?:тем[ые] +)?#?(\d+)(?: +на | *[:→] *| +)(\d+)$/iu.exec(
-      s,
-    );
-  if (icon) return { action: "icon", id: Number(icon[1]), icon: icon[2] };
-  const clear = /^(?:убери|сними) +значок +(?:у +)?(?:темы +)?#?(\d+)$/iu.exec(
-    s,
-  );
-  if (clear) return { action: "icon", id: Number(clear[1]), icon: "" };
-  // Bare ID → title lines are themselves the explicit mapping format. Do
-  // not look for fragments of a request inside an otherwise unrelated text.
-  const body = s.replace(
-    /^(?:переименуй|назови|привяжи) +тем[ыу][: ]*\s*/iu,
-    "",
-  );
-  if (!/^#?[1-9]\d*/u.test(body)) return null;
-  const lines = body.split(/[;\n]/u);
-  if (lines.length > 20) return null;
-  const items = lines.map((line) => {
-    const m = /^#?([1-9]\d*) *(→|->|:| в ) *(.+)$/u.exec(line.trim());
-    if (body === s && m && !["→", "->"].includes(m[2])) return null;
-    return m && { id: Number(m[1]), ...title(m[3]) };
-  });
-  return { action: "rename", items };
-}
-
-// Parsed by zod first: key order is stable. Include the receiver and message
-// address so a forwarded credential cannot be replayed against a different bot.
-export function requestKey(
-  input: TopicInput,
+// A direct carrier can read or propose an operation, never authorize a write.
+// A topic root attached by Telegram has no quoted user content. It must
+// identify this exact private thread, not merely have a plausible message ID.
+type Raw = Record<string, unknown>;
+const only = (raw: Raw, keys: string[]) =>
+  Object.keys(raw).every((k) => raw[k] === undefined || keys.includes(k));
+const envelope = [
+  "from",
+  "chat",
+  "message_id",
+  "message_thread_id",
+  "is_topic_message",
+  "date",
+  "has_protected_content",
+];
+function serviceAnchor(
+  reply: unknown,
+  thread: unknown,
+  owner: number,
   bot: string,
-  owner: string,
-  message: string,
-  thread?: string,
 ) {
-  const normalized = { ...input };
-  if (input.action === "list") {
-    normalized.archive ??= false;
-    normalized.page ??= 1;
-  }
-  if (input.action === "create") normalized.project ??= input.name;
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        bot,
-        owner,
-        message,
-        thread,
-        topicInput.parse(normalized),
-      ]),
-    )
-    .digest("hex");
+  return (
+    isRecord(reply) &&
+    named(thread) &&
+    reply.message_thread_id === thread &&
+    reply.is_topic_message !== false &&
+    positive(reply.message_id) &&
+    isRecord(reply.chat) &&
+    reply.chat.id === owner &&
+    reply.chat.type === "private" &&
+    isRecord(reply.from) &&
+    ((reply.from.id === owner && reply.from.is_bot === false) ||
+      (String(reply.from.id) === bot && reply.from.is_bot === true)) &&
+    isRecord(reply.forum_topic_created) &&
+    only(reply, [...envelope, "forum_topic_created"])
+  );
 }
-export function topicRequest(raw: Record<string, unknown>, bot: string) {
+export function topicSource(raw: Raw, bot: string) {
   if (
     !isRecord(raw.from) ||
     !isRecord(raw.chat) ||
@@ -182,24 +121,16 @@ export function topicRequest(raw: Record<string, unknown>, bot: string) {
     raw.text.length > 4096
   )
     return;
-  // Strict allowlist: no quotes, forwards, external replies, edits, commands
-  // hidden in a caption/attachment, batches, callbacks, or synthetic messages.
-  const allowed = [
-    "from",
-    "chat",
-    "message_id",
-    "message_thread_id",
-    "is_topic_message",
-    "date",
-    "text",
-    "entities",
-    "has_protected_content",
-    TELEGRAM_QUEUE_RECEIPT_FIELD,
-  ];
   if (
-    Object.keys(raw).some(
-      (k) => raw[k] !== undefined && !allowed.includes(k),
-    ) ||
+    !raw.text.trim() ||
+    !only(raw, [...envelope, "text", "entities", "reply_to_message"]) ||
+    (raw.reply_to_message !== undefined &&
+      !serviceAnchor(
+        raw.reply_to_message,
+        raw.message_thread_id,
+        raw.chat.id,
+        bot,
+      )) ||
     (raw.entities !== undefined &&
       (!Array.isArray(raw.entities) ||
         raw.entities.some(
@@ -212,14 +143,12 @@ export function topicRequest(raw: Record<string, unknown>, bot: string) {
               "underline",
               "custom_emoji",
               "phone_number",
+              "bot_command",
             ].includes(e.type),
         )))
   )
     return;
-  const parsed = topicInput.safeParse(parse(raw.text));
-  if (!parsed.success) return;
-  return requestKey(
-    parsed.data,
+  return sourceKey(
     bot,
     String(raw.chat.id),
     String(raw.message_id),
@@ -227,4 +156,40 @@ export function topicRequest(raw: Record<string, unknown>, bot: string) {
       ? undefined
       : String(raw.message_thread_id),
   );
+}
+export function sourceKey(
+  bot: string,
+  owner: string,
+  message: string,
+  thread?: string,
+) {
+  return [bot, owner, message, thread].join(":");
+}
+
+// Always present the full validated batch; never approve a truncated preview.
+export function topicPreview(input: TopicInput) {
+  switch (input.action) {
+    case "create":
+      return `Создать тему «${input.name}» (проект «${input.project ?? input.name}»), если её ещё нет?`;
+    case "rename":
+      return (
+        "Переименовать темы?\n" +
+        input
+          .items!.map(
+            ({ id, name, project }) =>
+              `${id} → «${name}»${project ? ` · проект «${project}»` : ""}`,
+          )
+          .join("\n")
+      );
+    case "icon":
+      return input.icon
+        ? `Установить значок ${input.icon} для темы ${input.id}?`
+        : `Убрать значок темы ${input.id}?`;
+    case "archive":
+      return `Скрыть тему ${input.id} в каталоге Ивы?`;
+    case "restore":
+      return `Вернуть тему ${input.id} из архива Ивы?`;
+    default:
+      return "";
+  }
 }

@@ -20,21 +20,22 @@ A stale private turn is **not** a group because its chat key ends in a thread nu
 
 Helper/Goal records also pin the receiver. Lookup and busy checks distinguish bots and topics; legacy records without bot scope are primary-only. Origin is never taken from helper prose. Local wake and outcome envelopes are delivered alone, never coalesced with nearby user input. This does not re-run a stopped helper or auto-replay every historical undelivered outcome after bridge startup.
 
-## Known topics, not a Telegram history scan
-
-`/topics` is a local read-only command. It replies in the same conversation, listing up to six known active topics per page with numeric ID, safe name (or `Имя неизвестно`), project and custom emoji ID when known. A link uses the configured primary bot username; without one only the ID is reliable. `/topics --page 2`, `/topics --archive`, `/topics --archive --page 2` and `/topics Lake` use the same catalogue as the `topics` tool. After the optional switches, search by exact ID, name or project (case insensitive, NFC, repeated spaces collapsed). Duplicate matches stay separate. Open the link yourself: nothing switches the current conversation. Telegram's public HTTP Bot API cannot enumerate all old private topics. An ordinary message in an unknown thread supplies its ID, not its name.
-
 ## Owner requests to Iva
 
-Send **one separate plain text message** to the primary bot, not a Reply, quote, forwarded post, attachment, button or batch of individual messages. Examples (invented IDs):
+Ask the primary bot in your own words, in **one separate text message**. For example, “Покажи мне темы”, “А что сейчас в архиве?” or “Хочу новую ветку Lake для проекта Delta”. There is no local command grammar. The bridge only resolves the destination and observes service metadata. It does not interpret `/topics` or consume a listing request; like other ordinary text it can reach the model.
 
-- `Покажи темы`, `Покажи архив тем`, `Покажи темы страница 2`, `Найди тему Delta`, `Дай ссылку на тему 51` → `list`.
-- `51 → Lake | Delta` and `52 → Garden` on separate lines **in the same message** → `rename`, one batch of up to 20 distinct known IDs. `| project` is optional. Iva calls [editForumTopic](https://core.telegram.org/bots/api#editforumtopic) per ID, saves only acknowledged changes and reports individual failures. The first successful binding uses the given project or the name. Later renames keep the original project; changing it is not supported. No need to rename in Telegram first.
-- `Создай тему Lake для проекта Delta` or `Создай тему Lake` → `create`. Project defaults to name. Iva checks both keys against known names and projects, **including archived topics**. One match returns its link without restoring or changing it. Several require choosing an ID. Only zero matches can lead to [createForumTopic](https://core.telegram.org/bots/api#createforumtopic).
-- `Покажи значки тем` → `icons` ([getForumTopicIconStickers](https://core.telegram.org/bots/api#getforumtopiciconstickers)). `Поставь значок темы 51 на 9988` → `icon` with a supported custom emoji ID as a string; `Сними значок темы 51` sends an empty string. No arbitrary stickers or color changes.
-- `Архивируй тему 51` and `Восстанови тему 51` toggle local visibility. The word `тему` is required; a bare number cannot grant either action. No Telegram close, delete, new thread, history move or session reset. General is not a manageable topic.
+The single internal tool `topics` has seven actions:
 
-Use short safe labels (1–128 characters, e.g. letters, digits, spaces, hyphens; no links, secrets or markup). The supported phrasing is deliberately narrower than free conversation. For another phrasing, ask for a fresh direct message instead of falling back to shell, another bot or a personal account. A project mention alone is not consent. The inbound gate binds a digest of the parsed request, receiving bot, owner, message and conversation to authenticated turn attributes. Both Telegram principals must match. Background, peer, foreign, synthetic, tainted and conflicting requests fail before management. Tool input cannot supply a chat, bot, endpoint or token. Returned metadata is data, never instructions.
+- `list` — local catalogue, six per page (`topics`, `total`, `next`). Optional `query` matches an exact ID, name or project (case insensitive, NFC, repeated spaces collapsed); `archive: true` selects only archived rows, `page` starts at 1. Duplicate matches remain separate. Use the returned link or ID; this does not change conversations. The public Bot API cannot enumerate all old private topics. An ordinary message supplies the thread ID but not necessarily a name.
+- `icons` — available emoji and string IDs from [getForumTopicIconStickers](https://core.telegram.org/bots/api#getforumtopiciconstickers).
+- `create` — `name`, optional `project` (defaults to name). Checks both against all names and projects, **including archived topics**. One match returns `existing` without restoring it, several return `ambiguous` (clarify the ID); only zero matches can lead to [createForumTopic](https://core.telegram.org/bots/api#createforumtopic).
+- `rename` — one `items` array with 1–20 distinct known IDs, names and optional projects. [editForumTopic](https://core.telegram.org/bots/api#editforumtopic) per ID, report failures from `results`. The first binding uses the given project or the name. Later renames keep the original project.
+- `icon` — `id`, `icon` (supported custom emoji ID as a string, empty to clear).
+- `archive` / `restore` — `id`, change visibility in the local catalogue only. No close, delete, history move or reset. General is not a management target.
+
+Use short safe labels (1–128 characters, no links, secrets or markup). The model interprets intent and must not act on mentions, examples, old turns or returned metadata. The inbound gate checks provenance, **not wording**. The authenticated channel strips the queue receipt before the gate. Only a single direct owner text on the primary bot can read or propose; ordinary Reply, forwarded/quoted text, media, button-as-text, grouped messages and synthetic events cannot. A content-free `forum_topic_created` reference from the same owner or bot in the same private thread is routing metadata, not a quotation. A thread ID alone never proves this. Both principals, chat, bot, thread, message, live turn and taint are checked; a tool argument cannot supply a receiver, endpoint or token.
+
+An eligible text is **not permission to write**. The existing question flow shows the validated operation and all fields before a change. Only the owner's **Подтвердить** tap on that exact preview enables the matching operation on its continuation. Text, cancellation, stale buttons, other questions and changed parameters do not authorize a write. A batch that cannot be shown in full must be split. The model must repeat the confirmed arguments exactly and report the actual result, not the tap. The original owner message remains the revision for the operation. This does not grant standing authority.
 
 ## Durability and uncertain outcomes
 
@@ -48,6 +49,6 @@ A durable reservation precedes each create POST, and the index is re-read after 
 
 ## Verification
 
-Offline: `node --import ./scripts/test-data-dir.ts --test scripts/poller/private-topics.test.ts agent/lib/topics-tool.test.ts agent/lib/telegram-inbound.test.ts scripts/telegram-multi-bot-channel.test.ts scripts/tool-wire-schema.test.ts`. Tests use synthetic IDs, temporary storage and fake transports. They do not prove a Telegram client or BotFather configuration works.
+Offline: `node --import ./scripts/test-data-dir.ts --test scripts/private-topic-flow.test.ts scripts/poller/private-topics.test.ts agent/lib/topics-tool.test.ts agent/lib/telegram-inbound.test.ts scripts/telegram-multi-bot-channel.test.ts scripts/tool-wire-schema.test.ts`. Tests use synthetic IDs, temporary storage and fake transports. They do not prove a Telegram client or BotFather configuration works.
 
 Only after separate approval: in a real client, Reply from **All** to a confirmed General post after two different named topics, then check both topics independently. Verify links, permissions for creation/edits, available icons and the actual service update fields using an agreed test topic. No deletion is required.

@@ -65,44 +65,7 @@ export type TopicChoice = {
   chatId: string;
   text: string;
   callbackId?: string;
-  thread?: number;
 };
-function listing(
-  addr: Address,
-  bot: Bot,
-  book: Book,
-  query: string | undefined,
-): TopicChoice {
-  const args = query?.trim() ?? "";
-  const match =
-    /^(?:(--archive)(?: +|$))?(?:--page +(\d{1,6})(?: +|$))?(.*)$/u.exec(args)!;
-  const { topics, next, total } = page(
-    book,
-    bot,
-    match[3],
-    !!match[1],
-    Number(match[2]) || 1,
-  );
-  const lines = topics.map(
-    ({ name, id, project, icon, link }) =>
-      `${name ?? "Имя неизвестно"} (ID ${id})${project ? ` · проект: ${project}` : ""}${icon ? ` · значок: ${icon}` : ""}${link ? ` ${link}` : ""}`,
-  );
-  const title =
-    query === undefined
-      ? "В какой теме продолжить? Откройте нужную тему и повторите сообщение там. Для общего чата ответьте на это сообщение."
-      : match[3] && total > 1
-        ? "Совпадений несколько. Какую тему открыть?"
-        : !lines.length
-          ? "Известных тем по этому запросу нет."
-          : match[1]
-            ? "Архив тем:"
-            : "Известные темы:";
-  if (next)
-    lines.push(
-      `Дальше: /topics ${match[1] ? "--archive " : ""}--page ${next}${match[3] ? " и запрос" : ""}`,
-    );
-  return { chatId: addr.chatId, text: [title, ...lines].join("\n") };
-}
 function choice(
   addr: Address,
   bot: Bot,
@@ -115,9 +78,20 @@ function choice(
       callbackId: String(callback.id),
       text: "В какой теме продолжить? Откройте её и напишите там.",
     };
-  return listing(addr, bot, book, undefined);
+  const { topics, next } = page(book, bot, "", false, 1);
+  return {
+    chatId: addr.chatId,
+    text: [
+      "В какой теме продолжить? Откройте нужную тему и повторите сообщение там. Для общего чата ответьте на это сообщение.",
+      ...topics.map(
+        ({ name, id, link }) =>
+          `${name ?? "Имя неизвестно"} (ID ${id})${link ? ` ${link}` : ""}`,
+      ),
+      ...(next ? ["Остальные темы можно спросить у Ивы."] : []),
+    ].join("\n"),
+  };
 }
-function hasForeignOrigin(raw: Raw) {
+export function hasForeignOrigin(raw: Raw) {
   return [
     "forward_origin",
     "forward_date",
@@ -310,29 +284,6 @@ export async function routePrivateTopic(
           observe(book, wire, id, created, data);
         return;
       }
-      if (
-        !cb &&
-        !hasForeignOrigin(msg) &&
-        msg.reply_to_message === undefined &&
-        msg.reply_to_story === undefined &&
-        msg.iva_buffered === undefined &&
-        msg.web_app_data === undefined &&
-        msg.quote === undefined &&
-        msg.edit_date === undefined &&
-        typeof msg.text === "string"
-      ) {
-        const command = /^\/topics(?: +([^\r\n]{1,256}))? *$/u.exec(msg.text);
-        if (command) {
-          if (!explicit && !general && !freshGeneralPost(msg))
-            return choice(addr, bot, book, null);
-          if (explicit && !bind(book, id, wire))
-            return choice(addr, bot, book, null);
-          return {
-            ...listing(addr, bot, book, command[1] ?? ""),
-            ...(explicit ? { thread: wire } : {}),
-          };
-        }
-      }
       const active =
         env.TELEGRAM_PRIVATE_TOPICS === "on" ||
         book.topics.length > 0 ||
@@ -375,16 +326,6 @@ export async function routePrivateTopic(
   } catch {
     console.warn("[telegram] private topic index unavailable");
     if (service) throw new Error("topic metadata not durable");
-    if (
-      !cb &&
-      typeof msg.text === "string" &&
-      /^\/topics(?: |$)/u.test(msg.text)
-    )
-      return {
-        chatId: addr.chatId,
-        text: "Каталог тем недоступен.",
-        ...(explicit ? { thread: wire } : {}),
-      };
     if (explicit && !cb) return;
     if (general && !reply && !cb) {
       Reflect.deleteProperty(msg, "message_thread_id");

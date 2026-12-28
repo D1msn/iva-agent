@@ -76,7 +76,17 @@ export interface SessionContext {
   };
 }
 
+// Only the broker can park an exact tool proposal. Never infer approval from
+// a model-supplied argument, a generic ask_question, or a freeform answer.
+export interface ToolApproval {
+  readonly tool: string;
+  readonly source: string;
+  readonly args: string;
+}
+
 export interface ToolContext extends SessionContext {
+  readonly requestApproval?: (source: string, prompt: string) => Promise<unknown>;
+  readonly approval?: ToolApproval;
   readonly abortSignal: AbortSignal;
   readonly callId?: string;
   readonly toolName?: string;

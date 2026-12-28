@@ -751,6 +751,7 @@ void test("private Reply from All reuses the topic; fresh posts and their answer
   const list = await topicsExecute(
     { action: "list" },
     {
+      channel: { kind: "channel:telegram" },
       session: {
         id: second.id,
         turn: { id: "t" },
