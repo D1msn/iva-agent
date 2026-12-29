@@ -140,7 +140,8 @@ const COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   tasks: "Manage user tasks in Vault.",
   goal: "Manage autonomous goals (start, list, update, resume, close, verdict).",
   colleague: "Private owner chat: delegate(bot_id,task); untrusted outcome(id=assignment.id).",
-  topics: "list link bind send handoff icons icon create rename archive restore delete catalogue profile materials messages forward copy pin unpin edit file !uncertain",
+  topics:
+    "list link bind send handoff icons icon create rename archive restore delete catalogue profile materials messages forward copy pin unpin edit file !uncertain",
   todo: "Maintain a session checklist surviving compaction (list, set, add, done).",
   connection_search:
     "Search connected MCP integrations by query to get exact tool names & schemas, then call via connection_call or codemode.",

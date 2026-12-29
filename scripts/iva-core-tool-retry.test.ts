@@ -345,7 +345,8 @@ rl.on("line", async (line) => {
     assert.ok(failure instanceof Error, "ACP timeout after tool must fail visibly");
     assert.match(failure.message, /session\/prompt timed out/u);
     if (delayed) assert.equal(sideEffects, 0, "cancelled before dispatch");
-    else assert.equal(sideEffects, 1, "broker side-effect tool runs exactly once");
+    else
+      assert.equal(sideEffects, 1, "broker side-effect tool runs exactly once");
     assert.equal(promptAttempts, 1, "session/prompt must not retry after broker tool execution");
     const payload = buildModelFailurePayload(failure);
     assert.equal(payload.details.toolExecuted, delayed ? undefined : true);
