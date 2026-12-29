@@ -828,7 +828,7 @@ void test("private topic requests through the poller and a reused live session",
         };
         const slot = profiles.find((r) => r.project === "Control Center")?.slot;
         return Promise.resolve(
-          JSON.stringify({ intent: "work", slots: [slot] }),
+          JSON.stringify({ intent: "work", slots: [slot], confidence: 1 }),
         );
       },
       admitImpl: (u) =>
@@ -924,4 +924,88 @@ void test("private topic requests through the poller and a reused live session",
     messageId: post,
     updateKey: `tg:42:${seq}`,
   });
+
+  // Exercise the real clarification wire, including a manual General turn.
+  const localGoal = "Подготовь краткое описание интерфейса для проверки";
+  const localEvent = {
+    update_id: ++seq,
+    message: {
+      chat,
+      from,
+      date: Math.floor(Date.now() / 1000),
+      message_id: seq,
+      text: localGoal,
+    },
+  };
+  const local: TelegramQueueUpdate[] = [];
+  const handle = (update: TelegramQueueUpdate) =>
+    processTelegramUpdate(update, 0, {
+      saveOffsetImpl: () => Promise.resolve(),
+      classifyImpl: () =>
+        Promise.resolve('{"intent":"work","slots":[1],"confidence":0.985}'),
+      admitImpl: (u) =>
+        admitTelegramUpdate(u, {
+          enqueueImpl: (key, candidate) => {
+            assert.equal(key, "42::42");
+            local.push(candidate);
+            return Promise.resolve();
+          },
+        }),
+    });
+  await handle(localEvent);
+  await handle(localEvent);
+  assert.equal(previews.length, 2);
+  assert.equal(local.length, 0);
+  const ask = previews[1];
+  assert.equal(
+    ask.text,
+    "Не уверена, куда направить задачу. В какую тему или оставить здесь?",
+  );
+  const keys = ask.reply_markup as {
+    inline_keyboard: { text: string; callback_data: string }[][];
+  };
+  assert.equal(keys.inline_keyboard[0][0].text, "Оставить здесь");
+  assert.ok(
+    keys.inline_keyboard.some(([item]) => item.text.includes("Control Center")),
+  );
+  const answer = {
+    update_id: ++seq,
+    callback_query: {
+      id: `select-${seq}`,
+      data: keys.inline_keyboard[0][0].callback_data,
+      from,
+      message: {
+        chat,
+        from: bot,
+        date: localEvent.message.date,
+        message_id: Number(ask.message_id),
+        text: String(ask.text),
+        reply_markup: ask.reply_markup,
+      },
+    },
+  };
+  await handle(answer);
+  await handle(answer);
+  assert.equal(local.length, 1);
+  assert.equal(local[0].update_id, localEvent.update_id);
+  const beforeLocal = prompts.length;
+  assert.equal(await deliver(local[0], { retry: false }), true);
+  assert.equal(await deliver(local[0], { retry: false }), "handled");
+  await until(
+    () =>
+      prompts.length > beforeLocal &&
+      generalBefore.status !== "running" &&
+      answers.length > lastAnswer + 1,
+  );
+  assert.equal(prompts.length, beforeLocal + 1);
+  assert.ok(prompts[beforeLocal].includes(localGoal));
+  assert.equal(answers.at(-1)?.message_thread_id, undefined);
+  assert.equal(
+    generalBefore.auth?.current?.attributes?.iva_topic_source,
+    undefined,
+  );
+  assert.equal(
+    generalBefore.auth?.current?.attributes?.untrusted_source,
+    "true",
+  );
 });

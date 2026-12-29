@@ -1,9 +1,12 @@
 // A proposal never supplies an address. Only the authenticated, bounded local
 // book can bind a slot to an execution thread. The owner post stays in General.
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
 import {
+  bind,
   edit,
+  privatePostId,
   key,
   named,
   positive,
@@ -16,13 +19,18 @@ import {
 import { active, safeLine } from "./topic-records.ts";
 import { deletionTarget, digestValue, topicSource } from "./topic-request.ts";
 import { chatKeyOf, chatState, getChatStatus } from "./run-status.ts";
-import { TELEGRAM_QUEUE_RECEIPT_FIELD } from "./telegram-parts.ts";
+import {
+  TELEGRAM_BUTTON_TAP_FIELD,
+  TELEGRAM_QUEUE_RECEIPT_FIELD,
+} from "./telegram-parts.ts";
 import type { TopicChoice } from "./private-topics.ts";
+import type { TelegramQueueUpdate } from "../../scripts/lib/telegram-queue.ts";
 
 const MAX_AGE = 300;
 const MAX_PROJECTS = 16;
+const MIN_CONFIDENCE = 0.99;
 const CLARIFY =
-  "В какой теме продолжить? Повтори просьбу в нужной теме. Работу пока не начинала.";
+  "Не уверена, куда направить задачу. В какую тему или оставить здесь?";
 const digest = (value: unknown) => digestValue(JSON.stringify(value));
 type Raw = Record<string, unknown>;
 export type Classifier = (
@@ -193,6 +201,7 @@ const proposal = z.discriminatedUnion("intent", [
   z.strictObject({ intent: z.literal("clarify") }),
   z.strictObject({
     intent: z.literal("work"),
+    confidence: z.number().min(0).max(1),
     slots: z
       .array(z.number().int().min(1).max(MAX_PROJECTS))
       .min(1)
@@ -211,10 +220,23 @@ async function propose(event: Event, s: Snapshot, classify: Classifier) {
         }),
       ),
     ]);
-    if (raw.length > 256) return;
+    // Reject duplicate keys (all three shapes are flat) and numbers that
+    // could round across a boundary during JSON.parse. Plain decimals only.
+    if (
+      typeof raw !== "string" ||
+      raw.length > 256 ||
+      /\d[eE]|\.\d{16}/u.test(raw)
+    )
+      return;
     const result = proposal.parse(JSON.parse(raw));
+    if (raw.split(":").length !== Object.keys(result).length + 1) return;
     if (result.intent === "general") return null;
-    if (result.intent !== "work" || result.slots.length !== 1) return;
+    if (
+      result.intent !== "work" ||
+      result.slots.length !== 1 ||
+      result.confidence < MIN_CONFIDENCE
+    )
+      return;
     const selected = s.rows[result.slots[0] - 1];
     if (selected && unique(s, selected.thread)) return selected.thread;
   } catch {
@@ -237,16 +259,217 @@ function proposalFor(event: Event, s: Snapshot, classify: Classifier) {
   return pending;
 }
 
+// A clarification is a short-lived capability, not a second durable inbox.
+// Keep at most one original per owner in the Bridge, never in the topic index.
+// A restart, later owner post or missing Bot API receipt fails closed.
+type Question = {
+  original: TelegramQueueUpdate;
+  event: Event;
+  stamp: string;
+  choices: Map<string, number>;
+  post: number;
+  busy?: boolean;
+  retry?: string;
+};
+const questions = new Map<string, Question>();
+const ownerKey = (a: Address) => `${a.botId}:${a.chatId}`;
+const PREFIX = "iva_gr:";
+export const isGeneralChoice = (data: unknown) =>
+  typeof data === "string" && data.startsWith(PREFIX);
+
+async function askDestination(
+  original: TelegramQueueUpdate,
+  event: Event,
+  s: Snapshot,
+  ask: (pick: TopicChoice) => Promise<unknown>,
+) {
+  const { address, id } = event;
+  const choices = new Map<string, number>();
+  const button = (text: string, slot: number) => {
+    const data = PREFIX + randomBytes(16).toString("hex");
+    choices.set(data, slot);
+    return [{ text, callback_data: data }];
+  };
+  const keyboard = [button("Оставить здесь", 0)];
+  for (const [i, row] of s.rows.entries()) {
+    if (unique(s, row.thread))
+      keyboard.push(button(`В тему · ${row.project}`, i + 1));
+  }
+  const raw = await ask({ chatId: address.chatId, text: CLARIFY, keyboard });
+  const post = privatePostId(raw, address.botId, address.chatId, null);
+  if (
+    !post ||
+    post <= id ||
+    !isRecord(raw) ||
+    !isRecord(raw.result) ||
+    raw.result.text !== CLARIFY
+  )
+    return;
+  const current = await edit(
+    address,
+    (book) =>
+      book.latestOwner === id &&
+      confirmed(book, event) &&
+      fresh(event) &&
+      book.generalRoutes?.[id]?.fingerprint === event.fingerprint &&
+      bind(book, post, null),
+  );
+  if (!current) return;
+  const key = ownerKey(address);
+  questions.set(key, { original, event, stamp: s.stamp, choices, post });
+  setTimeout(() => {
+    if (questions.get(key)?.post === post) questions.delete(key);
+  }, MAX_AGE * 1000).unref();
+}
+
+// Only the reserved buttons on the confirmed bot post can select work. Never
+// treat a tap's data, sender-provided text or a reply as a new instruction.
+export async function resumeGeneral(
+  update: TelegramQueueUpdate,
+  bot: Bot | null,
+  pending: (original: TelegramQueueUpdate, thread?: number) => boolean,
+  admit: (candidate: TelegramQueueUpdate) => Promise<string>,
+  env = process.env,
+) {
+  const cb = update.callback_query;
+  const msg = cb?.message;
+  const address = scope(bot, msg?.chat?.id, env);
+  if (
+    !address ||
+    !cb ||
+    !msg ||
+    !cb.from ||
+    !msg.chat ||
+    env.TELEGRAM_GENERAL_ROUTING !== "on" ||
+    !env.TELEGRAM_WEBHOOK_SECRET_TOKEN ||
+    !isSafeInteger(update.update_id) ||
+    update.update_id < 0 ||
+    update.update_id >= 2 ** 52 ||
+    !Object.keys(update).every(
+      (k) => k === "update_id" || k === "callback_query",
+    ) ||
+    !Object.keys(cb).every((k) =>
+      ["id", "from", "message", "data", "chat_instance"].includes(k),
+    ) ||
+    !Object.keys(msg).every((k) =>
+      [
+        "message_id",
+        "date",
+        "from",
+        "chat",
+        "is_topic_message",
+        "message_thread_id",
+        "text",
+        "reply_markup",
+      ].includes(k),
+    ) ||
+    typeof cb.id !== "string" ||
+    !cb.id ||
+    typeof cb.data !== "string" ||
+    cb.from.is_bot !== false ||
+    cb.from.id !== msg.chat.id ||
+    msg.from?.is_bot !== true ||
+    msg.text !== CLARIFY ||
+    !positive(msg.date) ||
+    msg.date > Math.floor(Date.now() / 1000) + 15 ||
+    !privatePostId(
+      { ok: true, result: msg },
+      address.botId,
+      address.chatId,
+      null,
+    )
+  )
+    return;
+  const key = ownerKey(address);
+  const q = questions.get(key);
+  const slot = q?.choices.get(cb.data);
+  if (
+    !q ||
+    q.busy ||
+    slot === undefined ||
+    msg.date < q.event.date ||
+    msg.message_id !== q.post ||
+    update.update_id <= q.event.update
+  )
+    return;
+  const selection = digest([update.update_id, cb.id, cb.data]);
+  if (q.retry && q.retry !== selection) return;
+  q.busy = true;
+  try {
+    const { event, original } = q;
+    if (eventOf(original, bot, env)?.fingerprint !== event.fingerprint) return;
+    const candidate = await edit(address, (book) => {
+      const saved = book.generalRoutes?.[event.id];
+      const s = snapshot(book);
+      const thread = s?.rows[slot - 1]?.thread;
+      if (
+        !saved ||
+        saved.fingerprint !== event.fingerprint ||
+        saved.update !== event.update ||
+        book.messages[q.post] !== null ||
+        book.latestOwner !== event.id ||
+        !fresh(event) ||
+        !confirmed(book, event) ||
+        !free(event) ||
+        pending(original, thread) ||
+        (slot &&
+          (!s ||
+            s.stamp !== q.stamp ||
+            !thread ||
+            !unique(s, thread) ||
+            !acceptsNewWork(event, thread)))
+      )
+        return;
+      // Permanently block replay of the original before handing off to the
+      // normal inbox. Only an explicit write failure can retry the same tap.
+      if (q.retry) {
+        if (
+          !saved.admitted ||
+          saved.thread !== thread ||
+          (thread && saved.claimed)
+        )
+          return;
+      } else {
+        if (!saved.claimed || saved.admitted || saved.thread) return;
+        saved.admitted = true;
+        if (thread) {
+          saved.thread = thread;
+          saved.stamp = q.stamp;
+          delete saved.claimed;
+        }
+      }
+      // Routed execution already strips authority. A local continuation is
+      // also a button turn: separate from adjacent input and never a grant.
+      return thread
+        ? { ...original, iva_execution_thread: thread }
+        : {
+            ...original,
+            message: { ...original.message, [TELEGRAM_BUTTON_TAP_FIELD]: true },
+          };
+    });
+    if (!candidate) return;
+    const status = await admit(candidate);
+    if (status === "write-failed") {
+      q.retry = selection;
+      return "retry";
+    }
+    if (questions.get(key) === q) questions.delete(key);
+    return status === "owned" ? "accepted" : undefined;
+  } finally {
+    q.busy = false;
+  }
+}
+
 // The Bridge may retry a failed inbox write. Never change its destination,
 // repeat an uncertain clarification, or re-run a decision on an offset replay.
 export type GeneralDecision =
   | { consumed: true }
   | { consumed: false; thread?: number; admitted: () => Promise<void> };
 export async function planGeneral(
-  update: Raw,
+  update: TelegramQueueUpdate,
   bot: Bot,
   classify: Classifier,
-  ask: (pick: TopicChoice) => Promise<void>,
+  ask: (pick: TopicChoice) => Promise<unknown>,
   pending: () => boolean,
   env = process.env,
 ): Promise<GeneralDecision | undefined> {
@@ -284,6 +507,7 @@ export async function planGeneral(
   });
   if (!initial) return;
   if (initial.conflict) return { consumed: true };
+  const original = structuredClone(update);
   const target = initial.s
     ? await proposalFor(event, initial.s, classify)
     : undefined;
@@ -319,9 +543,10 @@ export async function planGeneral(
   });
   if (!decision) return { consumed: true };
   if (decision.claimed) {
-    await ask({ chatId: address.chatId, text: CLARIFY }).catch(() =>
-      console.warn("[telegram] general clarification uncertain"),
-    );
+    if (initial.s)
+      await askDestination(original, event, initial.s, ask).catch(() =>
+        console.warn("[telegram] general clarification uncertain"),
+      );
     return { consumed: true };
   }
   return {

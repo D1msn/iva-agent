@@ -78,6 +78,7 @@ export type TopicChoice = {
   chatId: string;
   text: string;
   callbackId?: string;
+  keyboard?: { text: string; callback_data: string }[][];
   silent?: true;
 };
 function choice(

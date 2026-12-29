@@ -5,6 +5,8 @@ import {
   type TopicChoice,
 } from "#lib/private-topics.ts";
 import {
+  isGeneralChoice,
+  resumeGeneral,
   planGeneral,
   type Classifier,
   type GeneralDecision,
@@ -238,7 +240,13 @@ export async function handleControlSafely(
   }
 }
 
-async function askPrivateTopic(pick: TopicChoice) {
+async function askPrivateTopic(pick: TopicChoice): Promise<unknown> {
+  if (pick.keyboard)
+    return tg("sendMessage", {
+      chat_id: pick.chatId,
+      text: pick.text,
+      reply_markup: { inline_keyboard: pick.keyboard },
+    });
   if (pick.callbackId) {
     await tg("answerCallbackQuery", {
       callback_query_id: pick.callbackId,
@@ -288,6 +296,44 @@ export async function processTelegramUpdate(
     return { offset: update.update_id + 1, ingressBlocked: false };
   }
   try {
+    if (topicBot?.isPrimary && isGeneralChoice(update.callback_query?.data)) {
+      const result = await resumeGeneral(
+        update,
+        topicBot,
+        (original, thread) => {
+          const msg = original.message!;
+          return (
+            control.hasPendingPrivateInput(msg) ||
+            queue.hasPrivateResetIntent(`${msg.chat?.id}:`) ||
+            (!!thread &&
+              queue.hasPrivateResetIntent(`${msg.chat?.id}:${thread}`))
+          );
+        },
+        admitImpl,
+      );
+      if (result === "retry") return { offset, ingressBlocked: true };
+      const cb = update.callback_query!;
+      if (
+        cb.id &&
+        cb.message?.chat?.type === "private" &&
+        String(cb.message.chat.id) === ownerChat() &&
+        cb.message.from?.is_bot === true &&
+        String(cb.message.from.id) === topicBot.botId &&
+        cb.from?.is_bot === false &&
+        cb.from.id === cb.message.chat.id
+      ) {
+        await askTopicImpl({
+          chatId: String(cb.message.chat.id),
+          callbackId: cb.id,
+          text:
+            result === "accepted"
+              ? "Задача принята."
+              : "Этот выбор уже недоступен.",
+        }).catch(() => logImpl("General choice acknowledgement unavailable"));
+      }
+      await saveOffsetImpl(update.update_id + 1);
+      return { offset: update.update_id + 1, ingressBlocked: false };
+    }
     // Service events are not answers to an open wizard. Secret collection
     // and bridge-only flows still have priority on all actual user input.
     if (privateTopicService(update.message, topicBot ?? null)) {

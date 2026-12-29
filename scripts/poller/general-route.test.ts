@@ -23,7 +23,7 @@ const bot = {
 };
 const work =
   "Продолжи проектировать навигацию агентов из Work-rasoft к документации вложенных проектов";
-const pick = JSON.stringify({ intent: "work", slots: [1] });
+const pick = JSON.stringify({ intent: "work", slots: [1], confidence: 0.99 });
 const now = () => Math.floor(Date.now() / 1000);
 let seq = 300;
 const incoming = (
@@ -41,6 +41,21 @@ const incoming = (
 });
 const sent: TelegramQueueUpdate[] = [];
 const asks: string[] = [];
+const question =
+  "Не уверена, куда направить задачу. В какую тему или оставить здесь?";
+let buttons: string[] = [];
+let prompt: NonNullable<TelegramQueueUpdate["message"]>;
+function tap(index: number) {
+  return {
+    update_id: ++seq,
+    callback_query: {
+      id: `tap-${seq}`,
+      from: { id: 42, is_bot: false },
+      data: buttons[index],
+      message: { ...prompt },
+    },
+  };
+}
 let calls = 0;
 const route = async (
   u: TelegramQueueUpdate,
@@ -54,9 +69,19 @@ const route = async (
       return classify(input, signal);
     },
     handleControlImpl: () => Promise.resolve(false),
-    askTopicImpl: ({ text }) => {
+    askTopicImpl: ({ text, keyboard, callbackId }) => {
+      if (callbackId) return Promise.resolve();
       asks.push(text);
-      return Promise.resolve();
+      if (!keyboard) return Promise.resolve();
+      buttons = keyboard.map((row) => row[0].callback_data);
+      prompt = {
+        chat: { type: "private", id: 42 },
+        from: { id: 60, is_bot: true },
+        message_id: ++seq + 100,
+        date: now(),
+        text,
+      };
+      return Promise.resolve({ ok: true, result: prompt });
     },
     admitImpl: (v) => {
       if (fail) return Promise.resolve("write-failed");
@@ -186,10 +211,30 @@ void test("general decisions stay; ambiguity, invalid output, duplicate binding 
   }
   const count = sent.length;
   for (const output of [
-    '{"intent":"work","slots":[1,2]}',
+    '{"intent":"work","slots":[1,2],"confidence":1}',
+    '{"intent":"work","slots":[1,1],"confidence":1}',
+    '{"intent":"work","slots":[1]}',
+    '{"intent":"work","slots":[1],"confidence":0.98999999999999999999}',
+    '{"intent":"work","slots":[1],"confidence":0.3,"confidence":1}',
+    '{"intent":"work","slots":[1],"confidence":0.3,"intent":"general"}',
+    '{"intent":"general","confidence":0.7}',
+    ...[
+      0,
+      0.98,
+      0.98999,
+      0.9899999999999999,
+      -1,
+      1.01,
+      99,
+      "0.99",
+      true,
+      null,
+    ].map((confidence) =>
+      JSON.stringify({ intent: "work", slots: [1], confidence }),
+    ),
     '{"intent":"clarify"}',
-    '{"intent":"work","slots":[999]}',
-    '{"intent":"work","slots":[1],"thread":82}',
+    '{"intent":"work","slots":[999],"confidence":1}',
+    '{"intent":"work","slots":[1],"confidence":1,"thread":82}',
     "not json",
     null,
   ]) {
@@ -202,7 +247,7 @@ void test("general decisions stay; ambiguity, invalid output, duplicate binding 
     );
     await route(event);
     assert.equal(asks.length, n + 1);
-    assert.doesNotMatch(asks.at(-1)!, /Accounts|Control Center|999|not json/);
+    assert.equal(asks.at(-1), question);
   }
   await edit(address, (b) => {
     label(b, 99).project = "CONTROL CENTER";
@@ -282,4 +327,148 @@ void test("changes during classification and during queue wait cannot launch sta
     chatId: "42",
   });
   assert.equal(await claimGeneral(queued, bot, process.env), undefined);
+});
+
+void test("confidence upper boundary; below the cutoff only the owner's exact button resumes the original once", async () => {
+  await seed();
+  for (const confidence of [0.9901, 1]) {
+    const before = sent.length;
+    await route(incoming(), () =>
+      Promise.resolve(
+        JSON.stringify({ intent: "work", slots: [1], confidence }),
+      ),
+    );
+    assert.equal(sent.length, before + 1);
+    assert.equal(sent.at(-1)?.iva_execution_thread, 82);
+  }
+  const event = incoming();
+  const count = sent.length,
+    n = asks.length,
+    called = calls;
+  await route(event, () =>
+    Promise.resolve('{"intent":"work","slots":[1],"confidence":0.9899}'),
+  );
+  await route(event);
+  assert.equal(asks.length, n + 1);
+  assert.equal(asks.at(-1), question);
+  assert.equal(buttons.length, 3);
+  assert.equal(new Set(buttons).size, 3);
+  const good = tap(2);
+  const cb = good.callback_query;
+  for (const bad of [
+    { ...cb, from: { id: 43, is_bot: false } },
+    { ...cb, from: { id: 42, is_bot: true } },
+    { ...cb, inline_message_id: "unknown" },
+    { ...cb, id: "" },
+    { ...cb, data: cb.data + "1" },
+    ...[
+      { from: { id: 66, is_bot: true } },
+      { message_id: 1 },
+      { message_thread_id: 82 },
+      { text: "fake" },
+      { date: 0 },
+      { forward_origin: {} },
+      { edit_date: 1 },
+      { iva_bot_id: "60" },
+    ].map((m) => ({ ...cb, message: { ...prompt, ...m } })),
+  ])
+    await route({ ...good, callback_query: bad });
+  await route({ ...good, update_id: event.update_id });
+  await route({ ...good, message: event.message });
+  await route({ ...good, iva_bot_id: "60" });
+  assert.equal(sent.length, count);
+  await route(good, undefined, true);
+  await route(tap(0));
+  await route(event);
+  assert.equal(sent.length, count);
+  await Promise.all([route(good), route(good)]);
+  await route(tap(1));
+  await route(event);
+  assert.equal(sent.length, count + 1);
+  assert.equal(calls, called + 1);
+  assert.deepEqual(sent.at(-1), { ...event, iva_execution_thread: 99 });
+  const wire = addTelegramQueueReceipt(sent.at(-1)!);
+  assert.partialDeepStrictEqual(await claimGeneral(wire, bot, process.env), {
+    thread: 99,
+    project: "Accounts",
+  });
+  assert.equal(await claimGeneral(wire, bot, process.env), undefined);
+});
+
+void test("choice is bound to the prompt, fresh catalogue and free owner; local choice is an isolated button turn", async () => {
+  await seed();
+  const before = sent.length;
+  const clarify = () => Promise.resolve('{"intent":"clarify"}');
+  await route(incoming(), clarify);
+  const previous = tap(1);
+  const original = incoming();
+  await route(original, clarify);
+  await route(previous);
+  const choice = tap(1);
+  setChatStatus("42:", {
+    pendingInputSessionId: "pending",
+    pendingInputRequestIds: ["x"],
+  });
+  await route(tap(0));
+  setChatStatus("42:", {
+    pendingInputSessionId: null,
+    pendingInputRequestIds: null,
+  });
+  await edit(address, (b) => {
+    label(b, 82).projectEvent = 20;
+  });
+  await route(choice);
+  assert.equal(sent.length, before);
+  const here = tap(0);
+  await Promise.all([route(here), route(here)]);
+  await route(original);
+  await route(tap(0));
+  assert.equal(sent.length, before + 1);
+  const actual = sent.at(-1)!;
+  assert.deepEqual(actual, {
+    ...original,
+    message: { ...original.message, iva_button_tap: true },
+  });
+  assert.equal(chatKey(actual), "42:");
+  assert.equal(queueBatchLength([actual, incoming()]), 1);
+  assert.equal(
+    await edit(address, (b) => JSON.stringify(b).includes(work)),
+    false,
+  );
+  await route(incoming(), clarify);
+  const old = tap(2);
+  await route(incoming({ text: "/stop" }));
+  const afterStop = sent.length;
+  await route(old);
+  assert.equal(sent.length, afterStop);
+});
+
+void test("an unconfirmed prompt or expired choice cannot revive the task", async (t) => {
+  await seed();
+  const before = sent.length;
+  const event = incoming();
+  let missing = "";
+  await processTelegramUpdate(event, 0, {
+    topicBot: bot,
+    handleControlImpl: () => Promise.resolve(false),
+    classifyImpl: () => Promise.resolve('{"intent":"clarify"}'),
+    saveOffsetImpl: () => Promise.resolve(),
+    askTopicImpl: ({ keyboard }) => {
+      missing = keyboard![0][0].callback_data;
+      return Promise.resolve({ ok: false });
+    },
+    admitImpl: () => assert.fail("no dispatch without a choice"),
+  });
+  assert.ok(missing);
+  await route(event);
+  const bad = tap(0);
+  bad.callback_query.data = missing;
+  await route(bad);
+  await route(incoming(), () => Promise.resolve('{"intent":"clarify"}'));
+  const expired = tap(1);
+  const future = Date.now() + 301000;
+  t.mock.method(Date, "now", () => future);
+  await route(expired);
+  await route(tap(0));
+  assert.equal(sent.length, before);
 });

@@ -9,7 +9,7 @@ This chat is General. Routing moves BOTH execution and reply to a single project
 Otherwise:
 - {"intent":"general"} for conversation, cross-project comparisons, mere mentions, quoted or hypothetical tasks, chat administration, cancellation, replies, follow-ups needing prior chat or unrelated requests.
 - For a self-contained assignment compare goal, deliverable and scope across ALL profiles. If several reasonably fit or the task lacks enough context to identify its domain, return {"intent":"clarify"}. Do not guess from the closest wording.
-- Only for one clear target return {"intent":"work","slots":[1]} replacing 1 with its supplied slot. Distinctive work is enough without a name. A name alone is not.`;
+- For a single candidate return {"intent":"work","slots":[S],"confidence":P}. Replace S with its supplied slot and P with your probability (JSON number from 0 to 1) that this is the author's uniquely intended destination, not just a plausible fit. Account for missing evidence and alternatives, including no matching profile. Do not round up. Distinctive work can identify a project without its name. A name alone is not enough. Never use general to express uncertainty about project work.`;
 
 // Lazy: ordinary bridge traffic (including native Stop) doesn't load the SDK.
 export const classifyGeneral: Classifier = async (input, abortSignal) => {
