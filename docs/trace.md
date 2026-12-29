@@ -127,6 +127,13 @@ channel sends (a draft frame, an error explanation, a media notice) passes the
 same outbound gate but not the Outbox seam, so it produces a gate line alone. Do not wait
 for a delivery event after each gate verdict.
 
+**`outbox.private_part` is a new, verified receipt, not a reconstruction.**
+For each acknowledged final Outbox part to the primary bot's private owner chat
+with private topics enabled, it records `botId`, `chatId`, `thread` (`null` for
+General), returned `messageId`, plus the authenticated input's `updateKey` when
+available. Join by `session` + `turn`, not by time. It does not record text,
+prove that all parts arrived, or retry a send. No old entries are backfilled.
+
 **`outbox.delivered` can carry `fellBack: true` and an `error`.** The reply reached the
 chat, but not in the form the text asked for: a chunk went out as plain text, or Telegram
 refused the rich message and the reply went by the HTML path without its buttons. In the

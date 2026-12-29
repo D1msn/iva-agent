@@ -1,6 +1,6 @@
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
+import { mkdirSync, writeFileSync, symlinkSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -886,4 +886,37 @@ void test("private topic requests through the poller and a reused live session",
   assert.ok(prompts[lastStep].includes("Source: owner in General"));
   assert.ok(prompts[lastStep].includes("Control Center"));
   assert.ok(!prompts[lastStep].includes(request));
+  const { traceDay, traceFilePath } = await import("../agent/lib/trace.ts");
+  const receipts = readFileSync(
+    traceFilePath(traceDay(), join(root, "data")),
+    "utf8",
+  )
+    .trim()
+    .split("\n")
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          kind: string;
+          name: string;
+          session: string;
+          turn: string;
+          data: Raw;
+        },
+    )
+    .filter(
+      (r) =>
+        r.kind === "outbox" &&
+        r.name === "private_part" &&
+        r.data.updateKey === `tg:42:${seq}`,
+    );
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].session, restored.id);
+  assert.ok(receipts[0].turn);
+  assert.deepEqual(receipts[0].data, {
+    botId: "66",
+    chatId: "42",
+    thread,
+    messageId: post,
+    updateKey: `tg:42:${seq}`,
+  });
 });

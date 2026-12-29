@@ -857,6 +857,36 @@ export function traceOutboundGate(
   }));
 }
 
+// One confirmed final part, not an assertion that the entire reply arrived.
+// A private Bot API result must have passed privatePostId first. No payloads,
+// no inference from adjacent journal lines, no trace write outside Outbox.
+export function tracePrivatePart(
+  botId: string,
+  chatId: string,
+  thread: number | null,
+  messageId: number,
+  sourceId?: unknown,
+) {
+  emitInScope((scope) => ({
+    kind: "outbox",
+    name: "private_part",
+    source: scope.source,
+    turn: scope.turn,
+    session: scope.session,
+    data: {
+      botId,
+      chatId,
+      thread,
+      messageId,
+      ...(typeof sourceId === "string" &&
+      /^[1-9]\d{0,15}$/u.test(sourceId) &&
+      Number(sourceId) < 2 ** 52
+        ? { updateKey: traceUpdateKey(chatId, sourceId) }
+        : {}),
+    },
+  }));
+}
+
 type OutboxResultLike = {
   readonly ok: boolean;
   readonly delivered: number;

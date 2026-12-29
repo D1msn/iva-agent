@@ -96,7 +96,7 @@ import {
 } from "../lib/telegram-inbound.js";
 import { activeTelegramMediaSignal } from "../lib/telegram-media.js";
 import { mediaFromRaw } from "../lib/telegram-parts.js";
-import { traceOutbox, traceStatus } from "../lib/trace.js";
+import { traceOutbox, traceStatus, tracePrivatePart } from "../lib/trace.js";
 import { chatModelSeesImages, describeImage } from "../vision.js";
 import { transcribe } from "../transcribe.js";
 import {
@@ -211,11 +211,19 @@ function publisher(
   channel: TelegramEventContext,
   bot: TelegramBotConfig | null,
   env: NodeJS.ProcessEnv,
+  final?: { sourceId: unknown },
 ): ConfirmedPost | undefined {
   const botId = bot?.botId;
   const { chatType, chatId, messageThreadId } = channel.state;
   if (chatType === "private" && chatId && bot?.isPrimary)
-    return (raw) => rememberPrivatePost(bot, chatId, messageThreadId, raw, env);
+    return async (raw) => {
+      if (final && botId && scope(bot, chatId, env)) {
+        const id = privatePostId(raw, botId, chatId, messageThreadId);
+        if (id)
+          tracePrivatePart(botId, chatId, messageThreadId, id, final.sourceId);
+      }
+      await rememberPrivatePost(bot, chatId, messageThreadId, raw, env);
+    };
   const publish = channel.publishPost;
   if (!publish || !botId || !channel.state.publicTopic) return;
   return (raw, fallback) => {
@@ -1169,7 +1177,10 @@ export function createTelegramChannel(
                     silent,
                     bot?.token,
                     () => stopped(channel.state),
-                    publisher(channel, bot, getEnv()),
+                    publisher(channel, bot, getEnv(), {
+                      sourceId:
+                        ctx.session.auth?.current?.attributes?.message_id,
+                    }),
                   ),
                 ),
             );
