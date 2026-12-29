@@ -1064,6 +1064,7 @@ export async function runTelegramInbound(
       principal.attributes.iva_execution_thread = String(
         effects.execution.thread,
       );
+      principal.attributes.iva_execution_binding = effects.execution.binding;
       principal.attributes.untrusted_source = "true";
       const { project, description, thread } = effects.execution;
       preContext.push(

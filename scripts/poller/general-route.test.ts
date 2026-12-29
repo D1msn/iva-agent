@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { edit, label } from "#lib/private-topic-book.ts";
-import { claimGeneral, type Classifier } from "#lib/general-route.ts";
+import {
+  canPublishProject,
+  claimGeneral,
+  type Classifier,
+} from "#lib/general-route.ts";
 import { addTelegramQueueReceipt } from "#lib/telegram-acceptance-wire.ts";
 import { setChatStatus } from "#lib/run-status.ts";
 import { processTelegramUpdate } from "./main.ts";
@@ -138,7 +142,22 @@ void test("new General work: anonymous slots, two address planes, sticky decisio
   );
   const results = await Promise.all([claim(admitted), claim(admitted)]);
   assert.equal(results.filter(Boolean).length, 1);
-  assert.deepEqual(results.find(Boolean), {
+  const selected = results.find(Boolean);
+  assert.ok(selected && "binding" in selected);
+  const { binding, ...project } = selected;
+  const attrs = {
+    chat_id: "42",
+    user_id: "42",
+    iva_execution_thread: "82",
+    iva_execution_binding: binding,
+  };
+  assert.equal(await canPublishProject(bot, "42", 82, attrs), true);
+  assert.equal(await canPublishProject(bot, "42", 99, attrs), false);
+  await edit(address, (b) => {
+    Object.assign(label(b, 82), { closed: true, closeEvent: 411 });
+  });
+  assert.equal(await canPublishProject(bot, "42", 82, attrs), false);
+  assert.deepEqual(project, {
     thread: 82,
     project: "Control Center",
     description:

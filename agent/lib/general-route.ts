@@ -41,6 +41,7 @@ export type ProjectExecution = {
   thread: number;
   project: string;
   description: string;
+  binding: string;
 };
 
 // Called after physical topic resolution, never on a reply or on a synthetic
@@ -110,6 +111,14 @@ function free(event: Event, thread?: number) {
     chatState(status) === "free" && !status?.pendingInputRequestIds?.length
   );
 }
+function acceptsNewWork(event: Event, thread: number) {
+  const status = getChatStatus(chatKeyOf(event.address.chatId, thread));
+  // Ordinary active work can wait in FIFO. A question cannot be consumed or interrupted.
+  return (
+    !status?.pendingInputRequestIds?.length &&
+    ["free", "turn", "accepted"].includes(chatState(status))
+  );
+}
 function snapshot(book: Book) {
   const rows = [];
   const unresolved = new Set(book.pending?.map((p) => key(p.project)));
@@ -172,7 +181,12 @@ function unique(s: Snapshot, thread: number) {
     s.rows.filter((r) => key(r.project) === key(row.project)).length !== 1
   )
     return;
-  return { thread, project: row.project, description: row.description };
+  return {
+    thread,
+    project: row.project,
+    description: row.description,
+    binding: digest(row),
+  };
 }
 const proposal = z.discriminatedUnion("intent", [
   z.strictObject({ intent: z.literal("general") }),
@@ -291,7 +305,7 @@ export async function planGeneral(
       fresh(event) &&
       book.latestOwner === id &&
       snapshot(book)?.stamp === initial.s.stamp &&
-      free(event, target)
+      acceptsNewWork(event, target)
         ? target
         : undefined;
     const result = {
@@ -328,7 +342,7 @@ export async function claimGeneral(
   raw: unknown,
   bot: Bot | null,
   env: NodeJS.ProcessEnv,
-) {
+): Promise<ProjectExecution | { stale: true; chatId: string } | undefined> {
   if (
     !isRecord(raw) ||
     !isRecord(raw.message) ||
@@ -362,4 +376,35 @@ export async function claimGeneral(
       return { stale: true as const, chatId: event.address.chatId };
     return unique(current, thread);
   });
+}
+
+// A topic may be archived, closed, deleted or reassigned while the answer is
+// generated. Never send that result to the changed destination or to General.
+export async function canPublishProject(
+  bot: Bot | null,
+  chatId: string,
+  thread: number | undefined,
+  attrs: Readonly<Record<string, unknown>>,
+  env = process.env,
+) {
+  const addr = scope(bot, chatId, env);
+  if (
+    !addr ||
+    !named(thread) ||
+    attrs.iva_execution_thread !== String(thread) ||
+    attrs.chat_id !== addr.chatId ||
+    attrs.user_id !== addr.chatId ||
+    attrs.message_thread_id !== undefined ||
+    env.TELEGRAM_GENERAL_ROUTING !== "on"
+  )
+    return false;
+  try {
+    return await edit(addr, (book) => {
+      const current = snapshot(book);
+      const selected = current && unique(current, thread);
+      return !!selected && selected.binding === attrs.iva_execution_binding;
+    });
+  } catch {
+    return false;
+  }
 }

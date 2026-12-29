@@ -1,3 +1,4 @@
+import { canPublishProject } from "../lib/general-route.ts";
 import { named, scope } from "../lib/private-topic-book.ts";
 import { privatePostId, rememberPrivatePost } from "../lib/private-topics.ts";
 import { isRecord } from "../../packages/guards/index.ts";
@@ -1152,6 +1153,22 @@ export function createTelegramChannel(
               ))
             )
               return;
+            const attrs = ctx.session.auth?.current?.attributes;
+            if (
+              attrs?.iva_execution_thread !== undefined &&
+              !(await canPublishProject(
+                bot,
+                tg.chatId,
+                tg.messageThreadId,
+                attrs,
+                getEnv(),
+              ))
+            ) {
+              console.warn(
+                "[telegram] withheld answer: stale project destination",
+              );
+              return;
+            }
             const recordDelivery = (delivered: boolean) =>
               emitTelegramTurnLatency({
                 chatKey: chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),

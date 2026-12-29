@@ -876,6 +876,11 @@ void test("private topic requests through the poller and a reused live session",
     restored.auth?.current?.attributes?.iva_execution_thread,
     String(thread),
   );
+  const { helperAuth } = await import("../agent/lib/helper-tool.ts");
+  assert.equal(
+    helperAuth({ session: { auth: restored.auth ?? undefined } })?.threadId,
+    String(thread),
+  );
   assert.equal(restored.auth?.current?.attributes?.iva_topic_source, undefined);
   assert.equal(
     restored.auth?.current?.attributes?.iva_delete_target,

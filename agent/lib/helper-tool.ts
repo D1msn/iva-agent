@@ -51,10 +51,14 @@ export function helperAuth(ctx: {
     typeof id !== "string" ||
     !id ||
     current.attributes.chat_id !== id ||
-    current.attributes.message_thread_id !==
-      init.attributes.message_thread_id ||
-    current.attributes.iva_execution_thread !==
-      init.attributes.iva_execution_thread ||
+    // A session can start natively and receive a routed turn, or vice versa.
+    // Compare *execution* addresses only after rejecting mixed-source claims.
+    (init.attributes.iva_execution_thread !== undefined &&
+      init.attributes.message_thread_id !== undefined) ||
+    (current.attributes.iva_execution_thread !== undefined &&
+      current.attributes.message_thread_id !== undefined) ||
+    (current.attributes.iva_execution_thread ??
+      current.attributes.message_thread_id) !== threadId ||
     current.attributes.bot_id !== colleague ||
     (colleague !== undefined && !validTelegramBotId(colleague)) ||
     (threadId !== undefined && typeof threadId !== "string") ||
