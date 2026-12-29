@@ -2001,7 +2001,7 @@ test("parallel owner topics pin native Stop to one live draft, never the next an
   };
   apiCalls.length = 0;
   telegramReply = ({ method }) =>
-    method === "cancel" ? Response.json({ status: "accepted" }) : null;
+    method === "cancel" ? Response.json({ ok: true, status: "accepted" }) : null;
   const turn = { turnId: "turn_1" };
   const next = { turnId: "turn_2" };
   try {

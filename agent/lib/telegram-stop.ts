@@ -19,6 +19,7 @@ import { traceStop } from "./trace.ts";
 import {
   botIdFromUpdate,
   resolveTelegramBot,
+  TELEGRAM_BOT_ID_HEADER,
 } from "../../packages/telegram-bots/index.ts";
 
 // Исходы не смешиваются: «отмену запросили, ждём факта», «отменять нечего» и «отменить не
@@ -328,10 +329,12 @@ export async function handleTelegramDraftStopRequest(
   }
   if (!update?.stopped_message_generation) return original(request);
   if (
+    (update.stopped_message_generation.message_thread_id !== undefined &&
+      request.headers.has(TELEGRAM_BOT_ID_HEADER)) ||
     botIdFromUpdate(update) !==
-    botIdFromUpdate({
-      stopped_message_generation: update.stopped_message_generation,
-    })
+      botIdFromUpdate({
+        stopped_message_generation: update.stopped_message_generation,
+      })
   )
     return new Response("ok");
   await handleTelegramDraftStop(update.stopped_message_generation, {
