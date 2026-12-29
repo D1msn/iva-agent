@@ -289,9 +289,10 @@ export async function processTelegramUpdate(
       const pick = await routePrivateTopic(update, topicBot);
       if (pick) {
         consumed = true;
-        await askTopicImpl(pick).catch(() =>
-          logImpl("private topic clarification unavailable"),
-        );
+        if (!pick.silent)
+          await askTopicImpl(pick).catch(() =>
+            logImpl("private topic clarification unavailable"),
+          );
       }
     }
     if (

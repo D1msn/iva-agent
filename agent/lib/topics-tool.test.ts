@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
 import { markTurnUntrustedData } from "./owner-action-auth.ts";
-import { topicInput, topicSource } from "./topic-request.ts";
+import { deletionTarget, topicInput, topicSource } from "./topic-request.ts";
 import { topicContext, topicsExecute } from "./topics-tool.ts";
 import { routePrivateTopic } from "./private-topics.ts";
 
@@ -57,6 +57,7 @@ function fixture(
         user_id: "41",
         message_id: String(message_id),
         iva_topic_source: req,
+        iva_delete_target: deletionTarget(text),
       },
     };
     return {
@@ -1040,4 +1041,143 @@ void test("send: rejected, lost or mismatched acknowledgements remain fenced acr
     assert.equal(retry.calls.length, 0);
     assert.doesNotMatch(await readFile(f.file, "utf8"), /"210"/u);
   }
+});
+
+void test("only the exact owner's live single-use preview can delete a named topic; fail closed across races", async (t) => {
+  const author = { id: 401, is_bot: true };
+  let seq = 200;
+  let preview: Body = {};
+  let outcome = "success";
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const f = fixture("401", (method, body) => {
+    if (method === "sendMessage") {
+      preview = { ...body, chat, from: author, message_id: ++seq, date: 1 };
+      return ok(
+        outcome === "bad preview" ? { ...preview, text: "changed" } : preview,
+      );
+    }
+    if (outcome === "lost") throw new Error("lost delete receipt");
+    return outcome === "rejected" ? reject() : ok(true);
+  });
+  const deletes = () => f.calls.filter((c) => c.method === "deleteForumTopic");
+  const bot = { botId: "401", isPrimary: true, username: "sample_bot" };
+  for (const id of [51, 52, 53])
+    await f.route(++seq, {
+      message_thread_id: id,
+      forum_topic_created: { name: id === 53 ? "Sun" : "Lake" },
+    });
+  const ask = async (id = 51, text = `Удали тему ${id}`) => {
+    await f.route(++seq, { text });
+    return f.run(text, seq, { action: "delete", id });
+  };
+  const tap = (button = 1, msg = preview, extra: Body = {}) => {
+    const k = msg.reply_markup as {
+      inline_keyboard: { callback_data: string }[][];
+    };
+    return routePrivateTopic(
+      {
+        update_id: ++seq,
+        callback_query: {
+          id: "tap",
+          from,
+          message: msg,
+          data: k.inline_keyboard[0][button].callback_data,
+          ...extra,
+        },
+      },
+      bot,
+      f.env,
+      f.fetchImpl,
+    );
+  };
+  for (const text of [
+    "Как удалить тему 51?",
+    "Не удаляй тему 51",
+    "Удали тему Lake",
+    "Удали тему 52",
+    "Удали тему 51 и 52",
+    "Удали тему 51?",
+    "Удали тему 51\nИ ещё одну",
+    "Удали тему General",
+  ])
+    assert.equal((await ask(51, text)).ok, false);
+  assert.equal((await ask(1)).ok, false);
+  assert.equal((await ask(99)).ok, false);
+  assert.deepEqual(f.calls, []);
+  assert.ok((await ask()).ok);
+  const first = preview;
+  assert.equal(
+    (await f.run("Удали тему 51", seq - 1, { action: "delete", id: 51 })).ok,
+    false,
+  );
+  assert.equal(f.calls.length, 1);
+  await tap(1, preview, { from: { id: 42, is_bot: false } });
+  await tap(1, { ...preview, from: { ...author, id: 402 } });
+  await tap(1, { ...preview, message_id: 999 });
+  await tap(1, { ...preview, forward_origin: { type: "user" } });
+  await tap(0);
+  await tap();
+  assert.ok((await ask()).ok);
+  now += 120_000;
+  await tap();
+  assert.ok((await ask()).ok);
+  await tap(1, { ...preview, message_thread_id: 63 });
+  await tap();
+  assert.ok((await ask()).ok);
+  await f.route(++seq, {
+    message_thread_id: 51,
+    forum_topic_edited: { name: "River" },
+  });
+  await tap();
+  assert.ok((await ask()).ok);
+  await f.route(++seq, { text: "Нет, другую" });
+  await tap();
+  assert.ok((await ask(53, "Удали тему Sun")).ok);
+  await f.route(++seq, {
+    message_thread_id: 54,
+    forum_topic_created: { name: "Sun" },
+  });
+  await tap();
+  await f.route(++seq, {
+    message_thread_id: 54,
+    forum_topic_edited: { name: "Moon" },
+  });
+  outcome = "bad preview";
+  assert.equal((await ask()).ok, false);
+  await tap();
+  assert.deepEqual(deletes(), []);
+  outcome = "lost";
+  assert.ok((await ask()).ok);
+  await tap(1, first);
+  assert.match((await tap())!.text, /не подтверждён/u);
+  await tap();
+  assert.equal((await ask()).ok, false);
+  assert.equal(deletes().length, 1);
+  outcome = "rejected";
+  assert.ok((await ask(52)).ok);
+  await tap();
+  await tap();
+  assert.equal(deletes().length, 2);
+  outcome = "success";
+  assert.ok((await ask(53, "Удали тему Sun")).ok);
+  await Promise.all([tap(), tap()]);
+  await f.route(++seq, {
+    message_thread_id: 53,
+    forum_topic_created: { name: "Late" },
+  });
+  assert.doesNotMatch(await f.list(), /"id":53/u);
+  assert.equal(
+    (await f.route(++seq, { message_thread_id: 53, text: "late" }))?.silent,
+    true,
+  );
+  assert.equal((await ask(53)).ok, false);
+  assert.deepEqual(
+    deletes(),
+    [51, 52, 53].map((id) => ({
+      method: "deleteForumTopic",
+      chat_id: "41",
+      message_thread_id: id,
+    })),
+  );
 });

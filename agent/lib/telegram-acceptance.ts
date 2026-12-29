@@ -253,8 +253,8 @@ export async function preparePeerBotWebhookRequest(
       ? body.callback_query.message
       : body.message;
     const before = isRecord(message) ? message.message_thread_id : undefined;
-    const pick = await routePrivateTopic(body, bot, env);
-    if (pick) {
+    const pick = await routePrivateTopic(body, bot, env, options.fetchImpl);
+    if (pick && !pick.silent) {
       try {
         const response = await callTelegramApi({
           apiBaseUrl: options.apiBaseUrl,

@@ -72,6 +72,7 @@ const fields = {
   icon: ["id", "icon"],
   archive: ["id"],
   restore: ["id"],
+  delete: ["id"],
 } as const;
 export const topicInput = z
   .strictObject({
@@ -87,6 +88,7 @@ export const topicInput = z
       "icon",
       "archive",
       "restore",
+      "delete",
     ]),
     query: textSchema.optional(),
     note: handoffNote.optional(),
@@ -227,4 +229,18 @@ export function sourceKey(
   thread?: string,
 ) {
   return [bot, owner, message, thread].join(":");
+}
+
+// Destruction is the sole exception to model-only intent resolution. Bind
+// an imperative, standalone request to its literal target before the model.
+// A refusal to recognize a phrase is harmless; no guesses or partial matches.
+export function deletionTarget(text: string) {
+  const match =
+    /^(?:пожалуйста,? +)?(?:(?:удали|удалить) +(?:навсегда +)?(?:тему|ветку)|delete +(?:the +)?topic) +(?:[№#] *|id +)?(?:«([^«»]+)»|"([^"]+)"|(.+?))(?: +(?:вместе +)?(?:со? +(?:всей +)?историей|with +(?:its +)?history))?[.!]?$/iu.exec(
+      text.trim(),
+    );
+  if (!match || /[\r\n]/u.test(text)) return;
+  const target = match[1] ?? match[2] ?? match[3];
+  if (/^(?:general|общий|основной|все|общая|1)$/iu.test(target)) return;
+  return safeLabel(target);
 }

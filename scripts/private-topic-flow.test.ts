@@ -116,6 +116,9 @@ void test("private topic requests through the poller and a reused live session",
   const keyboards: unknown[] = [];
   const transfers: Raw[] = [];
   const messages: Raw[] = [];
+  const previews: Raw[] = [];
+  const deletions: Raw[] = [];
+  const alerts: string[] = [];
   let post = 800;
   let host = "";
   t.mock.method(
@@ -160,6 +163,13 @@ void test("private topic requests through the poller and a reused live session",
                 message_thread_id: body.message_thread_id,
               }
             : true;
+      if (method === "deleteForumTopic") deletions.push(body);
+      if (
+        method === "sendMessage" &&
+        body.reply_markup &&
+        typeof result === "object"
+      )
+        previews.push({ ...body, ...result });
       return Response.json({ ok: true, result });
     },
   );
@@ -183,6 +193,7 @@ void test("private topic requests through the poller and a reused live session",
     "icon",
     "archive",
     "restore",
+    "delete",
     "rename",
     "uncertain",
     "link",
@@ -498,4 +509,77 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(edits.length, 2);
   assert.equal(transfers.length, 1);
   await direct("Покажи мне темы", list);
+  // The model only requests a preview. Neither a forged target nor a
+  // non-delete request can produce it; a tap never re-enters the model.
+  seq = Math.max(seq, post) + 100;
+  const remove = { action: "delete", id: 151 };
+  await processTelegramUpdate(
+    {
+      update_id: ++seq,
+      message: {
+        chat,
+        from,
+        message_id: seq,
+        date: 1,
+        message_thread_id: 151,
+        is_topic_message: true,
+        forum_topic_created: { name: "Delta" },
+      },
+    },
+    0,
+    { saveOffsetImpl: () => Promise.resolve() },
+  );
+  await direct("Покажи тему 151", remove);
+  await direct("Удали тему 152", remove);
+  assert.equal(previews.length, 0);
+  post = seq + 10;
+  const deleting = await send(
+    { text: "Удали тему «Delta» вместе с историей" },
+    { acp: remove },
+    thread,
+  );
+  await until(() => deleting.status !== "running" && acpResults.length >= 3);
+  assert.match(acpResults.at(-1)!, /awaiting_confirmation/u);
+  assert.equal(previews.length, 1);
+  const prompt = previews[0];
+  assert.equal(prompt.message_thread_id, thread);
+  assert.match(String(prompt.text), /Delta.*151.*\n.*безвозвратно/u);
+  const keyboard = prompt.reply_markup as {
+    inline_keyboard: { callback_data: string }[][];
+  };
+  assert.deepEqual(deletions, []);
+  const tap = async () => {
+    const update: TelegramQueueUpdate = {
+      update_id: ++seq,
+      callback_query: {
+        id: `tap-${seq}`,
+        data: keyboard.inline_keyboard[0][1].callback_data,
+        from,
+        message: {
+          chat,
+          from: bot,
+          date: 1,
+          is_topic_message: true,
+          message_thread_id: thread,
+          message_id: Number(prompt.message_id),
+          text: String(prompt.text),
+        },
+      },
+    };
+    const got = await processTelegramUpdate(update, 0, {
+      saveOffsetImpl: () => Promise.resolve(),
+      handleControlImpl: () => assert.fail("not a generic callback"),
+      admitImpl: () => assert.fail("not a new turn"),
+      askTopicImpl: (pick) => {
+        alerts.push(pick.text);
+        return Promise.resolve();
+      },
+    });
+    assert.equal(got.offset, update.update_id + 1);
+  };
+  const steps = prompts.length;
+  await Promise.all([tap(), tap()]);
+  assert.equal(prompts.length, steps);
+  assert.deepEqual(deletions, [{ chat_id: "42", message_thread_id: 151 }]);
+  assert.equal(alerts.filter((x) => x.includes("удалены")).length, 1);
 });

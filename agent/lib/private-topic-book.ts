@@ -52,6 +52,17 @@ export type Book = {
   messages: Record<string, Topic>;
   labels?: Record<string, Label>;
   pending?: Reservation[];
+  latestOwner?: number;
+  deletion?: {
+    request: number;
+    thread: Topic;
+    id: number;
+    post: number;
+    issued: number;
+    byName: boolean;
+    digest: string;
+  };
+  removed?: Record<string, "uncertain" | "deleted">;
   writes?: Record<string, string>; // owner message ID → validated request digest
 };
 export const positive = (n: unknown): n is number =>
@@ -166,6 +177,27 @@ export async function edit<T>(
       !Array.isArray(book.topics) ||
       !book.topics.every(named) ||
       new Set(book.topics).size !== book.topics.length ||
+      (book.latestOwner !== undefined && !positive(book.latestOwner)) ||
+      (book.deletion !== undefined &&
+        (!isRecord(book.deletion) ||
+          !positive(book.deletion.request) ||
+          !(book.deletion.thread === null || named(book.deletion.thread)) ||
+          !named(book.deletion.id) ||
+          !positive(book.deletion.issued) ||
+          typeof book.deletion.byName !== "boolean" ||
+          !positive(book.deletion.post) ||
+          book.deletion.post <= book.deletion.request ||
+          typeof book.deletion.digest !== "string" ||
+          !/^[a-f0-9]{64}$/u.test(book.deletion.digest))) ||
+      (book.removed !== undefined &&
+        (!isRecord(book.removed) ||
+          !Object.entries(book.removed).every(
+            ([id, status]) =>
+              named(Number(id)) &&
+              String(Number(id)) === id &&
+              (status === "uncertain" ||
+                (status === "deleted" && !book.topics.includes(Number(id)))),
+          ))) ||
       (book.writes !== undefined &&
         (!isRecord(book.writes) ||
           !Object.entries(book.writes).every(
@@ -230,6 +262,7 @@ export async function edit<T>(
   }
 }
 export function bind(book: Book, id: number, topic: Topic) {
+  if (topic !== null && book.removed?.[topic]) return false;
   if (book.messages[id] !== undefined && book.messages[id] !== topic)
     return false;
   if (topic !== null && !book.topics.includes(topic)) book.topics.push(topic);
@@ -312,6 +345,7 @@ export function describe(book: Book, bot: Bot, id: number) {
     project: safeLabel(row?.project) ?? null,
     icon: row?.icon || null,
     archived: row?.archived === true,
+    ...(book.removed?.[id] ? { removal: book.removed[id] } : {}),
     link:
       username && /^[a-zA-Z0-9_]{5,32}$/u.test(username)
         ? `https://t.me/${username}/${id}`

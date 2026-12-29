@@ -1,15 +1,16 @@
 import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
-import { callTelegramApi } from "eve/channels/telegram";
-import { isRecord } from "../../packages/guards/index.ts";
 import {
-  resolveTelegramBot,
-  type TelegramBotConfig,
-} from "../../packages/telegram-bots/index.ts";
+  api,
+  manage,
+  uncertain,
+  conflict,
+  rejected,
+  type Receiver,
+} from "./topic-api.ts";
+import { previewDeletion } from "./topic-deletion.ts";
+import { isRecord } from "../../packages/guards/index.ts";
+import { resolveTelegramBot } from "../../packages/telegram-bots/index.ts";
 import { privatePostId } from "./private-topics.ts";
-import { dataDir } from "./data-dir.ts";
-import { acquireLock, releaseLock } from "./json-store.ts";
 import {
   ownerChatOriginOf,
   markTurnUntrustedData,
@@ -28,7 +29,6 @@ import {
   safeLabel,
   scope,
   validIcon,
-  type Address,
   type Book,
   type Reservation,
 } from "./private-topic-book.ts";
@@ -46,36 +46,12 @@ type TopicTurn = TurnContextLike &
   Pick<ToolContext, "channel"> & {
     abortSignal?: AbortSignal;
   };
-type Receiver = {
-  bot: TelegramBotConfig;
-  address: Address;
-  message: number;
-  thread?: number;
-  fetchImpl: typeof fetch;
-};
 type Mutation = Receiver & { replay: boolean };
 const denied = {
   ok: false,
   error:
     "Требуется отдельная прямая просьба владельца в личном чате Ивы. Проверьте действие, ID и имена.",
 } as const;
-const uncertain = {
-  ok: false,
-  status: "uncertain",
-  error:
-    "Результат не подтверждён. Сначала сверьте тему в Telegram; не повторяйте запрос.",
-} as const;
-const rejected = {
-  ok: false,
-  status: "rejected",
-  error: "Telegram отклонил запрос.",
-} as const;
-const conflict = {
-  ok: false,
-  status: "conflict",
-  error: "Проверьте ID, проект и более свежие изменения.",
-} as const;
-
 function receiver(
   ctx: TopicTurn,
   env: NodeJS.ProcessEnv,
@@ -131,46 +107,6 @@ function receiver(
     thread: thread ? Number(thread) : undefined,
     fetchImpl,
   };
-}
-
-// No custom base URL, proxy, redirects, automatic retry or raw error text.
-async function api(
-  r: Receiver,
-  method:
-    | "createForumTopic"
-    | "editForumTopic"
-    | "getForumTopicIconStickers"
-    | "sendMessage",
-  body: NonNullable<Parameters<typeof callTelegramApi>[0]["body"]>,
-) {
-  try {
-    const response = await callTelegramApi({
-      botToken: r.bot.token,
-      method,
-      body,
-      fetch: (url, init) =>
-        r.fetchImpl(url, {
-          ...init,
-          redirect: "error",
-          signal: AbortSignal.timeout(10000),
-        }),
-    });
-    const data = response.body;
-    if (isRecord(data) && data.ok === true && response.ok)
-      return { ok: true, result: data.result } as const;
-    if (
-      isRecord(data) &&
-      data.ok === false &&
-      response.status >= 400 &&
-      response.status < 500 &&
-      response.status !== 408 &&
-      data.error_code === response.status
-    )
-      return rejected;
-  } catch {
-    /* No negative acknowledgement. Keep the durable reservation. */
-  }
-  return uncertain;
 }
 
 async function icons(r: Receiver) {
@@ -256,6 +192,7 @@ async function create(r: Mutation, job: Reservation) {
     )
       return uncertain;
     const id = result.message_thread_id;
+    if (book.removed?.[id]) return uncertain;
     if (!book.topics.includes(id)) book.topics.push(id);
     const row = label(book, id);
     if (
@@ -289,7 +226,7 @@ type Change =
 // An older replay never displaces a newer request for the same field.
 function checkChange(book: Book, r: Mutation, item: Change) {
   const { id } = item;
-  if (!book.topics.includes(id)) return conflict;
+  if (!book.topics.includes(id) || book.removed?.[id]) return conflict;
   const row = book.labels?.[id];
   const icon = "icon" in item;
   const event = icon ? row?.iconEvent : row?.event;
@@ -403,7 +340,9 @@ async function handoff(r: Mutation, input: TopicInput) {
   const id = input.id!;
   const note = input.note!;
   const topic = await edit(address, (book) =>
-    book.topics.includes(id) ? describe(book, bot, id) : null,
+    book.topics.includes(id) && !book.removed?.[id]
+      ? describe(book, bot, id)
+      : null,
   );
   if (!topic || topic.archived || id === r.thread) return conflict;
   const state = await reserveNote(address, id, request, r.replay);
@@ -459,6 +398,7 @@ function sendTarget(book: Book, r: Receiver, id: number) {
   const row = book.labels?.[id];
   if (
     !book.topics.includes(id) ||
+    book.removed?.[id] ||
     row?.archived ||
     row?.closed ||
     row?.renameAttempt?.status === "uncertain" ||
@@ -549,6 +489,22 @@ function claim(book: Book, r: Receiver, input: TopicInput) {
 async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
   const { address, bot } = r;
   switch (input.action) {
+    case "delete": {
+      const auth = ctx.session?.auth;
+      const target = auth?.current?.attributes?.iva_delete_target;
+      if (
+        r.replay ||
+        typeof target !== "string" ||
+        target !== auth?.initiator?.attributes?.iva_delete_target
+      )
+        return denied;
+      return previewDeletion(
+        r,
+        input.id!,
+        target,
+        () => !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx),
+      );
+    }
     case "send":
       return sendText(r, input, ctx);
     case "handoff":
@@ -556,7 +512,7 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
     case "bind":
       return edit(address, (book) => {
         const id = input.id!;
-        if (!book.topics.includes(id)) return conflict;
+        if (!book.topics.includes(id) || book.removed?.[id]) return conflict;
         if (r.replay && book.labels?.[id]?.projectEvent !== r.message)
           return conflict;
         const row = label(book, id);
@@ -577,7 +533,7 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
     case "restore":
       return edit(address, (book) => {
         const id = input.id!;
-        if (!book.topics.includes(id)) return conflict;
+        if (!book.topics.includes(id) || book.removed?.[id]) return conflict;
         if (r.replay && book.labels?.[id]?.archiveEvent !== r.message)
           return conflict;
         const row = label(book, id);
@@ -626,6 +582,11 @@ export async function topicsExecute(
   const input = parsed.data;
   const r = receiver(ctx, deps.env ?? process.env, deps.fetchImpl ?? fetch);
   if (!r) return denied;
+  if (
+    input.action === "delete" &&
+    !ctx.session?.auth?.current?.attributes?.iva_delete_target
+  )
+    return denied;
   const { address, bot } = r;
   try {
     if (input.action === "link")
@@ -648,21 +609,13 @@ export async function topicsExecute(
         ...page(book, bot, input.query ?? "", !!input.archive, input.page ?? 1),
       }));
     if (input.action === "icons") return await icons(r);
-    // Serialize management per bot/owner across workers. The hot routing lock
-    // is separate, so delivery and event ingestion continue during HTTP calls.
-    const dir = join(dataDir(), "private-topics");
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const lock = join(dir, `${address.botId}-${address.chatId}.manage.lock`);
-    const held = await acquireLock(lock);
-    try {
+    return await manage(address, async () => {
       if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
       const state = await edit(address, (book) => claim(book, r, input));
       if (state === "conflict") return conflict;
       if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
       return await mutate({ ...r, replay: state === "replay" }, input, ctx);
-    } finally {
-      releaseLock(lock, held);
-    }
+    });
   } catch {
     return uncertain;
   }

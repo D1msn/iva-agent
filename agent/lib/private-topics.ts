@@ -97,6 +97,7 @@ export type TopicChoice = {
   chatId: string;
   text: string;
   callbackId?: string;
+  silent?: true;
 };
 function choice(
   addr: Address,
@@ -234,6 +235,7 @@ export async function routePrivateTopic(
   update: Raw,
   bot: Bot | null,
   env = process.env,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<TopicChoice | undefined> {
   const cb = isRecord(update.callback_query) ? update.callback_query : null;
   const msg = cb ? cb.message : update.message;
@@ -261,6 +263,31 @@ export async function routePrivateTopic(
     from.id !== msg.chat.id
   )
     return;
+  // Reserved callbacks never become model input or generic button text.
+  if (cb && typeof cb.data === "string" && cb.data.startsWith("iva_td:")) {
+    let text = "Подтверждение недействительно.";
+    if (
+      typeof cb.id === "string" &&
+      cb.id &&
+      !hasForeignOrigin(msg) &&
+      msg.edit_date === undefined &&
+      isRecord(msg.from) &&
+      msg.from.is_bot === true &&
+      String(msg.from.id) === addr.botId &&
+      cb.inline_message_id === undefined &&
+      Object.keys(update).every(
+        (k) => k === "update_id" || k === "callback_query",
+      )
+    ) {
+      const { confirmTopicDeletion } = await import("./topic-deletion.ts");
+      text = await confirmTopicDeletion(addr, cb.data, msg, env, fetchImpl);
+    }
+    return {
+      chatId: addr.chatId,
+      callbackId: (typeof cb.id === "string" && cb.id) || "invalid",
+      text,
+    };
+  }
   if (
     cb &&
     (!isRecord(msg.from) ||
@@ -339,6 +366,12 @@ export async function routePrivateTopic(
           observe(book, wire, id, created, data);
         return;
       }
+      // Any later owner message (including /stop or a correction in a
+      // different thread) also revokes a preview still in flight.
+      if (!cb && id > (book.latestOwner ?? 0)) {
+        book.latestOwner = id;
+        if (book.deletion && book.deletion.request < id) delete book.deletion;
+      }
       const active =
         env.TELEGRAM_PRIVATE_TOPICS === "on" ||
         book.topics.length > 0 ||
@@ -363,6 +396,8 @@ export async function routePrivateTopic(
       else if (update.callback_query === undefined && freshGeneralPost(msg))
         target = null;
       if (target === undefined) return active ? ask() : undefined;
+      if (target !== null && book.removed?.[target])
+        return { chatId: addr.chatId, text: "", silent: true } as const;
       // A repeated update may confirm its own address, never overwrite it.
       if (
         (target === null && msg.is_topic_message === true) ||
