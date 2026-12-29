@@ -673,6 +673,9 @@ function createWorld(t: TestContext, options: { env?: boolean } = {}): World {
     INSTALL_DIR: install,
     BRANCH: "main",
     REPO_URL: remote,
+    // Only the explicit pending-reboot scenarios should see that flag. Never
+    // read the build host's /var/run/reboot-required in an installer fixture.
+    IVA_REBOOT_FLAG: join(dir, "reboot-required"),
     IVA_TEST_CALLS: runOptions.calls ?? defaultCalls,
     IVA_TEST_NPM_PREFIX: npmPrefix,
     IVA_TEST_RECORDER: RECORDER_PATH,

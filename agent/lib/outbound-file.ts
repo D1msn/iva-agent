@@ -27,8 +27,7 @@ export type Readable = {
 const fail = (error: string): SendFileFailure => ({ ok: false, error });
 
 const OUTSIDE =
-  "отправлять можно только файлы из Vault и временного каталога: положи файл в " +
-  "vault/attachments/<дата>/ и вызови send_file ещё раз";
+  "Для send_file выбери файл из вложений Vault за нужную дату или временного каталога.";
 
 // Во временном каталоге лежат копии .env установщика и мастера и system.md Claude CLI:
 // такие имена не уходят, где бы ни лежали.
@@ -103,7 +102,7 @@ function refuseFile(
   // Жёсткая ссылка - тот же файл под другим именем: .env, связанный в Vault, не уходит.
   if (info.nlink > 1)
     return fail(
-      `${path} - жёсткая ссылка на другой файл; скопируй его в vault/attachments/<дата>/`,
+      "Для жёсткой ссылки нужна отдельная копия файла во вложениях Vault.",
     );
   if (info.size > maxBytes)
     return fail(
@@ -132,7 +131,7 @@ export async function readAllowed(
   } catch {
     return fail(
       roots.some((root) => inside(root, resolved))
-        ? `файл не найден: ${path}`
+        ? "Проверь имя и расположение файла во вложениях или временном каталоге."
         : OUTSIDE,
     );
   }

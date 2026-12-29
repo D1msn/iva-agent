@@ -547,3 +547,22 @@ void test("no local command bypasses the agent; the direct webhook preserves the
   assert.ok(update?.kind === "message");
   assert.equal(update.message.messageThreadId, 91);
 });
+
+void test("the legacy group ledger never acknowledges a private topic carrier", async () => {
+  const { completedLegacyPrefix } = await import("./legacy-batch.ts");
+  const item = {
+    version: 1,
+    updateId: 37,
+    update: {
+      update_id: 37,
+      message: {
+        chat: { type: "private", id: 41 },
+        message_thread_id: 22,
+        from: { id: 41, is_bot: false },
+        message_id: 23,
+        text: "private",
+      },
+    },
+  };
+  assert.equal(completedLegacyPrefix("41:22", [item], 0), 0);
+});

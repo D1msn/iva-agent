@@ -8,6 +8,7 @@ import { noticeSender } from "./outbox.ts";
 import { chatKeyOf, getChatStatus } from "./run-status.ts";
 import {
   bind,
+  privatePostId,
   edit,
   named,
   key,
@@ -16,7 +17,6 @@ import {
   type Address,
   type Book,
 } from "./private-topic-book.ts";
-import { privatePostId } from "./private-topics.ts";
 import {
   api,
   manage,

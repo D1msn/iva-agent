@@ -1,7 +1,8 @@
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
@@ -41,14 +42,13 @@ void test("private topic requests through the poller and a reused live session",
     join(root, "agent/instructions.md"),
   );
   for (const file of [
-    "channels/telegram",
-    "tools/topics",
-    "instructions/42-topic-handoff",
-  ])
-    writeFileSync(
-      join(root, "agent", `${file}.ts`),
-      `export {default} from ${JSON.stringify(join(process.cwd(), "agent", `${file}.ts`))};`,
-    );
+    new URL("../agent/channels/telegram.ts", import.meta.url),
+    new URL("../agent/tools/topics.ts", import.meta.url),
+    new URL("../agent/instructions/42-topic-handoff.ts", import.meta.url),
+    new URL("../agent/instructions/09-private-topics.ts", import.meta.url),
+  ]) {
+    symlinkSync(file, join(root, relative(process.cwd(), fileURLToPath(file))));
+  }
   type Raw = Record<string, unknown>;
   type Plan = Raw | ((prompt: unknown) => Raw);
   const plans: Plan[] = [];
@@ -397,6 +397,7 @@ void test("private topic requests through the poller and a reused live session",
     code: `text(await tools.topics(${JSON.stringify(create)}))`,
   });
   assert.match(prompts.at(-1)!, /Call topics directly/u);
+  assert.match(prompts.at(-1)!, /Never overlap copies/u);
   assert.deepEqual(creations, []);
   // Reply in General: Telegram omits both thread fields. The original bot
   // post is known from a receipt, not from its contents or the last session.

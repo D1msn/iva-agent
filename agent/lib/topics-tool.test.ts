@@ -1766,3 +1766,38 @@ void test("a complete batch can be chained by its returned IDs, a lost receipt s
     ],
   );
 });
+
+void test("a routing receipt is not a transferable post or a global layout capability", async () => {
+  const { api, conflict } = await import("./topic-api.ts");
+  const { catalogue } = await import("./topic-catalogue.ts");
+  const { select } = await import("./topic-messages.ts");
+  const { recordPost } = await import("./topic-records.ts");
+  const { confirmTopicDeletion } = await import("./topic-deletion.ts");
+  const { reserveNote } = await import("./topic-handoff.ts");
+  const r = {
+    bot: { isPrimary: true, botId: "77", token: "77:test" },
+    address: { botId: "77", chatId: "41" },
+    revision: 70,
+    fetchImpl: () => {
+      throw new Error("unexpected request");
+    },
+  };
+  const book = {
+    version: 1 as const,
+    topics: [13, 14, 15],
+    messages: { 50: 13 },
+    removed: { 15: "uncertain" as const },
+  };
+  assert.equal(catalogue(book, r.bot, { action: "catalogue" }).total, 2);
+  const copy = topicInput.parse({ action: "copy", id: 14, messages: [50] });
+  assert.equal(select(book, r, copy), undefined);
+  recordPost(book, 50, 13, "owner", { text: "source" });
+  assert.deepEqual(select(book, r, copy)?.ids, [50]);
+  assert.equal(select(book, r, { ...copy, id: 15 }), undefined);
+  assert.equal(await api(r, "setMySettings", {}), conflict);
+  assert.match(
+    await confirmTopicDeletion(r.address, "yes", {}, {}, r.fetchImpl),
+    /Нового удаления нет/u,
+  );
+  await assert.rejects(reserveNote(r.address, 1, 70, false), /Invalid target/u);
+});

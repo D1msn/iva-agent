@@ -90,6 +90,37 @@ export const revision = (v: unknown): v is number =>
 export const positive = (n: unknown): n is number =>
   isSafeInteger(n) && n > 0 && n < 2 ** 52;
 export const named = (n: unknown): n is number => positive(n) && n !== 1;
+// A successful HTTP exchange alone is not a receipt. The authenticated bot
+// endpoint identifies the sender; Telegram's optional `from` must agree.
+export function privatePostId(
+  raw: unknown,
+  botId: string | null,
+  chatId: string,
+  thread: Topic,
+) {
+  if (!isRecord(raw) || raw.ok !== true || !isRecord(raw.result)) return;
+  const m = raw.result;
+  if (
+    !positive(m.message_id) ||
+    !isRecord(m.chat) ||
+    !positive(m.chat.id) ||
+    String(m.chat.id) !== chatId ||
+    m.chat.type !== "private" ||
+    (m.from !== undefined &&
+      (!isRecord(m.from) ||
+        !positive(m.from.id) ||
+        String(m.from.id) !== botId ||
+        m.from.is_bot !== true)) ||
+    (m.is_topic_message !== undefined &&
+      m.is_topic_message !== (thread !== null)) ||
+    (thread === null
+      ? m.message_thread_id !== undefined && m.message_thread_id !== 1
+      : !named(thread) || m.message_thread_id !== thread)
+  )
+    return;
+  return m.message_id;
+}
+
 export const scope = (
   bot: Bot | null,
   chatId: unknown,

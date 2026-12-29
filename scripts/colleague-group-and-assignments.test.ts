@@ -2693,7 +2693,12 @@ test("Core: public Telegram topic is continuous across receivers, reply, restart
         ok: true,
         result: {
           message_id: ++postedId,
-          chat: { ...chat, id: call.body.chat_id },
+          // Private replies require a genuine private-chat receipt, not the
+          // supergroup envelope used by the preceding public topic turns.
+          chat:
+            Number(call.body.chat_id) > 0
+              ? { type: "private", id: Number(call.body.chat_id) }
+              : { ...chat, id: call.body.chat_id },
           text: call.body.text,
         },
       },

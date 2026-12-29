@@ -2,6 +2,7 @@
 // /stop в мосте использует текущую пару. Оба пути зовут cancel-роут канала.
 // Принятую отмену подтверждает терминальное событие хода в run-status.
 
+import { named, scope } from "./private-topic-book.ts";
 import { requestTelegramCancel } from "./telegram-cancel-client.ts";
 import { verifyTelegramRequest } from "eve/channels/telegram";
 import { localCancelUrl } from "./telegram-cancel-route.ts";
@@ -276,8 +277,6 @@ export async function handleTelegramDraftStop(
   const thread = event.message_thread_id;
   const primary = thread === undefined ? null : resolveTelegramBot(null);
   if (thread !== undefined) {
-    // Root Stop must remain usable independently of the outbound gate.
-    const { named, scope } = await import("./private-topic-book.ts");
     if (
       !named(thread) ||
       botId !== null ||

@@ -124,7 +124,7 @@ export async function operate(r: Mutation, input: TopicInput) {
     if (!form)
       return {
         ok: false,
-        error: "Нужен безопасный файл в attachments/ или /tmp/iva/.",
+        error: "Выбери безопасный файл из вложений или временного каталога.",
       };
   }
   if (input.action === "edit") {

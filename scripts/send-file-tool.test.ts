@@ -92,7 +92,8 @@ function withChatEnv(
 const run = (input: SendFileInput, ctx: ToolContext) =>
   sendFileTool.execute(input, ctx) as Promise<SendFileAnswer>;
 
-const REFUSAL = /vault\/attachments\/<дата>\/.*send_file/;
+const REFUSAL =
+  /^Для send_file выбери файл из вложений Vault за нужную дату или временного каталога\.$/u;
 
 void test("файл из Vault уходит документом в чат и тему хода", async (t) => {
   const calls = stubFetch(t);
@@ -171,7 +172,10 @@ void test("нет файла и каталог вместо файла - пон�
     turnCtx({ chat_id: "1" }),
   );
   assert.equal(missing.ok, false);
-  assert.match(missing.ok ? "" : missing.error, /не найден/);
+  assert.equal(
+    missing.ok ? "" : missing.error,
+    "Проверь имя и расположение файла во вложениях или временном каталоге.",
+  );
   const directory = await run(
     { path: "attachments/2026-09-24" },
     turnCtx({ chat_id: "1" }),
@@ -699,4 +703,19 @@ void test("a fired task's file uses its stored topic, never a different firing o
   assert.equal(calls.length, 1);
   assert.equal(calls[0].form.get("chat_id"), "41");
   assert.equal(calls[0].form.get("message_thread_id"), "82");
+});
+
+void test("a background reminder without an identity cannot fall through to a private file transfer", async () => {
+  const { backgroundFile } = await import("../agent/lib/helper-file.ts");
+  const { readAllowed } = await import("../agent/lib/outbound-file.ts");
+  const reminder = {
+    authenticator: "iva-bearer",
+    attributes: { iva_turn: "reminder" },
+  };
+  const ctx = {
+    session: { auth: { current: reminder, initiator: reminder } },
+  } as unknown as ToolContext;
+  await assert.rejects(backgroundFile(ctx), /Не отправляй/u);
+  const file = await readAllowed("attachments/2026-09-24/nope.pdf", 1024);
+  assert.ok("ok" in file && !file.ok && !file.error.includes("nope.pdf"));
 });
