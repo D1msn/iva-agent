@@ -170,10 +170,16 @@ void test("general decisions stay; ambiguity, invalid output, duplicate binding 
     "Как дела?",
     "Вспомнил Control Center",
     "Сравни подходы Control Center и Accounts",
+    "Для Control Center предложи меню навигации.\nТолько здесь, без переноса.",
   ]) {
     const event = incoming({ text });
     const count = sent.length;
-    await route(event, () => Promise.resolve('{"intent":"general"}'));
+    let input = "";
+    await route(event, (prompt) => {
+      input = prompt;
+      return Promise.resolve('{"intent":"general"}');
+    });
+    assert.partialDeepStrictEqual(JSON.parse(input), { message: text });
     await route(event);
     assert.equal(sent.length, count + 1);
     assert.equal(chatKey(sent.at(-1)!), "42:");
