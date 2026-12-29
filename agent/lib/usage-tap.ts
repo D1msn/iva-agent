@@ -136,7 +136,7 @@ function cacheMarked(block: unknown): boolean {
 }
 
 type TapRow = {
-  readonly source: "compaction" | "vision";
+  readonly source: "compaction" | "vision" | "general-route";
   readonly model: string;
   readonly label?: UsageLabel;
 };

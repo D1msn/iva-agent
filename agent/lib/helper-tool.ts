@@ -44,13 +44,17 @@ export function helperAuth(ctx: {
   )
     return null;
   const id = init.attributes.chat_id,
-    threadId = init.attributes.message_thread_id;
+    threadId =
+      init.attributes.iva_execution_thread ?? init.attributes.message_thread_id;
   const colleague = init.attributes.bot_id;
   if (
     typeof id !== "string" ||
     !id ||
     current.attributes.chat_id !== id ||
-    current.attributes.message_thread_id !== threadId ||
+    current.attributes.message_thread_id !==
+      init.attributes.message_thread_id ||
+    current.attributes.iva_execution_thread !==
+      init.attributes.iva_execution_thread ||
     current.attributes.bot_id !== colleague ||
     (colleague !== undefined && !validTelegramBotId(colleague)) ||
     (threadId !== undefined && typeof threadId !== "string") ||

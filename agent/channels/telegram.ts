@@ -147,6 +147,7 @@ import {
   preparePeerBotWebhookRequest,
   TELEGRAM_ACCEPTANCE_ROUTE,
   wrapTelegramQueueOnMessage,
+  acceptedProject,
   telegramTurnPolicy,
 } from "../lib/telegram-acceptance.js";
 import {
@@ -794,6 +795,7 @@ export function createTelegramChannel(
 
   const telegram = telegramChannel({
     turnBlocked: stopped,
+    executionThread: () => acceptedProject()?.thread,
     botUsername: getEnv().TELEGRAM_BOT_USERNAME,
     // Картинку/файл НЕ суём в запрос к модели (это и ломалось: octet-stream → reject, потом
     // инлайн → Bad Request от провайдера, плюс привязка к конкретному vision-API). "disabled" →
@@ -1273,7 +1275,7 @@ export function createTelegramChannel(
       const tg = bot ? wrapTelegramHandle(ctx.telegram, bot) : ctx.telegram;
       const chatKey = chatKeyOf(
         message.chat.id,
-        message.messageThreadId,
+        tg.messageThreadId,
         colleagueId,
       );
       const key = discussionKey(message.chat.id, message.messageThreadId);
@@ -1291,6 +1293,7 @@ export function createTelegramChannel(
         chatKey,
         message,
         runTelegramInbound(message, {
+          execution: acceptedProject(),
           ...(colleagueId !== null ? { botId: colleagueId } : {}),
           ...(bot?.botId ? { selfBotId: bot.botId } : {}),
           ...(bot?.token ? { botToken: bot.token } : {}),

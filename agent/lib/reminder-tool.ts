@@ -54,10 +54,12 @@ export function chatOfTurn(ctx: {
 }): ReminderChat | null {
   const attributes = ctx.session?.auth?.current?.attributes;
   if (attributes === null || typeof attributes !== "object") return null;
-  const { chat_id: id, message_thread_id: thread } = attributes as Record<
-    string,
-    unknown
-  >;
+  const {
+    chat_id: id,
+    message_thread_id: source,
+    iva_execution_thread: execution,
+  } = attributes as Record<string, unknown>;
+  const thread = execution ?? source;
   if (typeof id !== "string" || id.trim() === "") return null;
   const botId = colleagueBotIdOfTurn(
     ctx as Parameters<typeof colleagueBotIdOfTurn>[0],

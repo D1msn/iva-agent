@@ -278,6 +278,8 @@ export interface TelegramChannelConfig {
     | SessionAuthContext
     | null
     | Promise<AuthPrincipal | SessionAuthContext | null>;
+  /** A verified local dispatch override. The message and Telegram context still describe the source. */
+  readonly executionThread?: () => number | undefined;
   readonly onMessage?: (
     ctx: TelegramContext,
     message: TelegramMessage,
@@ -965,7 +967,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                 msg.chat.type === "private"
                   ? null
                   : (msg.replyToMessage?.messageId ?? msg.messageId),
-              messageThreadId: msg.messageThreadId ?? null,
+              messageThreadId: config.executionThread?.() ?? msg.messageThreadId ?? null,
               triggeringUserId: msg.from?.id ?? null,
               ...(msg.chat.type === "private" ? {} : { triggeringMessageId: msg.messageId }),
             };

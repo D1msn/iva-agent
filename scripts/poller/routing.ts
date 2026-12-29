@@ -453,7 +453,8 @@ export async function routeMessageUpdate(
       otherBotGroupBusy ||
       inFlight.has(key) ||
       queueCountImpl(queue, key) > 0 ||
-      (turnPolicy === "queue" && runningImpl(key));
+      ((turnPolicy === "queue" || update.iva_execution_thread !== undefined) &&
+        runningImpl(key));
     if (mustQueue) {
       const shouldQueueOptions = {
         allowedUserIds,
@@ -495,7 +496,7 @@ export async function routeMessageUpdate(
       const silentGroupQueue =
         otherBotGroupBusy ||
         (colleaguesEnabled && groupCoordKeyOf(key) !== null);
-      if (!silentGroupQueue) {
+      if (!silentGroupQueue && update.iva_execution_thread === undefined) {
         await acknowledgeImpl(update, queued.count);
       }
       return "queued";

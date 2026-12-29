@@ -128,6 +128,7 @@ void test("private topic requests through the poller and a reused live session",
   const previews: Raw[] = [];
   const deletions: Raw[] = [];
   const alerts: string[] = [];
+  const answers: Raw[] = [];
   let post = 800;
   let host = "";
   t.mock.method(
@@ -147,6 +148,7 @@ void test("private topic requests through the poller and a reused live session",
       assert.ok(typeof init?.body === "string");
       const body = JSON.parse(init.body) as Raw;
       if (body.reply_markup) keyboards.push(body.reply_markup);
+      if (method === "sendMessage" && body.text === "done") answers.push(body);
       if (method === "getForumTopicIconStickers")
         return Response.json({
           ok: true,
@@ -777,4 +779,111 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(prompts.length, steps);
   assert.deepEqual(deletions, [{ chat_id: "42", message_thread_id: 151 }]);
   assert.equal(alerts.filter((x) => x.includes("удалены")).length, 1);
+
+  // Reuse the pre-restart named session. Telegram metadata, permissions and
+  // the General session must all remain those of their actual origins.
+  const { edit, label } = await import("../agent/lib/private-topic-book.ts");
+  const address = { botId: "66", chatId: "42" };
+  await edit(address, (b) => {
+    const row = label(b, thread);
+    Object.assign(row, {
+      project: "Control Center",
+      projectEvent: seq,
+      profileEvent: seq,
+      profile: {
+        description:
+          "Проектирование навигации агентов в пределах рабочего каталога",
+      },
+    });
+  });
+  process.env.TELEGRAM_GENERAL_ROUTING = "on";
+  const generalBefore = srv.sessions.resolveByToken("42::")!;
+  const oldGeneralSize = generalBefore.events.length;
+  const goal =
+    "Продолжи проектировать путь агентов из Work-rasoft к документации вложенных проектов";
+  const event: TelegramQueueUpdate = {
+    update_id: ++seq,
+    message: {
+      chat,
+      from,
+      message_id: seq,
+      date: Math.floor(Date.now() / 1000),
+      text: goal,
+    },
+  };
+  const admitted: TelegramQueueUpdate[] = [];
+  const questions: string[] = [];
+  let decisions = 0;
+  const receive = () =>
+    processTelegramUpdate(event, 0, {
+      saveOffsetImpl: () => Promise.resolve(),
+      askTopicImpl: (pick) => {
+        questions.push(pick.text);
+        return Promise.resolve();
+      },
+      classifyImpl: (input) => {
+        decisions++;
+        const { profiles } = JSON.parse(input) as {
+          profiles: { slot: number; project: string }[];
+        };
+        const slot = profiles.find((r) => r.project === "Control Center")?.slot;
+        return Promise.resolve(
+          JSON.stringify({ intent: "work", slots: [slot] }),
+        );
+      },
+      admitImpl: (u) =>
+        admitTelegramUpdate(u, {
+          enqueueImpl: (key, candidate) => {
+            assert.equal(key, `42:${thread}:42`);
+            const batch = selectReadyInboxBatch(
+              key,
+              [{ version: 1, updateId: seq, enqueuedAt: 1, update: candidate }],
+              99999,
+            );
+            assert.ok(batch);
+            admitted.push(batch.update);
+            return Promise.resolve();
+          },
+        }),
+    });
+  await receive();
+  await receive();
+  assert.deepEqual(questions, []);
+  assert.equal(decisions, 1);
+  assert.equal(admitted.length, 1);
+  assert.equal(admitted[0].message?.message_thread_id, undefined);
+  const lastStep = prompts.length;
+  const lastAnswer = answers.length;
+  assert.equal(await deliver(admitted[0], { retry: false }), true);
+  assert.equal(await deliver(admitted[0], { retry: false }), "handled");
+  await until(
+    () =>
+      prompts.length > lastStep &&
+      restored.status !== "running" &&
+      answers.length > lastAnswer,
+  );
+  assert.equal(prompts.length, lastStep + 1);
+  assert.equal(answers.length, lastAnswer + 1);
+  assert.equal(answers.at(-1)?.message_thread_id, thread);
+  assert.equal(srv.sessions.resolveByToken(`42:${thread}:`)?.id, restored.id);
+  assert.equal(generalBefore.events.length, oldGeneralSize);
+  assert.equal(await edit(address, (b) => b.messages[seq]), null);
+  assert.equal(
+    restored.auth?.current?.attributes?.message_thread_id,
+    undefined,
+  );
+  assert.equal(
+    restored.auth?.current?.attributes?.iva_execution_thread,
+    String(thread),
+  );
+  assert.equal(restored.auth?.current?.attributes?.iva_topic_source, undefined);
+  assert.equal(
+    restored.auth?.current?.attributes?.iva_delete_target,
+    undefined,
+  );
+  assert.equal(restored.auth?.current?.attributes?.untrusted_source, "true");
+  assert.ok(prompts[lastStep].includes(goal));
+  assert.ok(prompts[lastStep].includes("Source: owner in General"));
+  assert.ok(prompts[lastStep].includes("Control Center"));
+  assert.ok(!prompts[lastStep].includes(request));
 });

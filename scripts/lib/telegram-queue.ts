@@ -66,6 +66,8 @@ export type TelegramCallbackQuery = {
 };
 
 export type TelegramQueueUpdate = {
+  // Internal Bridge metadata only. Never change message.message_thread_id.
+  iva_execution_thread?: number;
   update_id: number;
   message?: TelegramQueueMessage;
   callback_query?: TelegramCallbackQuery;
@@ -160,6 +162,11 @@ export function isTelegramQueueUpdate(
     "update_id" in value &&
     Number.isSafeInteger(value.update_id) &&
     optionalField(value, "message", isTelegramQueueMessage) &&
+    optionalField(
+      value,
+      "iva_execution_thread",
+      (v) => Number.isSafeInteger(v) && Number(v) > 1 && Number(v) < 2 ** 52,
+    ) &&
     optionalField(value, "callback_query", isTelegramCallbackQuery) &&
     // Поля «стопа» сверяет handleTelegramDraftStop и непонятный стоп игнорирует. Здесь —
     // только объект: 16.10.2026 живой стоп не прошёл строгую проверку по документации

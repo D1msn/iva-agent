@@ -82,7 +82,7 @@ export function collectorKeyFor(
   const chatId = message?.chat?.id;
   const fromId = message?.from?.id;
   if (chatId === undefined || fromId === undefined) return null;
-  const base = `${chatId}:${message!.message_thread_id ?? ""}:${fromId}`;
+  const base = `${chatId}:${update?.iva_execution_thread ?? message!.message_thread_id ?? ""}:${fromId}`;
   return botScopedKey(base, botIdFromUpdate(update));
 }
 
@@ -117,6 +117,7 @@ export function deliveredAlone(update: TelegramCollectUpdate): boolean {
   // Wake and outcome IDs also carry their own auth semantics. Never merge
   // them with a human message in the same topic, even within the quiet window.
   if (
+    update.iva_execution_thread !== undefined ||
     update.message?.from?.id === undefined ||
     update.update_id < 0 ||
     update.update_id >= 2 ** 52

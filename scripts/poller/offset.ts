@@ -11,6 +11,7 @@ import {
 
 type ErrorLike = { code?: unknown; message?: unknown };
 type TelegramUpdate = {
+  iva_execution_thread?: number;
   stopped_message_generation?: {
     chat: { id: string | number };
     message_thread_id?: number;
@@ -110,7 +111,7 @@ function chatKey(update: TelegramUpdate) {
     update.stopped_message_generation;
   const chatId = msg?.chat?.id;
   if (chatId === undefined) return null;
-  const threadId = msg?.message_thread_id;
+  const threadId = update.iva_execution_thread ?? msg?.message_thread_id;
   const base = `${String(chatId)}:${String(threadId ?? "")}`;
   return botScopedKey(base, botIdFromUpdate(update));
 }

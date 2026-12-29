@@ -1,3 +1,4 @@
+import { claimGeneral, type ProjectExecution } from "./general-route.ts";
 import { normalizeGroupThread } from "../../packages/telegram-bots/address.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
@@ -9,6 +10,7 @@ import type {
   TelegramMessage,
 } from "eve/channels/telegram";
 import {
+  type TopicChoice,
   privateTopicService,
   rememberPrivatePost,
   routePrivateTopic,
@@ -63,7 +65,12 @@ export {
   telegramTurnPolicy,
 };
 
-type ReceiptContext = { receipt: string | null; handled: boolean };
+type ReceiptContext = {
+  receipt: string | null;
+  handled: boolean;
+  execution?: ProjectExecution;
+};
+export const acceptedProject = () => receiptContext.getStore()?.execution;
 // A saved mixed item has one Telegram id. Prefixes use a separate namespace;
 // the final slice records the ordinary id, covering all prefixes on replay.
 type CompletionId = number | `part:${number}:${number}`;
@@ -85,6 +92,7 @@ type TelegramReroute = {
   state: TelegramChannelState & { chatId: string };
 };
 type RequestMetadata = {
+  routed?: Record<string, unknown>;
   botId: string | null;
   receipt: string | null;
   reroute: TelegramReroute | null;
@@ -199,6 +207,40 @@ function rebuildJsonRequest(request: Request, body: unknown): Request {
   });
 }
 
+async function clarifyTopic(
+  bot: TelegramBotConfig,
+  pick: TopicChoice,
+  options: Pick<AcceptedWebhookOptions, "apiBaseUrl" | "fetchImpl">,
+  env: NodeJS.ProcessEnv,
+) {
+  try {
+    const response = await callTelegramApi({
+      apiBaseUrl: options.apiBaseUrl,
+      botToken: bot.token,
+      fetch: (url, init) =>
+        (options.fetchImpl ?? fetch)(url, {
+          ...init,
+          signal: AbortSignal.timeout(10000),
+        }),
+      method: pick.callbackId ? "answerCallbackQuery" : "sendMessage",
+      body: pick.callbackId
+        ? {
+            callback_query_id: pick.callbackId,
+            text: pick.text,
+            show_alert: true,
+          }
+        : {
+            chat_id: pick.chatId,
+            text: pick.text,
+          },
+    });
+    if (!pick.callbackId && response.ok)
+      await rememberPrivatePost(bot, pick.chatId, null, response.body, env);
+  } catch {
+    console.warn("[telegram] private clarification unavailable");
+  }
+}
+
 /**
  * Готовит входящий webhook-запрос для eve, не изменяя код eve/:
  *   1) всегда удаляет внешнее поле `iva_peer_bot_from` (защита от подделки);
@@ -214,6 +256,7 @@ export async function preparePeerBotWebhookRequest(
   options: {
     readonly resolvedBot: TelegramBotConfig | null;
     readonly authenticated?: boolean;
+    readonly internalRoute?: boolean;
     readonly env?: NodeJS.ProcessEnv;
     readonly settingsFile?: string;
     readonly assignmentsFile?: string;
@@ -236,6 +279,19 @@ export async function preparePeerBotWebhookRequest(
       duplicateAssignment: false,
     };
   }
+  if (
+    isRecord(body) &&
+    Object.hasOwn(body, "iva_execution_thread") &&
+    !options.internalRoute
+  )
+    return {
+      request,
+      peerBot: null,
+      assignmentId: null,
+      assignmentIds: [],
+      duplicateAssignment: false,
+      topicHandled: true,
+    };
   // A queued update is already bound to a FIFO / stop key. Never reevaluate
   // it using newer observations (including a later switch to topic mode).
   if (
@@ -255,32 +311,7 @@ export async function preparePeerBotWebhookRequest(
     const before = isRecord(message) ? message.message_thread_id : undefined;
     const pick = await routePrivateTopic(body, bot, env, options.fetchImpl);
     if (pick && !pick.silent) {
-      try {
-        const response = await callTelegramApi({
-          apiBaseUrl: options.apiBaseUrl,
-          botToken: bot.token,
-          fetch: (url, init) =>
-            (options.fetchImpl ?? fetch)(url, {
-              ...init,
-              signal: AbortSignal.timeout(10000),
-            }),
-          method: pick.callbackId ? "answerCallbackQuery" : "sendMessage",
-          body: pick.callbackId
-            ? {
-                callback_query_id: pick.callbackId,
-                text: pick.text,
-                show_alert: true,
-              }
-            : {
-                chat_id: pick.chatId,
-                text: pick.text,
-              },
-        });
-        if (!pick.callbackId && response.ok)
-          await rememberPrivatePost(bot, pick.chatId, null, response.body, env);
-      } catch {
-        console.warn("[telegram] private clarification unavailable");
-      }
+      await clarifyTopic(bot, pick, options, env);
     }
     if (pick || privateTopicService(body.message, bot, env)) {
       return {
@@ -510,7 +541,11 @@ export function wrapTelegramQueueOnMessage(
     const colleagueId = botIdFromUpdate({ message: raw });
     traceInboundOutcome(
       message,
-      chatKeyOf(message.chat.id, message.messageThreadId, colleagueId),
+      chatKeyOf(
+        message.chat.id,
+        acceptedProject()?.thread ?? message.messageThreadId,
+        colleagueId,
+      ),
       result?.context,
       result !== null && result !== undefined,
     );
@@ -543,6 +578,9 @@ async function metadataFromRequest(
     const botId = validHeaderBotId ?? botIdFromUpdate(body);
     return {
       botId,
+      ...(isRecord(body) && Object.hasOwn(body, "iva_execution_thread")
+        ? { routed: body }
+        : {}),
       receipt: validReceipt(receipt) ? receipt : null,
       replayPart:
         validReceipt(receipt) &&
@@ -686,6 +724,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
   const env = options.env ?? process.env;
   const {
     botId: requestedBotId,
+    routed,
     receipt,
     reroute: originalReroute,
     updateId,
@@ -698,6 +737,15 @@ export async function handleAcceptedTelegramWebhook<TState>(
       : updateId;
   const authenticated = hasValidWebhookSecret(request, env);
   const resolvedBot = resolveTelegramBot(requestedBotId, env);
+  if (
+    routed &&
+    (!authenticated ||
+      !receipt ||
+      !resolvedBot?.isPrimary ||
+      requestedBotId !== null ||
+      request.headers.get("x-iva-queued-address") !== "1")
+  )
+    return new Response("unauthorized", { status: 401 });
   if (requestedBotId !== null && authenticated && resolvedBot === null) {
     return new Response(`unknown Telegram bot ${requestedBotId}`, {
       status: 404,
@@ -741,6 +789,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
     authenticated,
     env,
     settingsFile: options.settingsFile,
+    internalRoute: !!routed,
     assignmentsFile: options.assignmentsFile,
     apiBaseUrl: options.apiBaseUrl,
     fetchImpl: options.fetchImpl,
@@ -791,6 +840,28 @@ export async function handleAcceptedTelegramWebhook<TState>(
   const processing = receiptContext.run(
     { receipt, handled: false },
     async () => {
+      if (routed) {
+        const route = await claimGeneral(routed, resolvedBot, env);
+        if (!route || "stale" in route) {
+          if (route && resolvedBot) {
+            // Claimed before sending: no retry after an uncertain delivery.
+            await clarifyTopic(
+              resolvedBot,
+              {
+                chatId: route.chatId,
+                text: "Тема изменилась или недоступна. Работу не начинала. Повтори просьбу в нужной теме.",
+              },
+              options,
+              env,
+            );
+          }
+          return new Response(null, {
+            status: 204,
+            headers: { [TELEGRAM_ACCEPTANCE_KIND_HEADER]: "handled" },
+          });
+        }
+        receiptContext.getStore()!.execution = route;
+      }
       const background: Promise<unknown>[] = [];
       let accepted = false;
       let closedSession = false;
@@ -807,7 +878,9 @@ export async function handleAcceptedTelegramWebhook<TState>(
               ? {
                   ...options,
                   state: stateWithBot(options.state),
-                  turnPolicy: telegramTurnPolicy(),
+                  turnPolicy: routed
+                    ? ("queue" as const)
+                    : telegramTurnPolicy(),
                 }
               : {
                   ...options,

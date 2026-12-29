@@ -65,6 +65,17 @@ export type Book = {
   labels?: Record<string, Label>;
   pending?: Reservation[];
   latestOwner?: number;
+  generalRoutes?: Record<
+    string,
+    {
+      fingerprint: string;
+      update: number;
+      thread?: number;
+      stamp?: string;
+      admitted?: true;
+      claimed?: true;
+    }
+  >;
   deletion?: {
     request: number;
     thread: Topic;
@@ -216,6 +227,26 @@ export async function edit<T>(
       !book.topics.every(named) ||
       new Set(book.topics).size !== book.topics.length ||
       (book.latestOwner !== undefined && !positive(book.latestOwner)) ||
+      (book.generalRoutes !== undefined &&
+        (!isRecord(book.generalRoutes) ||
+          !Object.entries(book.generalRoutes).every(
+            ([id, r]) =>
+              positive(Number(id)) &&
+              String(Number(id)) === id &&
+              isRecord(r) &&
+              Number.isSafeInteger(r.update) &&
+              r.update >= 0 &&
+              r.update < 2 ** 52 &&
+              typeof r.fingerprint === "string" &&
+              /^[a-f0-9]{64}$/u.test(r.fingerprint) &&
+              (r.thread === undefined
+                ? r.stamp === undefined
+                : named(r.thread) &&
+                  typeof r.stamp === "string" &&
+                  /^[a-f0-9]{64}$/u.test(r.stamp)) &&
+              (r.admitted === undefined || r.admitted === true) &&
+              (r.claimed === undefined || r.claimed === true),
+          ))) ||
       (book.deletion !== undefined &&
         (!isRecord(book.deletion) ||
           !revision(book.deletion.request) ||
@@ -324,6 +355,9 @@ export async function edit<T>(
         .map(Number)
         .sort((a, b) => a - b);
       for (const id of ids.slice(0, -2048)) delete book.messages[id];
+      if (book.generalRoutes)
+        for (const id of Object.keys(book.generalRoutes))
+          if (book.messages[id] !== null) delete book.generalRoutes[id];
       if (book.posts)
         for (const id of Object.keys(book.posts))
           if (!Object.hasOwn(book.messages, id)) delete book.posts[id];

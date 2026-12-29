@@ -4,6 +4,12 @@ import {
   rememberPrivatePost,
   type TopicChoice,
 } from "#lib/private-topics.ts";
+import {
+  planGeneral,
+  type Classifier,
+  type GeneralDecision,
+} from "#lib/general-route.ts";
+import { classifyGeneral } from "./general-model.ts";
 import { reconcileDeferred } from "../lib/deferred-command.ts";
 import { chatHeld, chatState, listChatStatuses } from "#lib/run-status.ts";
 import { launchIvaCommand } from "./update-flow.ts";
@@ -259,6 +265,7 @@ export async function processTelegramUpdate(
     admitImpl = admitTelegramUpdate,
     topicBot = BOTS.find((b) => b.isPrimary) ?? null,
     askTopicImpl = askPrivateTopic,
+    classifyImpl = classifyGeneral,
     saveOffsetImpl = saveOffset,
     logImpl = log,
   }: {
@@ -266,6 +273,7 @@ export async function processTelegramUpdate(
     admitImpl?: typeof admitTelegramUpdate;
     topicBot?: TelegramBotConfig | null;
     askTopicImpl?: typeof askPrivateTopic;
+    classifyImpl?: Classifier;
     saveOffsetImpl?: (offset: number) => Promise<void>;
     logImpl?: (...args: unknown[]) => void;
   } = {},
@@ -273,6 +281,12 @@ export async function processTelegramUpdate(
   // Both polling loops enter here. A disk failure must retain the update,
   // not fall through to a model or the ordinary control retry/release policy.
   let consumed = false;
+  let generalEligible = false;
+  // Reserved for a local, durable decision. Never accept this from getUpdates.
+  if (Object.hasOwn(update, "iva_execution_thread")) {
+    await saveOffsetImpl(update.update_id + 1);
+    return { offset: update.update_id + 1, ingressBlocked: false };
+  }
   try {
     // Service events are not answers to an open wizard. Secret collection
     // and bridge-only flows still have priority on all actual user input.
@@ -286,6 +300,10 @@ export async function processTelegramUpdate(
         control.hasPendingPrivateInput(update.message)
       )
     ) {
+      generalEligible =
+        update.message?.chat?.type === "private" &&
+        (update.message.message_thread_id === undefined ||
+          update.message.message_thread_id === 1);
       const pick = await routePrivateTopic(update, topicBot);
       if (pick) {
         consumed = true;
@@ -319,15 +337,51 @@ export async function processTelegramUpdate(
   if (controlResult === "retry") {
     return { offset, ingressBlocked: true };
   }
-  if (controlResult) {
+  let decision: GeneralDecision | undefined;
+  if (!controlResult && generalEligible && topicBot && update.message) {
+    const msg = update.message;
+    try {
+      decision = await planGeneral(
+        update,
+        topicBot,
+        classifyImpl,
+        askTopicImpl,
+        () =>
+          control.hasPendingPrivateInput(msg) ||
+          queue.hasPrivateResetIntent(`${msg.chat?.id}:`),
+      );
+    } catch {
+      logImpl(
+        "General routing storage unavailable; retaining update",
+        update.update_id,
+      );
+      return { offset, ingressBlocked: true };
+    }
+  }
+  if (controlResult || decision?.consumed) {
     const nextOffset = update.update_id + 1;
     await saveOffsetImpl(nextOffset);
     return { offset: nextOffset, ingressBlocked: false };
   }
-  const admitted = await admitImpl(update);
+  const admitted = await admitImpl(
+    decision?.thread
+      ? { ...update, iva_execution_thread: decision.thread }
+      : update,
+  );
   // write-failed транзиентен: диск может ожить, повтор обязателен и вход ждёт.
   if (admitted === "write-failed") {
     return { offset, ingressBlocked: true };
+  }
+  if (decision) {
+    try {
+      await decision.admitted();
+    } catch {
+      logImpl(
+        "General routing admission not durable; retaining update",
+        update.update_id,
+      );
+      return { offset, ingressBlocked: true };
+    }
   }
   // unownable структурен и постоянен: повтор не сделает апдейт опознаваемым, а
   // задержанный offset крутит один и тот же батч вечно. Подтверждаем и идём дальше;
