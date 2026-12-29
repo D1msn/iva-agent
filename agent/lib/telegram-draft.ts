@@ -54,6 +54,14 @@ export type StatusResult = {
   answer: "" | "ok" | "gone" | "wait" | "error";
   error: string;
 };
+// A process issues unique IDs across concurrent chats and resumed turns.
+// A fresh random range on boot keeps old Stop updates out of the new range.
+// Bot API accepts int64; stay within JS exact integers.
+let draftSequence = randomInt(2 ** 47);
+export function nextDraftId() {
+  return ++draftSequence;
+}
+
 type Identity = { sessionId: string; turnId: string; draftId: number };
 type Status = Record<string, unknown> | null;
 type Action = {
@@ -113,8 +121,8 @@ export function draftText(text: string, complete: boolean): string {
   const start = text.lastIndexOf("<");
   if (
     start >= 0 &&
-    [NONE_MARKER, SILENT_MARKER, "<tg-button", "<tg-button-row"].some((marker) =>
-      marker.startsWith(text.slice(start)),
+    [NONE_MARKER, SILENT_MARKER, "<tg-button", "<tg-button-row"].some(
+      (marker) => marker.startsWith(text.slice(start)),
     )
   )
     text = text.slice(0, start);
@@ -292,19 +300,20 @@ export class TelegramDraftStream {
     return this.#closed;
   }
 
-  #tick(): void {
-    if (this.#closed) return;
+  #current(): boolean {
+    if (this.#closed) return false;
     try {
-      if (!this.#matches(this.#getStatus())) {
-        this.#onLost();
-        void this.close(0);
-        return;
-      }
+      if (this.#matches(this.#getStatus())) return true;
     } catch {
-      this.#onLost();
-      void this.close(0);
-      return;
+      /* Treat an unreadable lease as lost. */
     }
+    this.#onLost();
+    void this.close(0);
+    return false;
+  }
+
+  #tick(): void {
+    if (!this.#current()) return;
     void this.#tg
       .request("sendChatAction", {
         chat_id: this.#tg.chatId,
@@ -578,7 +587,7 @@ export class TelegramDraftStream {
     this.#timer = setTimeout(
       () => {
         this.#timer = undefined;
-        if (this.#closed || !this.#enabled) return;
+        if (!this.#enabled || !this.#current()) return;
         this.#sentAt = this.#now();
         this.#inFlight = this.#send(this.#latest).finally(() => {
           this.#inFlight = undefined;
@@ -593,6 +602,9 @@ export class TelegramDraftStream {
     try {
       const response = await this.#tg.request("sendRichMessageDraft", {
         chat_id: this.#tg.chatId,
+        ...(this.#tg.messageThreadId === undefined
+          ? {}
+          : { message_thread_id: this.#tg.messageThreadId }),
         draft_id: this.#identity?.draftId,
         rich_message: { markdown },
         can_stop: true,
@@ -702,8 +714,8 @@ export function telegramDraftTurn(
 ): TelegramDraftStream | undefined {
   const key = turnKey(sessionId, turnId);
   const known = turns.get(key);
-  if (known) return known;
   const chatKey = chatKeyOf(tg.chatId, tg.messageThreadId, tg.botId);
+  if (known) return known.chatKey === chatKey ? known : undefined;
   // A workflow resumed after process restart can emit deltas without another turn.started.
   if (!identity) {
     const st = getChatStatus(chatKey);
@@ -713,11 +725,11 @@ export function telegramDraftTurn(
       st.turnId !== turnId
     )
       return;
-    identity = { sessionId, turnId, draftId: randomInt(1, 2 ** 31) };
+    identity = { sessionId, turnId, draftId: nextDraftId() };
     if (
       !setChatStatusIf(
         chatKey,
-        { status: "running", sessionId, turnId },
+        { status: "running", sessionId, turnId, draftId: st.draftId },
         { draftId: identity.draftId },
       )
     )

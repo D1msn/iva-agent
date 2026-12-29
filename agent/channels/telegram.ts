@@ -1,3 +1,4 @@
+import { named, scope } from "../lib/private-topic-book.ts";
 import { privatePostId, rememberPrivatePost } from "../lib/private-topics.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { allowedTelegramUsers } from "../lib/telegram-allowlist.ts";
@@ -14,7 +15,7 @@ import {
   finishHelperOutcomes,
   discardHelperOutcomes,
 } from "../lib/helper-outcome.ts";
-import { randomInt, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { HookContext } from "eve/hooks";
 import {
   telegramChannel,
@@ -100,6 +101,7 @@ import { chatModelSeesImages, describeImage } from "../vision.js";
 import { transcribe } from "../transcribe.js";
 import {
   finishTelegramStatus,
+  nextDraftId,
   telegramDraftFetch,
   telegramDraftTurn,
   closeTelegramDraftTurn,
@@ -779,6 +781,17 @@ export function createTelegramChannel(
       (state.chatType === "private" &&
         isConfiguredPeerBot(state.chatId, bot?.botId, getEnv()) !== null));
 
+  // Keep the existing root policy. Named drafts are only for the owner on
+  // the primary bot, including lazy resume (all event paths use this guard).
+  const draftEligible = (
+    state: TelegramChannelState,
+    bot: TelegramBotConfig | null,
+  ) =>
+    state.chatType === "private" &&
+    !isQuietEligibleChat(state, bot) &&
+    (state.messageThreadId == null ||
+      (named(state.messageThreadId) && !!scope(bot, state.chatId, getEnv())));
+
   const telegram = telegramChannel({
     turnBlocked: stopped,
     botUsername: getEnv().TELEGRAM_BOT_USERNAME,
@@ -888,7 +901,7 @@ export function createTelegramChannel(
               key,
               statusTransport(tg, STATUS_RETIRE_TIMEOUT_MS),
             );
-            const draftId = randomInt(1, 2 ** 31);
+            const draftId = nextDraftId();
             const published = await publishTelegramTurnStarted({
               receivingBotId: bot?.botId,
               chatKey: key,
@@ -906,10 +919,7 @@ export function createTelegramChannel(
               tg,
               ctx.session.id,
               data.turnId,
-              published &&
-                channel.state.chatType === "private" &&
-                tg.messageThreadId === undefined &&
-                !isQuietEligibleChat(channel.state, bot),
+              published && draftEligible(channel.state, bot),
               { sessionId: ctx.session.id, turnId: data.turnId, draftId },
               published,
             );
@@ -996,9 +1006,7 @@ export function createTelegramChannel(
               tg,
               ctx.session.id,
               _data.turnId,
-              channel.state.chatType === "private" &&
-                tg.messageThreadId === undefined &&
-                !isQuietEligibleChat(channel.state, bot),
+              draftEligible(channel.state, bot),
             )?.append(_data.stepIndex, _data.messageDelta);
             markTelegramFirstOutput({
               chatKey: chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),
@@ -1020,9 +1028,7 @@ export function createTelegramChannel(
               tg,
               ctx.session.id,
               _data.turnId,
-              channel.state.chatType === "private" &&
-                tg.messageThreadId === undefined &&
-                !isQuietEligibleChat(channel.state, bot),
+              draftEligible(channel.state, bot),
             )?.requested(_data.stepIndex, _data.actions);
           },
         );
@@ -1036,9 +1042,7 @@ export function createTelegramChannel(
               tg,
               ctx.session.id,
               _data.turnId,
-              channel.state.chatType === "private" &&
-                tg.messageThreadId === undefined &&
-                !isQuietEligibleChat(channel.state, bot),
+              draftEligible(channel.state, bot),
             );
             keepTurnAlive({ telegram: tg }, ctx, colleagueId);
           },
@@ -1053,9 +1057,7 @@ export function createTelegramChannel(
               tg,
               ctx.session.id,
               _data.turnId,
-              channel.state.chatType === "private" &&
-                tg.messageThreadId === undefined &&
-                !isQuietEligibleChat(channel.state, bot),
+              draftEligible(channel.state, bot),
             )?.result(_data.result.callId);
             keepTurnAlive({ telegram: tg }, ctx, colleagueId);
           },
@@ -1078,9 +1080,7 @@ export function createTelegramChannel(
                 tg,
                 ctx.session.id,
                 data.turnId,
-                channel.state.chatType === "private" &&
-                  tg.messageThreadId === undefined &&
-                  !quietEligible,
+                draftEligible(channel.state, bot),
               );
               const { text } = parseTelegramDelivery(data.message ?? "");
               // Redact the complete text before the draft renderer cuts its tail.

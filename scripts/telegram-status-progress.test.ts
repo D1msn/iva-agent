@@ -65,7 +65,11 @@ globalThis.fetch = (url, init = {}) => {
     telegramReply(call) ??
       Response.json({
         ok: true,
-        result: { message_id: 1, chat: { id: 1, type: "private" } },
+        result: {
+          message_id: 1,
+          chat: { id: Number(call.body?.chat_id), type: "private" },
+          message_thread_id: call.body?.message_thread_id,
+        },
       }),
   );
 };
@@ -1051,7 +1055,14 @@ function statusChat(
     (call.method === "sendMessage"
       ? Response.json({
           ok: true,
-          result: { message_id: ++nextId, chat: { id: 1, type: "private" } },
+          result: {
+            message_id: ++nextId,
+            chat: {
+              id: Number(call.body?.chat_id),
+              type: extra.chatType ?? "private",
+            },
+            message_thread_id: call.body?.message_thread_id,
+          },
         })
       : null);
   setChatStatus(key, {
@@ -1962,4 +1973,80 @@ test("status: closing a chat with a hanging status post waits one deadline, not 
     ticks >= 9 && ticks <= 12,
     `one 10 s wait (${ticks} s of fake clock)`,
   );
+});
+
+test("parallel owner topics pin native Stop to one live draft, never the next answer", async () => {
+  const old = process.env.TELEGRAM_BOT_TOKEN;
+  process.env.TELEGRAM_BOT_TOKEN = "66:fixture";
+  const a = { chatId: "9", threadId: 71, sessionId: "topic-a" };
+  const b = { ...a, threadId: 72, sessionId: "topic-b" };
+  const route = channel.routes.find(
+    (r) => r.transport !== "websocket" && r.path === "/eve/v1/telegram",
+  );
+  assert.ok(route && route.transport !== "websocket");
+  const stop = async (id: number, thread?: unknown) => {
+    const request = new Request("http://localhost/eve/v1/telegram", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": "status-progress-secret" },
+      body: JSON.stringify({
+        update_id: 110,
+        stopped_message_generation: {
+          chat: { id: 9, type: "private" },
+          message_thread_id: thread,
+          draft_id: id,
+        },
+      }),
+    });
+    assert.equal((await route.handler(request, {} as never)).status, 200);
+  };
+  apiCalls.length = 0;
+  telegramReply = ({ method }) =>
+    method === "cancel" ? Response.json({ status: "accepted" }) : null;
+  const turn = { turnId: "turn_1" };
+  const next = { turnId: "turn_2" };
+  try {
+    await Promise.all([a, b].map((pair) => emit("turn.started", turn, pair)));
+    await pause();
+    const first = getChatStatus("9:71")?.draftId;
+    const other = getChatStatus("9:72")?.draftId;
+    assert.ok(first && other && first !== other);
+    const frames = () =>
+      draftCalls().map(({ body }) => [
+        body?.message_thread_id,
+        body?.draft_id,
+        body?.can_stop,
+      ]);
+    assert.deepEqual(frames().sort(), [
+      [71, first, true],
+      [72, other, true],
+    ]);
+    for (const invalid of [72, undefined, "71", null, 1])
+      await stop(first, invalid);
+    assert.equal(callsOf("cancel").length, 0);
+    await stop(first, 71);
+    assert.equal(getChatStatus("9:71")?.wasCancelled, true);
+    assert.equal(getChatStatus("9:72")?.wasCancelled, undefined);
+    await emit("turn.cancelled", turn, a);
+    await emit("turn.started", next, a);
+    await pause();
+    const second = getChatStatus("9:71")?.draftId;
+    assert.ok(second && second !== first);
+    assert.deepEqual(frames().at(-1), [71, second, true]);
+    await stop(first, 71);
+    assert.equal(getChatStatus("9:71")?.wasCancelled, undefined);
+    assert.deepEqual(
+      callsOf("cancel").map((c) => c.body),
+      [{ sessionId: a.sessionId, ...turn }],
+    );
+    assert.equal(getChatStatus("9:72")?.draftId, other);
+    await stop(other, 72);
+    assert.deepEqual(callsOf("cancel").at(-1)?.body, {
+      sessionId: b.sessionId,
+      ...turn,
+    });
+  } finally {
+    await emit("turn.cancelled", next, a);
+    await emit("turn.cancelled", turn, b);
+    process.env.TELEGRAM_BOT_TOKEN = old;
+  }
 });

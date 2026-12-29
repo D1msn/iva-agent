@@ -16,7 +16,10 @@ import { tr } from "./i18n.ts";
 import { screenHandedText, wakeOnScreenFailure } from "./agent-wake-store.ts";
 import { isPrivateTelegramChat } from "./telegram-private-chat.ts";
 import { traceStop } from "./trace.ts";
-import { botIdFromUpdate } from "../../packages/telegram-bots/index.ts";
+import {
+  botIdFromUpdate,
+  resolveTelegramBot,
+} from "../../packages/telegram-bots/index.ts";
 
 // Исходы не смешиваются: «отмену запросили, ждём факта», «отменять нечего» и «отменить не
 // вышло из-за конфига» — разные факты с разным следующим шагом. Ответил ли роут и пришло ли
@@ -269,10 +272,25 @@ export async function handleTelegramDraftStop(
     return "ignored";
   }
   const botId = botIdFromUpdate({ stopped_message_generation: event });
-  const key = chatKeyOf(event.chat.id, event.message_thread_id, botId);
+  const thread = event.message_thread_id;
+  const primary = thread === undefined ? null : resolveTelegramBot(null);
+  if (thread !== undefined) {
+    // Root Stop must remain usable independently of the outbound gate.
+    const { named, scope } = await import("./private-topic-book.ts");
+    if (
+      !named(thread) ||
+      botId !== null ||
+      !scope(primary, event.chat.id, process.env)
+    )
+      return "ignored";
+  }
+  const key = chatKeyOf(event.chat.id, thread, botId);
   const snapshot = getStatusImpl(key);
   if (
     snapshot?.draftId !== event.draft_id ||
+    (primary &&
+      (snapshot.status !== "running" ||
+        snapshot.receivingBotId !== primary.botId)) ||
     typeof snapshot.turnId !== "string" ||
     !snapshot.turnId
   ) {
@@ -309,6 +327,13 @@ export async function handleTelegramDraftStopRequest(
     return new Response("invalid JSON", { status: 400 });
   }
   if (!update?.stopped_message_generation) return original(request);
+  if (
+    botIdFromUpdate(update) !==
+    botIdFromUpdate({
+      stopped_message_generation: update.stopped_message_generation,
+    })
+  )
+    return new Response("ok");
   await handleTelegramDraftStop(update.stopped_message_generation, {
     secret: secretToken,
   });
