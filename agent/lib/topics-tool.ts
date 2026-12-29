@@ -46,16 +46,17 @@ type TopicTurn = TurnContextLike &
   Pick<ToolContext, "channel"> & {
     abortSignal?: AbortSignal;
   };
-type Mutation = Receiver & { replay: boolean };
+type Mutation = Receiver & { replay: boolean; live: () => boolean };
 const denied = {
   ok: false,
   error:
-    "Требуется отдельная прямая просьба владельца в личном чате Ивы. Проверьте действие, ID и имена.",
+    "Нужна прямая просьба владельца в личном чате Ивы. Проверьте источник, действие, ID и имена.",
 } as const;
 function receiver(
   ctx: TopicTurn,
   env: NodeJS.ProcessEnv,
   fetchImpl: typeof fetch,
+  allowReply = false,
 ): Receiver | undefined {
   const origin = ownerChatOriginOf(ctx);
   const auth = ctx?.session?.auth;
@@ -85,6 +86,8 @@ function receiver(
   )
     return;
   const source = sourceKey(address.botId, address.chatId, msg, thread);
+  const reply = a?.iva_topic_reply_source !== undefined;
+  if (reply && !allowReply) return;
   for (const p of [auth.initiator, auth.current]) {
     const attrs = p?.attributes;
     if (
@@ -96,7 +99,8 @@ function receiver(
       attrs.peer_bot_id !== undefined ||
       attrs.message_id !== msg ||
       attrs.message_thread_id !== thread ||
-      attrs.iva_topic_source !== source
+      attrs.iva_topic_source !== (reply ? undefined : source) ||
+      attrs.iva_topic_reply_source !== (reply ? source : undefined)
     )
       return;
   }
@@ -105,7 +109,13 @@ function receiver(
     address,
     message: Number(msg),
     thread: thread ? Number(thread) : undefined,
-    fetchImpl,
+    // Check once more at the network boundary, after locks, lookups and
+    // token resolution. Never infer failure after a request has left.
+    fetchImpl: (url, init) => {
+      if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx))
+        throw new Error("inactive topic request");
+      return fetchImpl(url, init);
+    },
   };
 }
 
@@ -132,37 +142,57 @@ async function icons(r: Receiver) {
   } as const;
 }
 
-async function create(r: Mutation, job: Reservation) {
-  const { address, bot } = r;
-  // Write intent before POST, under the same lock used by both ingress paths.
-  // Never hold the address book lock while waiting for the network.
-  const existing = await edit(address, (book) => {
-    const replay = book.topics.find(
-      (id) => book.labels?.[id]?.createdBy === job.request,
-    );
-    if (replay)
-      return {
-        ok: true,
-        status: "existing",
-        topic: describe(book, bot, replay),
-      };
-    const ids = book.topics.filter((id) =>
-      matches(book.labels?.[id], job.name, job.project),
-    );
-    const topics = ids.map((id) => describe(book, bot, id));
-    if (ids.length > 1) return { ok: false, status: "ambiguous", topics };
-    if (ids.length) return { ok: true, status: "existing", topic: topics[0] };
-    // A quarantined name is not an address or proof of absence. Do not
-    // create a possible duplicate before a real thread has been observed.
-    if (book.legacy?.some((entry) => matches(entry.row, job.name, job.project)))
-      return conflict;
-    if (
-      book.pending?.some(
-        (p) => matches(p, job.name, job.project) || p.request === job.request,
-      )
+async function iconError(r: Mutation, icon: string) {
+  const available = await icons(r);
+  if (!available.ok) return available;
+  if (!r.live()) return denied;
+  if (!available.icons.some((i) => i.id === icon))
+    return { ok: false, error: "Значок не поддерживается Telegram." } as const;
+}
+
+function checkCreate(book: Book, r: Mutation, job: Reservation) {
+  const { bot } = r;
+  const replay = book.topics.find(
+    (id) => book.labels?.[id]?.createdBy === job.request,
+  );
+  if (replay)
+    return {
+      ok: true,
+      status: "existing",
+      topic: describe(book, bot, replay),
+    };
+  const ids = book.topics.filter((id) =>
+    matches(book.labels?.[id], job.name, job.project),
+  );
+  const topics = ids.map((id) => describe(book, bot, id));
+  if (ids.length > 1) return { ok: false, status: "ambiguous", topics };
+  if (ids.length) return { ok: true, status: "existing", topic: topics[0] };
+  // A quarantined name is not an address or proof of absence. Do not
+  // create a possible duplicate before a real thread has been observed.
+  if (book.legacy?.some((entry) => matches(entry.row, job.name, job.project)))
+    return conflict;
+  if (
+    book.pending?.some(
+      (p) => matches(p, job.name, job.project) || p.request === job.request,
     )
-      return uncertain;
-    if (r.replay) return uncertain;
+  )
+    return uncertain;
+  if (r.replay) return uncertain;
+}
+
+async function create(r: Mutation, job: Reservation, icon?: string) {
+  const { address, bot } = r;
+  if (icon) {
+    const existing = await edit(address, (book) => checkCreate(book, r, job));
+    if (existing) return existing;
+    const failed = await iconError(r, icon);
+    if (failed) return failed;
+  }
+  // Recheck after the sticker lookup, then reserve before the single POST.
+  const existing = await edit(address, (book) => {
+    if (!r.live()) return denied;
+    const result = checkCreate(book, r, job);
+    if (result) return result;
     (book.pending ??= []).push(job);
     return null;
   });
@@ -170,6 +200,7 @@ async function create(r: Mutation, job: Reservation) {
   const response = await api(r, "createForumTopic", {
     chat_id: address.chatId,
     name: job.name,
+    ...(icon ? { icon_custom_emoji_id: icon } : {}),
   });
   if (!response.ok && response.status === "uncertain") return response;
   return edit(address, (book) => {
@@ -215,7 +246,12 @@ async function create(r: Mutation, job: Reservation) {
       row.icon = result.icon_custom_emoji_id;
     }
     book.pending!.splice(pending, 1);
-    return { ok: true, status: "created", topic: describe(book, bot, id) };
+    return {
+      ok: true,
+      status: "created",
+      topic: describe(book, bot, id),
+      ...(icon ? { iconConfirmed: row.icon === icon } : {}),
+    };
   });
 }
 
@@ -252,14 +288,13 @@ async function change(r: Mutation, item: Change) {
   if ("icon" in item && item.icon) {
     const skip = await edit(address, (book) => checkChange(book, r, item));
     if (skip) return skip;
-    const available = await icons(r);
-    if (!available.ok) return available;
-    if (!available.icons.some((i) => i.id === item.icon))
-      return { ok: false, error: "Значок не поддерживается Telegram." };
+    const failed = await iconError(r, item.icon);
+    if (failed) return failed;
   }
   // Recheck after the sticker lookup: the bridge can receive a newer icon
   // during that HTTP call. Do not send an edit based on an old snapshot.
   const skip = await edit(address, (book) => {
+    if (!r.live()) return denied;
     const result = checkChange(book, r, item);
     if (result) return result;
     label(book, id)[field] = { request: message, status: "uncertain" };
@@ -413,7 +448,7 @@ function sendTarget(book: Book, r: Receiver, id: number) {
   return describe(book, r.bot, id);
 }
 
-async function sendText(r: Mutation, input: TopicInput, ctx: TopicTurn) {
+async function sendText(r: Mutation, input: TopicInput) {
   const { address, message: request } = r;
   const id = input.id!;
   // The source is already claimed. Reserve this exact destination before IO.
@@ -447,7 +482,7 @@ async function sendText(r: Mutation, input: TopicInput, ctx: TopicTurn) {
         attempt.status === "uncertain"
       );
     });
-    return current && !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx);
+    return current && r.live();
   });
   if (!result.ok && result.status !== "rejected") return result;
   return edit(address, (book) => {
@@ -498,19 +533,15 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
         target !== auth?.initiator?.attributes?.iva_delete_target
       )
         return denied;
-      return previewDeletion(
-        r,
-        input.id!,
-        target,
-        () => !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx),
-      );
+      return previewDeletion(r, input.id!, target, r.live);
     }
     case "send":
-      return sendText(r, input, ctx);
+      return sendText(r, input);
     case "handoff":
       return handoff(r, input);
     case "bind":
       return edit(address, (book) => {
+        if (!r.live()) return denied;
         const id = input.id!;
         if (!book.topics.includes(id) || book.removed?.[id]) return conflict;
         if (r.replay && book.labels?.[id]?.projectEvent !== r.message)
@@ -532,6 +563,7 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
     case "archive":
     case "restore":
       return edit(address, (book) => {
+        if (!r.live()) return denied;
         const id = input.id!;
         if (!book.topics.includes(id) || book.removed?.[id]) return conflict;
         if (r.replay && book.labels?.[id]?.archiveEvent !== r.message)
@@ -543,11 +575,15 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
         return { ok: true, topic: describe(book, bot, id) };
       });
     case "create":
-      return create(r, {
-        name: safeLabel(input.name)!,
-        project: safeLabel(input.project ?? input.name)!,
-        request: r.message,
-      });
+      return create(
+        r,
+        {
+          name: safeLabel(input.name)!,
+          project: safeLabel(input.project ?? input.name)!,
+          request: r.message,
+        },
+        input.icon,
+      );
     case "icon":
       return change(r, { id: input.id!, icon: input.icon! });
     case "rename": {
@@ -580,7 +616,12 @@ export async function topicsExecute(
   const parsed = topicInput.safeParse(raw);
   if (!parsed.success) return denied;
   const input = parsed.data;
-  const r = receiver(ctx, deps.env ?? process.env, deps.fetchImpl ?? fetch);
+  const r = receiver(
+    ctx,
+    deps.env ?? process.env,
+    deps.fetchImpl ?? fetch,
+    input.action !== "delete",
+  );
   if (!r) return denied;
   if (
     input.action === "delete" &&
@@ -610,11 +651,16 @@ export async function topicsExecute(
       }));
     if (input.action === "icons") return await icons(r);
     return await manage(address, async () => {
-      if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
+      const live = () => !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx);
+      if (!live()) return denied;
       const state = await edit(address, (book) => claim(book, r, input));
       if (state === "conflict") return conflict;
-      if (ctx.abortSignal?.aborted || !ownerChatOriginOf(ctx)) return denied;
-      return await mutate({ ...r, replay: state === "replay" }, input, ctx);
+      if (!live()) return denied;
+      return await mutate(
+        { ...r, replay: state === "replay", live },
+        input,
+        ctx,
+      );
     });
   } catch {
     return uncertain;

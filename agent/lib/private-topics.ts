@@ -210,6 +210,38 @@ function originalTopic(
   return topic;
 }
 
+// A named outer thread can route a conversation even when the quoted post
+// belongs elsewhere. For management require the original to agree as well.
+export async function sameTopicReply(raw: Raw, botId: string) {
+  const reply = raw.reply_to_message;
+  if (
+    !isRecord(reply) ||
+    !isRecord(raw.chat) ||
+    !isRecord(reply.chat) ||
+    reply.chat.id !== raw.chat.id ||
+    (reply.is_topic_message !== undefined &&
+      typeof reply.is_topic_message !== "boolean") ||
+    !positive(raw.message_id) ||
+    !positive(reply.message_id) ||
+    reply.message_id >= raw.message_id
+  )
+    return false;
+  const addr = scope({ botId, isPrimary: true }, raw.chat.id, process.env);
+  if (!addr) return false;
+  const thread = raw.message_thread_id ?? null;
+  const id = raw.message_id;
+  try {
+    return await edit(
+      addr,
+      (book) =>
+        (book.messages[id] === undefined || book.messages[id] === thread) &&
+        originalTopic(reply, addr, book, false) === thread,
+    );
+  } catch {
+    return false;
+  }
+}
+
 // A service update can carry unrelated fields. It is not content for an
 // inbox or a model, including when it has no usable thread address.
 export function privateTopicService(

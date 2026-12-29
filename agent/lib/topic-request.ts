@@ -67,7 +67,7 @@ const fields = {
   handoff: ["id", "note"],
   send: ["id", "text"],
   icons: [],
-  create: ["name", "project"],
+  create: ["name", "project", "icon"],
   rename: ["items"],
   icon: ["id", "icon"],
   archive: ["id"],
@@ -127,7 +127,7 @@ export const topicInput = z
       return (
         !!v.items && new Set(v.items.map((i) => i.id)).size === v.items.length
       );
-    if (v.action === "create") return !!v.name;
+    if (v.action === "create") return !!v.name && v.icon !== "";
     if (v.action === "list" || v.action === "icons") return true;
     return !!v.id && (v.action !== "icon" || v.icon !== undefined);
   });
@@ -170,7 +170,38 @@ function serviceAnchor(
     only(reply, [...envelope, "forum_topic_created"])
   );
 }
-export function topicSource(raw: Raw, bot: string) {
+// Only the already sanitized original may accompany the request. Its text,
+// entities and button data are never inputs to intent or deletion checks.
+function textReply(reply: unknown, quote: unknown) {
+  if (
+    !isRecord(reply) ||
+    !isRecord(reply.from) ||
+    !positive(reply.from.id) ||
+    !only(reply, [
+      ...envelope,
+      "text",
+      "entities",
+      "rich_message",
+      "edit_date",
+      "link_preview_options",
+      "reply_markup",
+    ])
+  )
+    return false;
+  if (quote === undefined) return true;
+  return (
+    isRecord(quote) &&
+    only(quote, ["text", "position", "entities", "is_manual"]) &&
+    typeof reply.text === "string" &&
+    typeof quote.text === "string" &&
+    !!quote.text &&
+    typeof quote.position === "number" &&
+    Number.isSafeInteger(quote.position) &&
+    quote.position >= 0 &&
+    reply.text.startsWith(quote.text, quote.position)
+  );
+}
+export function topicSource(raw: Raw, bot: string, cleanReply = false) {
   if (
     !isRecord(raw.from) ||
     !isRecord(raw.chat) ||
@@ -188,14 +219,23 @@ export function topicSource(raw: Raw, bot: string) {
     return;
   if (
     !raw.text.trim() ||
-    !only(raw, [...envelope, "text", "entities", "reply_to_message"]) ||
-    (raw.reply_to_message !== undefined &&
-      !serviceAnchor(
-        raw.reply_to_message,
-        raw.message_thread_id,
-        raw.chat.id,
-        bot,
-      )) ||
+    !only(raw, [
+      ...envelope,
+      "text",
+      "entities",
+      "reply_to_message",
+      "quote",
+    ]) ||
+    (cleanReply
+      ? !textReply(raw.reply_to_message, raw.quote)
+      : raw.quote !== undefined ||
+        (raw.reply_to_message !== undefined &&
+          !serviceAnchor(
+            raw.reply_to_message,
+            raw.message_thread_id,
+            raw.chat.id,
+            bot,
+          ))) ||
     (raw.entities !== undefined &&
       (!Array.isArray(raw.entities) ||
         raw.entities.some(

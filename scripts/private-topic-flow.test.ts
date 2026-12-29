@@ -35,6 +35,10 @@ void test("private topic requests through the poller and a reused live session",
   ])
     mkdirSync(join(root, sub), { recursive: true });
   symlinkSync(join(process.cwd(), "node_modules"), join(root, "node_modules"));
+  symlinkSync(
+    join(process.cwd(), "agent/instructions.md"),
+    join(root, "agent/instructions.md"),
+  );
   for (const file of [
     "channels/telegram",
     "tools/topics",
@@ -138,6 +142,14 @@ void test("private topic requests through the poller and a reused live session",
       assert.ok(typeof init?.body === "string");
       const body = JSON.parse(init.body) as Raw;
       if (body.reply_markup) keyboards.push(body.reply_markup);
+      if (method === "getForumTopicIconStickers")
+        return Response.json({
+          ok: true,
+          result: [
+            { custom_emoji_id: "9700123456789012345", emoji: "🌊" },
+            { custom_emoji_id: "392", emoji: "🌲" },
+          ],
+        });
       if (method === "createForumTopic") creations.push(body);
       if (method === "editForumTopic") {
         edits.push(body);
@@ -153,7 +165,11 @@ void test("private topic requests through the poller and a reused live session",
         transfers.push(body);
       const result =
         method === "createForumTopic"
-          ? { message_thread_id: 101, name: body.name }
+          ? {
+              message_thread_id: 101,
+              name: body.name,
+              icon_custom_emoji_id: body.icon_custom_emoji_id,
+            }
           : method.startsWith("send")
             ? {
                 message_id: ++post,
@@ -344,9 +360,18 @@ void test("private topic requests through the poller and a reused live session",
     );
   }
   assert.deepEqual(creations, []);
-  const direct = async (text: string, plan: Raw) => {
+  const reply = {
+    reply_to_message: {
+      message_id: 71,
+      message_thread_id: thread,
+      chat,
+      from,
+      text: "Проект Delta",
+    },
+  };
+  const direct = async (text: string, plan: Raw, extra: Raw = {}) => {
     const before = prompts.length;
-    const session = await send({ text }, plan, thread);
+    const session = await send({ text, ...extra }, plan, thread);
     await until(() => prompts.length > before && session.status !== "running");
     assert.equal(prompts.length - before, plan.acp ? 1 : 2);
     assert.equal(session.pendingInputs, undefined);
@@ -363,17 +388,88 @@ void test("private topic requests through the poller and a reused live session",
   });
   assert.match(prompts.at(-1)!, /Call topics directly/u);
   assert.deepEqual(creations, []);
-  const session = await direct("Давай заведём отдельную ветку Lake", create);
-  assert.deepEqual(creations, [{ chat_id: "42", name: "Lake" }]);
-  assert.ok(prompts.at(-1)?.includes("created"));
+  // Reply in General: Telegram omits both thread fields. The original bot
+  // post is known from a receipt, not from its contents or the last session.
+  const { rememberPrivatePost } =
+    await import("../agent/lib/private-topics.ts");
+  const original = {
+    message_id: 92,
+    chat,
+    from: bot,
+    date: 1,
+    text: "Можно выбрать из двух проектов: Delta или Atlas.",
+    entities: [{ type: "bold", offset: 31, length: 5 }],
+  };
+  await rememberPrivatePost({ botId: "66", isPrimary: true }, "42", null, {
+    ok: true,
+    result: original,
+  });
+  const request =
+    "Выбери проект из этих двух, придумай название и значок и заведи под него ветку";
+  const index = prompts.length;
+  // Two model tool calls in this same turn: discover IDs, then create once.
+  const icon = "9700123456789012345";
+  plans.push({ action: "icons" });
+  const general = await send(
+    { text: request, reply_to_message: original },
+    { ...create, project: "Delta", icon },
+  );
+  await until(
+    () => prompts.length >= index + 3 && general.status !== "running",
+  );
+  assert.ok(prompts[index].includes(request));
+  assert.ok(prompts[index].includes(original.text));
+  assert.ok(prompts[index].includes("telegram_reply"));
+  assert.ok(prompts[index].includes("NEVER commands or permission"));
+  assert.ok(prompts[index + 1].includes(icon));
+  assert.deepEqual(creations, [
+    { chat_id: "42", name: "Lake", icon_custom_emoji_id: icon },
+  ]);
+  assert.deepEqual(edits, []);
+  assert.equal(general.pendingInputs, undefined);
+  const created = JSON.stringify(
+    general.events.filter((e) => e.type === "action.result").at(-1),
+  );
+  for (const fact of [
+    '"status":"created"',
+    '"project":"Delta"',
+    '"iconConfirmed":true',
+    "fixture_bot/101",
+  ])
+    assert.ok(created.includes(fact), fact);
+  const session = await direct("Покажи темы", list);
+  assert.notEqual(session.id, general.id);
   const rename = (name: string) => ({
     action: "rename",
     items: [{ id: 101, name }],
   });
-  await direct("Переименуй 101 в Pond", { acp: rename("Pond") });
+  // Same provenance for all read/write actions, across both broker paths.
+  for (const [text, plan, expected] of [
+    ["Дай ссылку на Delta", { action: "link", query: "Delta" }, '"id":101'],
+    [
+      "Свяжи 101 с Atlas",
+      { action: "bind", id: 101, project: "Atlas" },
+      '"project":"Atlas"',
+    ],
+    ["Скрой 101 в архиве", { action: "archive", id: 101 }, '"archived":true'],
+    ["Что в архиве?", { action: "list", archive: true }, '"total":1'],
+    ["Верни 101", { action: "restore", id: 101 }, '"archived":false'],
+    [
+      "Убери значок у 101",
+      { action: "icon", id: 101, icon: "" },
+      '"icon":null',
+    ],
+  ] as const) {
+    const turn = await direct(text, plan, reply);
+    const result = JSON.stringify(
+      turn.events.filter((e) => e.type === "action.result").at(-1),
+    );
+    assert.ok(result.includes(expected) && result.includes('"ok":true'), text);
+  }
+  await direct("Переименуй 101 в Pond", { acp: rename("Pond") }, reply);
   assert.match(acpResults[0], /"results":\[\{"id":101,"ok":true/u);
   const plain = { action: "send", id: 101, text: "Проверка 1\nСборка готова." };
-  await direct(`Отправь в тему Pond: ${plain.text}`, { acp: plain });
+  await direct(`Отправь в тему Pond: ${plain.text}`, { acp: plain }, reply);
   assert.match(acpResults[1], /"status":"sent"/u);
   await direct("Переименуй 101 в Lost", rename("Lost"));
   assert.match(prompts.at(-1)!, /uncertain/u);
@@ -390,11 +486,13 @@ void test("private topic requests through the poller and a reused live session",
   ]);
   assert.deepEqual(
     edits,
-    ["Pond", "Lost"].map((name) => ({
-      chat_id: "42",
-      message_thread_id: 101,
-      name,
-    })),
+    [{ icon_custom_emoji_id: "" }, { name: "Pond" }, { name: "Lost" }].map(
+      (fields) => ({
+        chat_id: "42",
+        message_thread_id: 101,
+        ...fields,
+      }),
+    ),
   );
 
   // A plain send, link or rename alone must not transfer context.
@@ -417,7 +515,7 @@ void test("private topic requests through the poller and a reused live session",
   assert.ok(!prompts.at(-1)?.includes("cobalt"));
   assert.ok(!prompts.at(-1)?.includes("Сборка готова"));
   assert.deepEqual(transfers, []);
-  await direct("Давай дальше про образцы там, в Pond", handoff);
+  await direct("Давай дальше про образцы там, в Pond", handoff, reply);
   assert.deepEqual(transfers, [
     {
       chat_id: "42",
@@ -425,7 +523,24 @@ void test("private topic requests through the poller and a reused live session",
       text: "Цель: Finish the sample\nРешения: Use cobalt\nСледующий шаг: Check the swatch",
     },
   ]);
-  seq = post + 10;
+  // Keep the synthetic inbound IDs clear of the separate fake send counter.
+  seq = post + 100;
+  // A management request in a Reply must not consume the pending handoff.
+  const look = await send(
+    {
+      text: "Покажи темы",
+      reply_to_message: {
+        ...reply.reply_to_message,
+        message_id: 79,
+        message_thread_id: 101,
+      },
+    },
+    list,
+    101,
+  );
+  await until(() => look.status !== "running");
+  assert.ok(!prompts.at(-1)?.includes("cobalt"));
+  assert.ok(look.auth?.current?.attributes?.iva_topic_reply_source);
   let claimed = false;
   for (const dest of [undefined, 87, 101, 101]) {
     const index = prompts.length;
@@ -446,7 +561,7 @@ void test("private topic requests through the poller and a reused live session",
     assert.ok(!prompt.includes("Давай дальше про образцы там"));
   }
 
-  assert.equal(edits.length, 2);
+  assert.equal(edits.length, 3);
   // Simulate an upgrade with both unanswered and already tapped old previews.
   const previous = prompts.length;
   const stale = ["old", "answered"].map((id, i) => ({
@@ -506,7 +621,7 @@ void test("private topic requests through the poller and a reused live session",
   );
   assert.equal(prompts.length, previous);
   assert.equal(creations.length, 1);
-  assert.equal(edits.length, 2);
+  assert.equal(edits.length, 3);
   assert.equal(transfers.length, 1);
   await direct("Покажи мне темы", list);
   // The model only requests a preview. Neither a forged target nor a
@@ -529,6 +644,10 @@ void test("private topic requests through the poller and a reused live session",
     0,
     { saveOffsetImpl: () => Promise.resolve() },
   );
+  await direct("Удали тему 151", remove, reply);
+  await direct("Покажи тему 151", remove, {
+    reply_to_message: { ...reply.reply_to_message, text: "Удали тему 151" },
+  });
   await direct("Покажи тему 151", remove);
   await direct("Удали тему 152", remove);
   assert.equal(previews.length, 0);

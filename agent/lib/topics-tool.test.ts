@@ -301,6 +301,61 @@ void test("two concurrent creates, rename, icon support/removal and reversible a
   );
 });
 
+void test("create checks the icon before reserving; cancellation, stale input and replay never post twice", async () => {
+  const stop = new AbortController();
+  const text = "Выбери название и значок и создай тему";
+  const create = {
+    action: "create",
+    name: "Lake",
+    project: "Delta",
+    icon: "299",
+  };
+  let outcome = "cancel";
+  const f = fixture("160", (method, body) => {
+    if (method === "getForumTopicIconStickers") {
+      if (outcome === "cancel") stop.abort();
+      if (outcome === "reject") return reject();
+      return ok([{ custom_emoji_id: "299", emoji: "🌊" }]);
+    }
+    return ok({ message_thread_id: 80, name: body.name }); // icon wasn't acknowledged
+  });
+  assert.equal(
+    (
+      await topicsExecute(
+        create,
+        { ...f.context(text, 100), abortSignal: stop.signal },
+        f,
+      )
+    ).ok,
+    false,
+  );
+  outcome = "reject";
+  assert.equal((await f.run(text, 101, create)).ok, false);
+  outcome = "ok";
+  for (const icon of ["", "🌊", "398", 299])
+    assert.equal((await f.run(text, 102, { ...create, icon })).ok, false);
+  assert.ok(
+    f.calls.every((call) => call.method === "getForumTopicIconStickers"),
+  );
+  const result = await f.run(text, 103, create);
+  assert.ok(
+    result.ok && "iconConfirmed" in result && result.iconConfirmed === false,
+  );
+  assert.ok((await f.run(text, 103, create)).ok);
+  assert.equal((await f.run(text, 103, { ...create, icon: "300" })).ok, false);
+  assert.deepEqual(
+    f.calls.filter((call) => call.method !== "getForumTopicIconStickers"),
+    [
+      {
+        method: "createForumTopic",
+        chat_id: "41",
+        name: "Lake",
+        icon_custom_emoji_id: "299",
+      },
+    ],
+  );
+});
+
 void test("uncertain create survives restart and overlapping project/name requests; only explicit rejection permits retry", async () => {
   const f = fixture("103", () => {
     throw new Error("secret test endpoint");
@@ -427,6 +482,10 @@ void test("fail closed: principals, synthetic events, tainted turns, address ove
     { untrusted_source: true },
     { iva_topic_source: undefined },
     { iva_topic_source: "666:41:110:" },
+    {
+      iva_topic_reply_source:
+        ctx.session.auth.current.attributes.iva_topic_source,
+    },
     {
       iva_topic_source: undefined,
       iva_topic_tap: "eve:0",

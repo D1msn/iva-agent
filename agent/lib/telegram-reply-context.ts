@@ -33,6 +33,9 @@ export interface TelegramReplySanitizeResult {
 export interface TelegramReplyContextResult {
   item: string;
   flagged: boolean;
+  // Even assistant history must pass the gate before a new owner request
+  // alongside it can manage topics. A Watch hint isn't a Telegram reply.
+  cleanText?: boolean;
 }
 
 type SanitizeText = (text: string) => TelegramReplySanitizeResult;
@@ -465,13 +468,20 @@ export function buildTelegramReplyContext(
       : {}),
   };
   if (media !== null) item.media = media.value;
+  const unsafe =
+    hasAttackSignal(textSecurity) ||
+    hasAttackSignal(captionSecurity) ||
+    author.warned ||
+    Boolean(media?.warned);
   return {
     item: JSON.stringify(item),
-    flagged:
-      !own &&
-      (hasAttackSignal(textSecurity) ||
-        hasAttackSignal(captionSecurity) ||
-        author.warned ||
-        Boolean(media?.warned)),
+    flagged: !own && unsafe,
+    cleanText:
+      !unsafe &&
+      !item.truncated &&
+      !media &&
+      !messageText.rich?.media.length &&
+      !!rawText.trim() &&
+      text.text === rawText,
   };
 }
