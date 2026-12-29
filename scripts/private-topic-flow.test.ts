@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
 import { startIvaServer } from "eve/core/server";
 import { getActiveBrokerEnv } from "../packages/iva-core/src/tool-loop.ts";
@@ -49,7 +50,8 @@ void test("private topic requests through the poller and a reused live session",
       `export {default} from ${JSON.stringify(join(process.cwd(), "agent", `${file}.ts`))};`,
     );
   type Raw = Record<string, unknown>;
-  const plans: Raw[] = [];
+  type Plan = Raw | ((prompt: unknown) => Raw);
+  const plans: Plan[] = [];
   const prompts: string[] = [];
   const acpResults: string[] = [];
   const usage = {
@@ -63,7 +65,8 @@ void test("private topic requests through the poller and a reused live session",
     supportedUrls: {},
     async doStream(opts: { prompt: unknown }) {
       prompts.push(JSON.stringify(opts.prompt));
-      const plan = plans.shift();
+      const next = plans.shift();
+      const plan = typeof next === "function" ? next(opts.prompt) : next;
       // ACP calls the HTTP broker inside the model stream, without a second
       // model step. Use the actual turn grant, never a fabricated principal.
       if (plan?.acp) {
@@ -120,6 +123,8 @@ void test("private topic requests through the poller and a reused live session",
   const keyboards: unknown[] = [];
   const transfers: Raw[] = [];
   const messages: Raw[] = [];
+  const copies: Raw[] = [],
+    pins: Raw[] = [];
   const previews: Raw[] = [];
   const deletions: Raw[] = [];
   const alerts: string[] = [];
@@ -150,6 +155,11 @@ void test("private topic requests through the poller and a reused live session",
             { custom_emoji_id: "392", emoji: "🌲" },
           ],
         });
+      if (method === "copyMessages") {
+        copies.push(body);
+        return Response.json({ ok: true, result: [{ message_id: ++post }] });
+      }
+      if (method === "pinChatMessage") pins.push(body);
       if (method === "createForumTopic") creations.push(body);
       if (method === "editForumTopic") {
         edits.push(body);
@@ -225,7 +235,7 @@ void test("private topic requests through the poller and a reused live session",
     await import("./poller/inbox.ts");
   const { deliver } = await import("./poller/deliver.ts");
   let seq = 110;
-  const send = async (fields: Raw, plan: Raw, thread?: number) => {
+  const send = async (fields: Raw, plan: Plan, thread?: number) => {
     plans.push(plan);
     const id = ++seq;
     const update: TelegramQueueUpdate = {
@@ -468,6 +478,51 @@ void test("private topic requests through the poller and a reused live session",
   }
   await direct("Переименуй 101 в Pond", { acp: rename("Pond") }, reply);
   assert.match(acpResults[0], /"results":\[\{"id":101,"ok":true/u);
+  // One live turn through the actual inbound Reply gate, broker and tool.
+  const startCopy = prompts.length;
+  let copyID: number | undefined;
+  plans.push({ action: "copy", id: 101 });
+  const chain = await send(
+    { text: "Скопируй в Pond и закрепи там", ...reply },
+    (prompt) => {
+      // The scripted second step sees the same receipt as the model, not
+      // the mock's counter (progress notifications consume IDs too).
+      assert.ok(Array.isArray(prompt));
+      const receipt = z
+        .object({
+          role: z.literal("tool"),
+          content: z.array(
+            z.object({
+              output: z.object({
+                value: z.object({
+                  ok: z.literal(true),
+                  skipped: z.literal(0),
+                  sent: z.tuple([z.number().int()]),
+                  topic: z.object({ id: z.number().int() }),
+                }),
+              }),
+            }),
+          ),
+        })
+        .parse(prompt.at(-1)).content[0].output.value;
+      copyID = receipt.sent[0];
+      return { action: "pin", id: receipt.topic.id, messages: receipt.sent };
+    },
+    thread,
+  );
+  await until(
+    () => prompts.length >= startCopy + 3 && chain.status !== "running",
+  );
+  assert.ok(copyID && copyID > seq);
+  assert.deepEqual(copies, [
+    {
+      chat_id: "42",
+      from_chat_id: "42",
+      message_thread_id: 101,
+      message_ids: [71],
+    },
+  ]);
+  assert.deepEqual(pins, [{ chat_id: "42", message_id: copyID }]);
   const plain = { action: "send", id: 101, text: "Проверка 1\nСборка готова." };
   await direct(`Отправь в тему Pond: ${plain.text}`, { acp: plain }, reply);
   assert.match(acpResults[1], /"status":"sent"/u);
@@ -515,6 +570,26 @@ void test("private topic requests through the poller and a reused live session",
   assert.ok(!prompts.at(-1)?.includes("cobalt"));
   assert.ok(!prompts.at(-1)?.includes("Сборка готова"));
   assert.deepEqual(transfers, []);
+  // An uncertain rename must fence handoffs too. A new, authoritative
+  // name event can reconcile the destination before a NEW request.
+  await direct("Давай дальше про образцы там, в Pond", handoff, reply);
+  assert.deepEqual(transfers, []);
+  await processTelegramUpdate(
+    {
+      update_id: ++seq,
+      message: {
+        chat,
+        from,
+        message_id: seq,
+        date: 1,
+        message_thread_id: 101,
+        is_topic_message: true,
+        forum_topic_edited: { name: "Pond" },
+      },
+    },
+    0,
+    { saveOffsetImpl: () => Promise.resolve() },
+  );
   await direct("Давай дальше про образцы там, в Pond", handoff, reply);
   assert.deepEqual(transfers, [
     {

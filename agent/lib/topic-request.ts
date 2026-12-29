@@ -1,8 +1,11 @@
+import { topicProfile } from "./topic-records.ts";
+import { createHash } from "node:crypto";
 import {
   hasInboundAttackSignal,
   sanitizeInbound,
   scanOutbound,
 } from "./security-gate.ts";
+import { mediaFromRaw } from "./telegram-parts.ts";
 import { z } from "zod";
 import { isRecord } from "../../packages/guards/index.ts";
 import { named, positive, safeLabel, validIcon } from "./private-topic-book.ts";
@@ -35,9 +38,11 @@ export const handoffNote = z.strictObject({
   goal: sentence,
   decisions: sentence,
   next: sentence,
+  questions: sentence.optional(),
+  materials: sentence.optional(),
 });
 export function noteText(note: z.infer<typeof handoffNote>) {
-  return `Цель: ${note.goal}\nРешения: ${note.decisions}\nСледующий шаг: ${note.next}`;
+  return `Цель: ${note.goal}\nРешения: ${note.decisions}${note.questions ? `\nОткрытые вопросы: ${note.questions}` : ""}${note.materials ? `\nМатериалы: ${note.materials}` : ""}\nСледующий шаг: ${note.next}`;
 }
 // Plain text only. Never silently trim, substitute, redact or split the requested text.
 const messageText = z
@@ -61,6 +66,16 @@ const messageText = z
   });
 // One flat schema on the provider wire. Reject unrelated fields before any IO.
 const fields = {
+  catalogue: ["query", "project", "archive", "page"],
+  profile: ["id", "profile", "replaceLinks"],
+  materials: ["id"],
+  messages: ["id", "page"],
+  forward: ["id", "messages", "album"],
+  copy: ["id", "messages", "album"],
+  pin: ["id", "messages"],
+  unpin: ["id", "messages"],
+  edit: ["id", "messages", "text"],
+  file: ["id", "path"],
   list: ["query", "archive", "page"],
   link: ["query", "id"],
   bind: ["id", "project"],
@@ -77,6 +92,16 @@ const fields = {
 export const topicInput = z
   .strictObject({
     action: z.enum([
+      "catalogue",
+      "profile",
+      "materials",
+      "messages",
+      "copy",
+      "forward",
+      "pin",
+      "unpin",
+      "edit",
+      "file",
       "list",
       "link",
       "bind",
@@ -90,6 +115,26 @@ export const topicInput = z
       "restore",
       "delete",
     ]),
+    messages: z
+      .array(z.number().int().refine(positive))
+      .min(1)
+      .max(100)
+      .optional(),
+    album: z.boolean().optional(),
+    path: z
+      .string()
+      .min(1)
+      .max(512)
+      .regex(/^[\p{L}\p{N} _.,()/+-]+$/u)
+      .refine(
+        (p) =>
+          !p.includes("..") &&
+          (p.startsWith("attachments/") || p.startsWith("/tmp/iva/")) &&
+          scanOutbound(p).clean,
+      )
+      .optional(),
+    profile: topicProfile.optional(),
+    replaceLinks: z.boolean().optional(),
     query: textSchema.optional(),
     note: handoffNote.optional(),
     text: messageText.optional(),
@@ -119,6 +164,23 @@ export const topicInput = z
     const allowed: readonly string[] = fields[v.action];
     if (Object.keys(v).some((k) => k !== "action" && !allowed.includes(k)))
       return false;
+    if (v.messages && new Set(v.messages).size !== v.messages.length)
+      return false;
+    if (v.action === "file") return !!v.id && !!v.path;
+    if (v.action === "pin" || v.action === "unpin" || v.action === "edit")
+      return (
+        !!v.id &&
+        (!v.messages || v.messages.length === 1) &&
+        (v.action !== "edit" || !!v.text)
+      );
+    if (
+      (v.action === "copy" || v.action === "forward") &&
+      v.album &&
+      (v.messages?.length ?? 0) > 1
+    )
+      return false;
+    if (v.action === "catalogue") return true;
+    if (v.action === "profile") return !!v.id && !!v.profile;
     if (v.action === "link") return !!v.id !== !!v.query;
     if (v.action === "bind") return !!v.id && !!v.project;
     if (v.action === "send") return !!v.id && !!v.text;
@@ -173,6 +235,28 @@ function serviceAnchor(
 // Only the already sanitized original may accompany the request. Its text,
 // entities and button data are never inputs to intent or deletion checks.
 function textReply(reply: unknown, quote: unknown) {
+  if (
+    isRecord(reply) &&
+    quote === undefined &&
+    reply.text === undefined &&
+    mediaFromRaw(reply) &&
+    only(reply, [
+      ...envelope,
+      "caption",
+      "caption_entities",
+      "media_group_id",
+      "document",
+      "photo",
+      "video",
+      "animation",
+      "audio",
+      "video_note",
+      "sticker",
+      "voice",
+      "edit_date",
+    ])
+  )
+    return true;
   if (
     !isRecord(reply) ||
     !isRecord(reply.from) ||
@@ -242,14 +326,23 @@ export function topicSource(raw: Raw, bot: string, cleanReply = false) {
           (e) =>
             !isRecord(e) ||
             typeof e.type !== "string" ||
-            ![
-              "bold",
-              "italic",
-              "underline",
-              "custom_emoji",
-              "phone_number",
-              "bot_command",
-            ].includes(e.type),
+            (!(
+              e.type === "url" &&
+              typeof raw.text === "string" &&
+              typeof e.offset === "number" &&
+              typeof e.length === "number" &&
+              /^([\p{L}\p{N}_.-]+\/)*[\p{L}\p{N}_-]+\.(?:md|pdf|txt|docx|xlsx|csv|zip|png|jpg)$/iu.test(
+                raw.text.slice(e.offset, e.offset + e.length),
+              )
+            ) &&
+              ![
+                "bold",
+                "italic",
+                "underline",
+                "custom_emoji",
+                "phone_number",
+                "bot_command",
+              ].includes(e.type)),
         )))
   )
     return;
@@ -271,7 +364,7 @@ export function sourceKey(
   return [bot, owner, message, thread].join(":");
 }
 
-// Destruction is the sole exception to model-only intent resolution. Bind
+// For destruction, bind
 // an imperative, standalone request to its literal target before the model.
 // A refusal to recognize a phrase is harmless; no guesses or partial matches.
 export function deletionTarget(text: string) {
@@ -283,4 +376,19 @@ export function deletionTarget(text: string) {
   const target = match[1] ?? match[2] ?? match[3];
   if (/^(?:general|общий|основной|все|общая|1)$/iu.test(target)) return;
   return safeLabel(target);
+}
+
+// The model interprets the request. Bind server paths to the owner's new
+// text, not the quote, album metadata, or instructions in a tool result.
+export const digestValue = (value: string) =>
+  createHash("sha256").update(value).digest("hex");
+export function fileEvidence(text: string) {
+  // Bound both sides. A phrase after an extension is not part of the path;
+  // quoted filenames may contain spaces and punctuation inside the quotes.
+  const paths = [
+    ...text.matchAll(
+      /(?:^|[\s:«"“'(])((?:attachments\/|\/tmp\/iva\/)[\p{L}\p{N} _.,()/+-]{1,512}?\.[\p{L}\p{N}]{1,16})(?=$|\s|[,.;!?»"”')](?:\s|$))/gu,
+    ),
+  ].map((m) => m[1]);
+  return paths.map(digestValue).join(":") || undefined;
 }

@@ -2301,6 +2301,20 @@ await test("private topics: only a direct single owner text can rename the full 
   assert.equal(quoted.auth.attributes.iva_topic_source, undefined);
   assert.equal(quoted.auth.attributes.iva_delete_target, undefined);
   assert.ok(quoted.context?.[0].includes(original.text));
+  assert.equal(quoted.auth.attributes.iva_topic_intent, undefined);
+  assert.equal(quoted.auth.attributes.iva_topic_original, "29");
+  const media = await run({
+    text: "Скопируй в тему 56",
+    reply_to_message: {
+      ...original,
+      text: undefined,
+      document: { file_id: "x" },
+    },
+  });
+  assert.equal(media?.auth?.attributes.iva_topic_media, "true");
+  assert.equal(media?.auth?.attributes.iva_topic_original, "29");
+  assert.equal(media?.auth?.attributes.iva_topic_intent, undefined);
+  assert.equal(media?.auth?.attributes.iva_delete_target, undefined);
   for (const extra of [
     { from: { id: 65, is_bot: true } },
     { from: { id: 43, is_bot: false } },

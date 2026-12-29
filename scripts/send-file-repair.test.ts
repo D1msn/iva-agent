@@ -34,12 +34,18 @@ const { sendFile, default: sendFileTool } =
   await import("../agent/tools/send_file.ts");
 const secret = process.env.ASSISTANT_BEARER;
 const chat = { id: "1", threadId: null };
+// Even a successful fixture must acknowledge the exact private destination.
+const delivered = () =>
+  Response.json({
+    ok: true,
+    result: { message_id: 123, chat: { id: 1, type: "private" } },
+  });
 
 void test("file value check rejects binary and encoded copies and names the variable (seed 101313)", async (t) => {
   let calls = 0;
   t.mock.method(globalThis, "fetch", () => {
     calls++;
-    return Promise.resolve(new Response('{"ok":true}'));
+    return Promise.resolve(delivered());
   });
   const carriers = [
     Buffer.from(`ASSISTANT_BEARER=${secret}\n\0`),
@@ -93,7 +99,7 @@ void test("honest documents and unknown key shapes preserve their bytes", async 
       const value = init.body.get("document");
       assert.ok(value instanceof File);
       document = value;
-      return Promise.resolve(new Response('{"ok":true}'));
+      return Promise.resolve(delivered());
     },
   );
   const repo = join(import.meta.dirname, "..");
@@ -139,9 +145,7 @@ void test("honest documents and unknown key shapes preserve their bytes", async 
 });
 
 void test("50 MiB file check returns the right result and yields within 50 ms", async (t) => {
-  t.mock.method(globalThis, "fetch", () =>
-    Promise.resolve(new Response('{"ok":true}')),
-  );
+  t.mock.method(globalThis, "fetch", () => Promise.resolve(delivered()));
   const path = join(root, "attachments", "large.bin");
   writeFileSync(path, Buffer.alloc(50 * 1024 * 1024, 97));
   const start = performance.now();
@@ -169,7 +173,7 @@ void test("50 MiB file check returns the right result and yields within 50 ms", 
     ok: true,
     name: "large.bin",
     bytes: 50 * 1024 * 1024,
-    message_id: null,
+    message_id: 123,
   });
   assert.ok(ticks > 0);
   assert.ok(gap < 50, `event-loop pause ${gap}ms`);
@@ -201,7 +205,7 @@ void test("installation settings preserve documents while listed credentials ref
       const document = init.body.get("document");
       assert.ok(document instanceof File);
       sent.push(Buffer.from(await document.arrayBuffer()));
-      return new Response('{"ok":true}');
+      return delivered();
     },
   );
   for (const source of [
@@ -236,7 +240,7 @@ void test("Watch proxy credentials refuse file delivery", async (t) => {
     else process.env.TELEGRAM_WATCH_TOKEN = before;
   });
   const fetch = t.mock.method(globalThis, "fetch", () =>
-    Promise.resolve(new Response('{"ok":true}')),
+    Promise.resolve(delivered()),
   );
   const path = join(root, "attachments", "watch.txt");
   writeFileSync(path, token);
@@ -248,9 +252,7 @@ void test("Watch proxy credentials refuse file delivery", async (t) => {
 });
 
 void test("secret length boundaries 11, 12 and 13 apply to actual file delivery", async (t) => {
-  t.mock.method(globalThis, "fetch", () =>
-    Promise.resolve(new Response('{"ok":true}')),
-  );
+  t.mock.method(globalThis, "fetch", () => Promise.resolve(delivered()));
   const before = process.env.CUSTOM_API_KEY;
   t.after(() => {
     if (before === undefined) delete process.env.CUSTOM_API_KEY;
@@ -271,7 +273,7 @@ void test("file verification hears cancellation at its first chunk yield before 
   let calls = 0;
   t.mock.method(globalThis, "fetch", () => {
     calls++;
-    return Promise.resolve(new Response('{"ok":true}'));
+    return Promise.resolve(delivered());
   });
   const path = join(root, "attachments", "cancel.bin");
   writeFileSync(path, Buffer.alloc(2 * 1024 * 1024, 97));
@@ -320,9 +322,7 @@ void test("environment fixture removes inherited settings and arbitrary variable
 });
 
 void test("placeholder credentials do not reject an ordinary file", async (t) => {
-  t.mock.method(globalThis, "fetch", () =>
-    Promise.resolve(new Response('{"ok":true}')),
-  );
+  t.mock.method(globalThis, "fetch", () => Promise.resolve(delivered()));
   const before = process.env.CUSTOM_API_KEY;
   t.after(() => {
     if (before === undefined) delete process.env.CUSTOM_API_KEY;

@@ -7,7 +7,7 @@
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
 import { ownerChat } from "../../packages/notification-chat/index.ts";
 import { sameTopicReply } from "./private-topics.ts";
-import { deletionTarget, topicSource } from "./topic-request.ts";
+import { fileEvidence, deletionTarget, topicSource } from "./topic-request.ts";
 import { freeTopicFor } from "../../packages/telegram-bots/free-topics.ts";
 import {
   canUseBotReply,
@@ -1066,20 +1066,28 @@ export async function runTelegramInbound(
       !isGroupChat &&
       message.chat.id === ownerChat() &&
       process.env.TELEGRAM_PRIVATE_TOPICS !== "off" &&
-      (!replyContext || replyContext.cleanText) &&
+      (!replyContext || replyContext.cleanText || replyContext.cleanMedia) &&
       raw.text === message.text
     ) {
       const key = topicSource(raw, selfBotId, !!replyContext);
       if (key && replyContext) {
         // A reply is eligible only for non-destructive management. It can't
         // arm deletion or consume a pending cross-topic handoff.
-        if (await sameTopicReply(raw, selfBotId))
+        if (await sameTopicReply(raw, selfBotId)) {
           principal.attributes.iva_topic_reply_source = key;
+          principal.attributes.iva_topic_original = String(
+            (raw.reply_to_message as TelegramRawMessage).message_id,
+          );
+          if (replyContext.cleanMedia)
+            principal.attributes.iva_topic_media = "true";
+        }
       } else if (key) {
         principal.attributes.iva_topic_source = key;
         const target = deletionTarget(message.text);
         if (target) principal.attributes.iva_delete_target = target;
       }
+      const paths = fileEvidence(message.text);
+      if (key && paths) principal.attributes.iva_topic_paths = paths;
     }
 
     await startTypingIfAddressed();

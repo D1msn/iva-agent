@@ -5,7 +5,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
 import { markTurnUntrustedData } from "./owner-action-auth.ts";
-import { deletionTarget, topicInput, topicSource } from "./topic-request.ts";
+import {
+  fileEvidence,
+  deletionTarget,
+  topicInput,
+  topicSource,
+} from "./topic-request.ts";
 import { topicContext, topicsExecute } from "./topics-tool.ts";
 import { routePrivateTopic } from "./private-topics.ts";
 
@@ -58,6 +63,7 @@ function fixture(
         message_id: String(message_id),
         iva_topic_source: req,
         iva_delete_target: deletionTarget(text),
+        iva_topic_paths: fileEvidence(text),
       },
     };
     return {
@@ -271,8 +277,7 @@ void test("two concurrent creates, rename, icon support/removal and reversible a
     action: "create",
     name: "delta",
   });
-  assert.ok(reused.ok && "topic" in reused && reused.topic?.archived);
-  assert.equal(reused.topic.link, "https://t.me/sample_bot/77");
+  assert.ok(!reused.ok && "status" in reused && reused.status === "collision");
   assert.doesNotMatch(await f.list(), /Lake/u);
   assert.ok(
     (await f.run("Восстанови тему 77", 58, { action: "restore", id: 77 })).ok,
@@ -398,7 +403,9 @@ void test("uncertain create survives restart and overlapping project/name reques
   });
   const discovered = await retry.run("Создай тему Lake | Delta", 105, input);
   assert.ok(
-    discovered.ok && "topic" in discovered && discovered.topic?.id === 74,
+    !discovered.ok &&
+      "status" in discovered &&
+      discovered.status === "collision",
   );
   assert.equal(retry.calls.length, 0);
   let count = 0;
@@ -807,7 +814,7 @@ void test("project binding only changes metadata; link needs one exact match inc
   const changed = await topicsExecute(change, ctx, f);
   assert.ok(changed.ok);
   assert.deepEqual(await topicsExecute(change, ctx, f), changed);
-  assert.equal((await topicsExecute({ ...change, id: 23 }, ctx, f)).ok, false);
+  assert.equal((await topicsExecute({ ...change, id: 1 }, ctx, f)).ok, false);
   assert.equal(
     (await topicsExecute({ ...change, project: "Other" }, ctx, f)).ok,
     false,
@@ -988,11 +995,7 @@ void test("send: direct owner request, single active destination, durable receip
     "already_sent",
     "sent",
   ]);
-  for (const changed of [
-    { ...plain, id: 56 },
-    { ...plain, text: "другой текст" },
-    { action: "rename", items: [{ id: 55, name: "Other" }] },
-  ])
+  for (const changed of [{ ...plain, text: "другой текст" }])
     assert.equal((await topicsExecute(changed, ctx, f)).ok, false);
   assert.deepEqual(f.calls, [
     {
@@ -1238,5 +1241,528 @@ void test("only the exact owner's live single-use preview can delete a named top
       chat_id: "41",
       message_thread_id: id,
     })),
+  );
+});
+
+void test("transfers bind source list, Reply, album and destination; no retries even on partial", async () => {
+  let next = 600;
+  const f = fixture("865", (method, b) =>
+    ok(
+      (b.message_ids as number[])
+        .slice(0, method === "copyMessages" ? 1 : 100)
+        .map(() => ({ message_id: ++next })),
+    ),
+  );
+  for (const n of [10, 11])
+    await f.route(n, {
+      message_thread_id: 55,
+      photo: [{ file_id: "never-store" }],
+      media_group_id: "g-1",
+      date: 33,
+    });
+  await f.route(12, { message_thread_id: 66, text: "target", date: 34 });
+  await f.route(13, {
+    message_thread_id: 55,
+    text: "private",
+    has_protected_content: true,
+  });
+  const input = { action: "forward", id: 66, messages: [11, 10] };
+  const text = "Перешли сообщения 11, 10 в тему 66";
+  for (const bad of [
+    { ...input, id: 1 },
+    { ...input, id: 55 },
+    { ...input, from_chat_id: "41" },
+    { ...input, album: true },
+  ])
+    assert.equal((await f.run(text, 50, bad)).ok, false);
+  for (const n of [13, 14, 12])
+    assert.equal(
+      (
+        await f.run(`Перешли ${n} в тему 66`, 60 + n, {
+          ...input,
+          messages: [n],
+        })
+      ).ok,
+      false,
+    );
+  assert.equal(f.calls.length, 0);
+  const res = await Promise.all([
+    f.run(text, 101, input),
+    f.run(text, 101, input),
+  ]);
+  assert.equal(res.filter((v) => v.ok).length, 1);
+  assert.deepEqual(f.calls, [
+    {
+      method: "forwardMessages",
+      chat_id: "41",
+      from_chat_id: "41",
+      message_thread_id: 66,
+      message_ids: [10, 11],
+    },
+  ]);
+  const ctx = f.context("Скопируй альбом в тему 66", 102);
+  Object.assign(ctx.session.auth.current.attributes, {
+    iva_topic_source: undefined,
+    iva_topic_reply_source: "865:41:102:55",
+    iva_topic_original: "10",
+    iva_topic_media: "true",
+    message_thread_id: "55",
+  });
+  const album = { action: "copy", id: 66, album: true };
+  assert.equal(
+    (await topicsExecute({ ...album, messages: [10] }, ctx, f)).ok,
+    false,
+  );
+  const copied = await topicsExecute(album, ctx, f);
+  assert.ok(
+    !copied.ok &&
+      "status" in copied &&
+      copied.status === "partial" &&
+      "skipped" in copied &&
+      copied.skipped === 1,
+  );
+  assert.deepEqual(f.calls[1].message_ids, [10, 11]);
+  await topicsExecute(album, ctx, f);
+  // Even a well-formed ID in a partial receipt cannot unlock the next step.
+  for (const op of [
+    { action: "pin", id: 66, messages: [603] },
+    { action: "pin", id: 55 },
+    { action: "forward", id: 66 },
+    { action: "send", id: 66, text: "ok" },
+  ])
+    assert.ok(!(await topicsExecute(op, ctx, f)).ok);
+  assert.equal(f.calls.length, 2);
+  const persisted = await readFile(f.file, "utf8");
+  assert.doesNotMatch(persisted, /never-store|private|target/u);
+  assert.match(persisted, /"603": 66/u);
+  assert.equal(
+    topicInput.safeParse({
+      ...input,
+      messages: Array.from({ length: 101 }, (_, i) => i + 1),
+    }).success,
+    false,
+  );
+  assert.equal(
+    topicInput.safeParse({ ...input, messages: [1, 1] }).success,
+    false,
+  );
+});
+void test("pin only known exact target; edit bot only; global settings are not agent actions", async () => {
+  const f = fixture("866", (method, b) =>
+    method === "sendMessage" || method === "editMessageText"
+      ? ok({ chat, message_id: 110, message_thread_id: 55, text: b.text })
+      : ok(true),
+  );
+  await f.route(10, { message_thread_id: 55, text: "mine" });
+  await f.route(11, { message_thread_id: 56, text: "other" });
+  await f.run("Отправь в тему 55", 100, {
+    action: "send",
+    id: 55,
+    text: "plain",
+  });
+  const edit = { action: "edit", id: 55, messages: [110], text: "fixed" };
+  assert.equal(
+    (
+      await f.run("Исправь 10 в теме 55: fixed", 120, {
+        ...edit,
+        messages: [10],
+      })
+    ).ok,
+    false,
+  );
+  assert.equal(
+    (await f.run("Исправь 110 в теме 55: fixed", 122, edit)).ok,
+    true,
+  );
+  assert.equal(
+    (
+      await f.run("Закрепи 10 в теме 56", 123, {
+        action: "pin",
+        id: 56,
+        messages: [10],
+      })
+    ).ok,
+    false,
+  );
+  assert.equal(
+    (
+      await f.run("Закрепи 10 в теме 55", 124, {
+        action: "pin",
+        id: 55,
+        messages: [10],
+      })
+    ).ok,
+    true,
+  );
+  assert.equal(
+    (
+      await f.run("Открепи 10 в теме 55", 125, {
+        action: "unpin",
+        id: 55,
+        messages: [10],
+      })
+    ).ok,
+    true,
+  );
+  for (const enabled of [true, false]) {
+    const setting = { action: "sidebar", enabled };
+    assert.equal(topicInput.safeParse(setting).success, false);
+    assert.equal(
+      (await f.run("Включи боковую панель тем", 128, setting)).ok,
+      false,
+    );
+    assert.equal(
+      topicInput.safeParse({ action: "list", enabled }).success,
+      false,
+    );
+  }
+  assert.deepEqual(f.calls.slice(1), [
+    {
+      method: "editMessageText",
+      chat_id: "41",
+      message_id: 110,
+      text: "fixed",
+      link_preview_options: { is_disabled: true },
+    },
+    { method: "pinChatMessage", chat_id: "41", message_id: 10 },
+    { method: "unpinChatMessage", chat_id: "41", message_id: 10 },
+  ]);
+});
+void test("file upload uses one verified destination and one request, no fallback on wrong receipt", async () => {
+  const f = fixture("867");
+  await f.route(10, { message_thread_id: 55, text: "mine" });
+  const path = "attachments/report.txt";
+  const input = { action: "file", id: 55, path };
+  for (const bad of ["../.env", "/etc/passwd", "attachments/../../data/secret"])
+    assert.equal(topicInput.safeParse({ ...input, path: bad }).success, false);
+  const old = process.env.ASSISTANT_VAULT_DIR;
+  const vault = tempDir("iva-topic-file-");
+  process.env.ASSISTANT_VAULT_DIR = vault;
+  try {
+    await mkdir(join(vault, "attachments"));
+    await writeFile(join(vault, path), "safe report");
+    let count = 0;
+    const fetchImpl: typeof fetch = async (url, init) => {
+      count++;
+      assert.equal(url, "https://api.telegram.org/bot867:test/sendDocument");
+      assert.equal(init?.redirect, "error");
+      const form = init?.body;
+      assert.ok(form instanceof FormData);
+      assert.equal(form.get("chat_id"), "41");
+      assert.equal(form.get("message_thread_id"), "55");
+      assert.equal(await (form.get("document") as File).text(), "safe report");
+      return ok({
+        message_id: 140 + count,
+        chat,
+        message_thread_id: count === 1 ? 56 : 55,
+        document: { file_id: "x" },
+      });
+    };
+    const run = (n: number) =>
+      topicsExecute(input, f.context("Отправь файл в тему 55: " + path, n), {
+        env: f.env,
+        fetchImpl,
+      });
+    assert.equal((await run(100)).ok, false);
+    assert.equal((await run(100)).ok, false);
+    assert.equal(count, 1);
+    assert.equal((await run(101)).ok, true);
+    assert.equal(count, 2);
+  } finally {
+    if (old === undefined) delete process.env.ASSISTANT_VAULT_DIR;
+    else process.env.ASSISTANT_VAULT_DIR = old;
+  }
+});
+void test("catalogue and continuation resolve exact-project links without crossing projects or injecting after rebind", async () => {
+  const f = fixture("868", (_, body) =>
+    ok({
+      message_id: 180,
+      chat,
+      message_thread_id: body.message_thread_id,
+      text: body.text,
+    }),
+  );
+  for (const id of [55, 56, 57]) {
+    await f.route(id + 1, { message_thread_id: id, text: "seen", date: 456 });
+    assert.ok(
+      (
+        await f.run("Свяжи", id + 10, {
+          action: "bind",
+          id,
+          project: id === 57 ? "Atlas Pro" : "Atlas",
+        })
+      ).ok,
+    );
+  }
+  await writeFile(
+    join(dir, "tasks.json"),
+    JSON.stringify([
+      { id: 3, text: "Review colours", done: false },
+      { id: 4, text: "Other project", done: true },
+    ]),
+  );
+  for (const id of [56, 57])
+    assert.ok(
+      (
+        await f.run(`Обнови карточку темы ${id}.`, id + 20, {
+          action: "profile",
+          id,
+          profile: {
+            description: "Калибровка",
+            status: "working",
+            tasks: [id === 56 ? 3 : 4],
+          },
+        })
+      ).ok,
+    );
+  const listed = await f.run("Покажи", 90, {
+    action: "catalogue",
+    query: "либро",
+    project: "atlas",
+  });
+  assert.ok("total" in listed && listed.total === 1);
+  assert.match(JSON.stringify(listed), /"activity":456/u);
+  const refs = JSON.stringify(
+    await f.run("Материалы", 91, { action: "materials", id: 55 }),
+  );
+  assert.match(refs, /Review colours/u);
+  assert.doesNotMatch(refs, /Other project/u);
+  assert.equal(
+    (await f.run("Смени", 92, { action: "bind", id: 56, project: "Other" })).ok,
+    false,
+  );
+  assert.equal(
+    (
+      await f.run("Задай", 93, {
+        action: "profile",
+        id: 55,
+        profile: { documents: ["cards/projects/../../oops.md"] },
+      })
+    ).ok,
+    false,
+  );
+  const note = {
+    goal: "Review",
+    decisions: "Blue",
+    questions: "Which tone?",
+    materials: "Task 3",
+    next: "Compare",
+  };
+  assert.ok(
+    (await f.run("Продолжим", 100, { action: "handoff", id: 55, note })).ok,
+  );
+  assert.match(String(f.calls[0].text), /Which tone\?.*\nМатериалы: Task 3/u);
+  assert.ok(
+    (await f.run("Свяжи", 190, { action: "bind", id: 55, project: "Other" }))
+      .ok,
+  );
+  const ctx = f.context("Продолжи", 200);
+  Object.assign(ctx.session.auth.current.attributes, {
+    message_thread_id: "55",
+    iva_topic_source: "868:41:200:55",
+  });
+  assert.equal(
+    await topicContext({ ...ctx, singleMessage: true }, f.env),
+    undefined,
+  );
+});
+
+void test("one verified request can combine actions; only its own receipt can pin a newer post", async () => {
+  const f = fixture("901", (method, body) =>
+    method === "createForumTopic"
+      ? ok({ message_thread_id: 55, name: body.name })
+      : method === "sendMessage"
+        ? ok({ message_id: 180, chat, message_thread_id: 55, text: body.text })
+        : ok(true),
+  );
+  const text =
+    "Нужна ветка Релиз, туда напиши Готово и закрепи, статус — ожидание";
+  const step = (input: unknown) => f.run(text, 150, input);
+  const created = await step({ action: "create", name: "Релиз" });
+  assert.ok(created.ok && "topic" in created && created.topic?.id === 55);
+  const sent = await step({
+    action: "send",
+    id: created.topic.id,
+    text: "Готово",
+  });
+  assert.ok(sent.ok && "message" in sent && sent.message === 180);
+  const pin = { action: "pin", id: created.topic.id, messages: [sent.message] };
+  assert.ok((await step(pin)).ok);
+  assert.ok(
+    (await step({ action: "profile", id: 55, profile: { status: "waiting" } }))
+      .ok,
+  );
+  for (const [i, tasks] of [[3, 4], [9]].entries())
+    assert.ok(
+      (
+        await f.run("К Релизу добавь задачи", 151 + i, {
+          action: "profile",
+          id: 55,
+          profile: { tasks },
+        })
+      ).ok,
+    );
+  assert.match(
+    JSON.stringify(await step({ action: "catalogue" })),
+    /\[3,4,9\]/u,
+  );
+  assert.ok(!(await step(pin)).ok);
+  assert.equal(f.calls.length, 3);
+  assert.ok(!(await f.run("другой ход", 149, pin)).ok);
+  assert.equal(f.calls.length, 3);
+});
+
+void test("album anchors, explicit lists and partial overlaps share a durable claim; Reply can pin only its own complete copy", async () => {
+  let next = 600;
+  const f = fixture("910", (method, body) =>
+    method === "pinChatMessage"
+      ? ok(true)
+      : ok((body.message_ids as number[]).map(() => ({ message_id: ++next }))),
+  );
+  for (const n of [10, 11])
+    await f.route(n, {
+      message_thread_id: 55,
+      photo: [{ file_id: "x" }],
+      media_group_id: "album",
+    });
+  await f.route(12, { message_thread_id: 66, text: "target" });
+  const op = { action: "copy", id: 66, album: true, messages: [10] };
+  const ask = (patch: Body) =>
+    f.run("Подборку скопируй в Релиз", 110, { ...op, ...patch });
+  assert.ok((await ask({})).ok);
+  for (const patch of [
+    { messages: [11] },
+    { album: false, messages: [11, 10] },
+    { album: false, messages: [11] },
+    { action: "forward", messages: [11] },
+  ])
+    assert.equal((await ask(patch)).ok, false);
+  assert.equal(f.calls.length, 1);
+  const ctx = f.context("Скопируй это в Релиз и закрепи там", 120);
+  Object.assign(ctx.session.auth.current.attributes, {
+    iva_topic_source: undefined,
+    iva_topic_reply_source: "910:41:120:55",
+    iva_topic_original: "10",
+    message_thread_id: "55",
+  });
+  const reply = (input: unknown) => topicsExecute(input, ctx, f);
+  const copied = await reply({ action: "copy", id: 66 });
+  assert.ok(
+    copied.ok &&
+      "sent" in copied &&
+      Array.isArray(copied.sent) &&
+      copied.sent.length === 1 &&
+      "topic" in copied &&
+      copied.topic?.id === 66,
+  );
+  // Omitting the output ID must never fall back to acting on the original
+  // in the destination topic, nor consume a valid follow-up slot.
+  assert.ok(!(await reply({ action: "pin", id: 66 })).ok);
+  assert.ok(
+    !(await reply({ action: "pin", id: 55, messages: copied.sent })).ok,
+  );
+  for (const n of [10, 12, 601, 602, 604])
+    assert.ok(!(await reply({ action: "pin", id: 66, messages: [n] })).ok);
+  assert.ok(
+    (await reply({ action: "pin", id: copied.topic.id, messages: copied.sent }))
+      .ok,
+  );
+  assert.deepEqual(
+    f.calls.map((c) => c.method),
+    ["copyMessages", "copyMessages", "pinChatMessage"],
+  );
+  assert.equal(f.calls[2].message_id, 603);
+  assert.equal(
+    fileEvidence("Отправь attachments/мой файл.pdf в Релиз"),
+    fileEvidence("attachments/мой файл.pdf"),
+  );
+  assert.notEqual(
+    fileEvidence("Отправь attachments/мой файл.pdf.exe"),
+    fileEvidence("attachments/мой файл.pdf"),
+  );
+});
+
+void test("overlap is by delivery, not anchor, verb or subset; disjoint and other destinations work", async () => {
+  let next = 700;
+  const f = fixture("911", (_method, b) =>
+    ok((b.message_ids as number[]).map(() => ({ message_id: ++next }))),
+  );
+  for (const n of [10, 11, 12])
+    await f.route(n, {
+      message_thread_id: 55,
+      photo: [{ file_id: "x" }],
+      ...(n < 12 ? { media_group_id: "pair" } : {}),
+    });
+  for (const id of [66, 77])
+    await f.route(id - 1, { message_thread_id: id, text: "target" });
+  const step = (input: Body) =>
+    f.run("Отправь подборки в две темы", 121, input);
+  const one = { action: "forward", id: 66, messages: [11] };
+  assert.ok((await step(one)).ok);
+  assert.ok(
+    !(await step({ ...one, action: "copy", messages: [10], album: true })).ok,
+  );
+  assert.ok(!(await step({ ...one, messages: [11, 12] })).ok);
+  assert.ok((await step({ ...one, messages: [12] })).ok);
+  assert.ok((await step({ ...one, id: 77, album: true })).ok);
+  assert.deepEqual(
+    f.calls.map((c) => [c.message_thread_id, c.message_ids]),
+    [
+      [66, [11]],
+      [66, [12]],
+      [77, [10, 11]],
+    ],
+  );
+});
+
+void test("a complete batch can be chained by its returned IDs, a lost receipt stops the request", async () => {
+  let next = 800;
+  const f = fixture("912", (_method, b) => {
+    if (b.message_thread_id === 77) throw new Error("lost receipt");
+    return ok((b.message_ids as number[]).map(() => ({ message_id: ++next })));
+  });
+  for (const n of [10, 11])
+    await f.route(n, {
+      message_thread_id: 55,
+      photo: [{ file_id: "x" }],
+      media_group_id: "pair",
+    });
+  for (const id of [66, 77])
+    await f.route(id - 1, { message_thread_id: id, text: "target" });
+  const ctx = f.context(
+    "Скопируй этот альбом в Релиз и перешли оттуда в Архив",
+    122,
+  );
+  Object.assign(ctx.session.auth.current.attributes, {
+    iva_topic_source: undefined,
+    iva_topic_reply_source: "912:41:122:55",
+    iva_topic_original: "10",
+    message_thread_id: "55",
+  });
+  const step = (input: Body) => topicsExecute(input, ctx, f);
+  const receipt = await step({ action: "copy", id: 66, album: true });
+  assert.ok(
+    receipt.ok &&
+      "sent" in receipt &&
+      Array.isArray(receipt.sent) &&
+      receipt.sent.length === 2,
+  );
+  const second = { action: "forward", id: 77, messages: receipt.sent };
+  assert.ok(!(await step({ ...second, messages: [receipt.sent[0], 803] })).ok);
+  const lost = await step(second);
+  assert.ok(!lost.ok && "status" in lost && lost.status === "uncertain");
+  for (const op of [
+    second,
+    { ...second, action: "copy" },
+    { ...second, messages: [801] },
+    { action: "pin", id: 66, messages: [801] },
+  ])
+    assert.ok(!(await step(op)).ok);
+  assert.deepEqual(
+    f.calls.map((c) => c.message_ids),
+    [
+      [10, 11],
+      [801, 802],
+    ],
   );
 });

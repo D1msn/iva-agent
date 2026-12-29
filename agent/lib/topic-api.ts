@@ -10,8 +10,12 @@ import { acquireLock, releaseLock } from "./json-store.ts";
 export type Receiver = {
   bot: TelegramBotConfig;
   address: Address;
-  message: number;
+  revision: number;
+  panel?: boolean;
+  confirmedPosts?: number[];
+  selection?: number[];
   thread?: number;
+  reply?: number;
   fetchImpl: typeof fetch;
 };
 export const uncertain = {
@@ -39,9 +43,17 @@ export async function api(
     | "editForumTopic"
     | "deleteForumTopic"
     | "getForumTopicIconStickers"
+    | "forwardMessages"
+    | "copyMessages"
+    | "pinChatMessage"
+    | "unpinChatMessage"
+    | "editMessageText"
+    | "editMessageCaption"
+    | "setMySettings"
     | "sendMessage",
   body: NonNullable<Parameters<typeof callTelegramApi>[0]["body"]>,
 ) {
+  if (method === "setMySettings" && !r.panel) return conflict;
   try {
     const response = await callTelegramApi({
       botToken: r.bot.token,

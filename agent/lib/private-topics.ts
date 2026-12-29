@@ -1,3 +1,4 @@
+import { recordPost } from "./topic-records.ts";
 import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
 import { botIdFromUpdate } from "../../packages/telegram-bots/index.ts";
 import { telegramCommand } from "../../packages/telegram-bots/address.ts";
@@ -85,7 +86,14 @@ export async function rememberPrivatePost(
   )
     return;
   try {
-    await edit(addr, (book) => bind(book, id, thread));
+    await edit(addr, (book) => {
+      if (
+        bind(book, id, thread) &&
+        privatePostId(raw, addr.botId, chatId, thread) === id &&
+        !hasForeignOrigin(result)
+      )
+        recordPost(book, id, thread, "bot", result);
+    });
   } catch {
     console.warn(
       "[telegram] private delivery confirmed; topic index unavailable",
@@ -437,9 +445,28 @@ export async function routePrivateTopic(
       )
         return ask();
       if (!cb && !hasForeignOrigin(msg)) {
-        bind(book, id, target);
-        if (reply && !explicit && positive(reply.message_id))
-          bind(book, reply.message_id, target);
+        if (bind(book, id, target)) recordPost(book, id, target, "owner", msg);
+        if (
+          reply &&
+          (!explicit ||
+            (!reply.forum_topic_created &&
+              !reply.forum_topic_edited &&
+              (typeof reply.text === "string" || !!mediaFromRaw(reply)))) &&
+          positive(reply.message_id) &&
+          reply.message_id < id &&
+          originalTopic(reply, addr, book, false) === target &&
+          bind(book, reply.message_id, target)
+        ) {
+          recordPost(
+            book,
+            reply.message_id,
+            target,
+            isRecord(reply.from) && reply.from.is_bot === true
+              ? "bot"
+              : "owner",
+            reply,
+          );
+        }
       }
       if (target === null) Reflect.deleteProperty(msg, "message_thread_id");
       else msg.message_thread_id = target;

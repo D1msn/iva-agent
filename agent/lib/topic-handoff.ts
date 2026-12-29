@@ -4,17 +4,22 @@ import { join } from "node:path";
 import { z } from "zod";
 import { dataDir } from "./data-dir.ts";
 import { acquireLock, releaseLock, saveJsonAtomic } from "./json-store.ts";
-import { type Address, positive, named } from "./private-topic-book.ts";
+import {
+  type Address,
+  positive,
+  revision,
+  named,
+} from "./private-topic-book.ts";
 import { handoffNote } from "./topic-request.ts";
 
 // One slot per *address*, outside the routing index. Only an acknowledged
 // Telegram post carries data; consumption leaves just a replay fence.
-const request = z.number().refine(positive);
+const request = z.number().refine(revision);
 const slot = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("ready"),
     request,
-    post: request,
+    post: z.number().refine(positive),
     note: handoffNote,
   }),
   z.strictObject({
@@ -73,7 +78,12 @@ export function settleNote(address: Address, id: number, save: Slot) {
     return { save, result: undefined };
   });
 }
-export function consumeNote(address: Address, id: number, message: number) {
+export function consumeNote(
+  address: Address,
+  id: number,
+  message: number,
+  projectEvent = 0,
+) {
   return update(
     address,
     id,
@@ -86,7 +96,7 @@ export function consumeNote(address: Address, id: number, message: number) {
         return { result: undefined };
       return {
         save: { request: old.request, status: "consumed" },
-        result: old.note,
+        result: projectEvent > old.request ? undefined : old.note,
       };
     },
     true,

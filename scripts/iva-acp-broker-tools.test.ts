@@ -304,6 +304,7 @@ test("compact iva-tools schemas keep tasks, goal, and all core tools inside agy 
   assert.equal(small.dropped.size, 0, [...small.dropped].join(", "));
   const topic = tools.find((t) => t.name === "topics")!;
   const schema = JSON.stringify(topic.inputSchema);
+  assert.doesNotMatch(schema + topic.description, /sidebar|\benabled\b/iu);
   for (const field of [
     "items",
     "id",

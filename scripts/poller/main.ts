@@ -906,6 +906,9 @@ export async function main({
     log("starting offset:", offset);
   }
 
+  await import("#lib/topic-panel.ts")
+    .then(({ startTopicPanel }) => startTopicPanel())
+    .catch(() => log("Topics panel unavailable"));
   const scanHelperOutcomes = createHelperOutcomeScan();
   // Configured colleague loops exist even while the option is off: their poll loop
   // sleeps before touching Telegram and wakes up on `iva colleague on` without a

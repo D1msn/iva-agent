@@ -1,5 +1,11 @@
 // A Telegram address book, not a second session store. No message bodies or
 // callback payloads. An absent binding is different from a confirmed root.
+import {
+  topicProfile,
+  type TopicProfile,
+  postRecord,
+  type PostRecord,
+} from "./topic-records.ts";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
@@ -26,6 +32,8 @@ type Attempt = {
   status: "uncertain" | "rejected" | "confirmed";
 };
 export type Label = {
+  profile?: TopicProfile;
+  profileEvent?: number;
   renameAttempt?: Attempt;
   iconAttempt?: Attempt;
   sendAttempt?: Attempt;
@@ -42,7 +50,9 @@ export type Label = {
   createdBy?: number;
 };
 export type Reservation = { name: string; project: string; request: number };
+export const topicsRelease = "topics-7002.1";
 export type Book = {
+  topicsRelease?: string;
   version: 1;
   // Older builds could use the service message itself as a thread. Keep
   // ambiguous evidence for recovery, never as active routing information.
@@ -50,6 +60,7 @@ export type Book = {
   legacy?: { id: number; row?: Label; receipts: number[] }[];
   topics: number[];
   messages: Record<string, Topic>;
+  posts?: Record<string, PostRecord>;
   labels?: Record<string, Label>;
   pending?: Reservation[];
   latestOwner?: number;
@@ -63,8 +74,19 @@ export type Book = {
     digest: string;
   };
   removed?: Record<string, "uncertain" | "deleted">;
-  writes?: Record<string, string>; // owner message ID → validated request digest
+  writes?: Record<string, string | Step[]>;
+  panel?: { clock: number; used: Record<string, number> };
 };
+export type Step = {
+  slot: string;
+  digest: string;
+  done?: true;
+  outputs?: number[];
+};
+// Ordered catalogue revisions, never Telegram message IDs. Integer revisions
+// are Telegram events. Local changes sort strictly between observed events.
+export const revision = (v: unknown): v is number =>
+  typeof v === "number" && v > 0 && v < 2 ** 52;
 export const positive = (n: unknown): n is number =>
   isSafeInteger(n) && n > 0 && n < 2 ** 52;
 export const named = (n: unknown): n is number => positive(n) && n !== 1;
@@ -89,7 +111,7 @@ function validAttempt(value: unknown) {
   return (
     value === undefined ||
     (isRecord(value) &&
-      positive(value.request) &&
+      revision(value.request) &&
       (value.status === "uncertain" ||
         value.status === "rejected" ||
         value.status === "confirmed"))
@@ -98,6 +120,10 @@ function validAttempt(value: unknown) {
 function validRow(v: unknown) {
   return (
     isRecord(v) &&
+    (v.profile === undefined
+      ? v.profileEvent === undefined
+      : revision(v.profileEvent) &&
+        topicProfile.safeParse(v.profile).success) &&
     validAttempt(v.renameAttempt) &&
     validAttempt(v.iconAttempt) &&
     validAttempt(v.sendAttempt) &&
@@ -106,19 +132,19 @@ function validRow(v: unknown) {
       : positive(v.closeEvent) && typeof v.closed === "boolean") &&
     (v.event === undefined
       ? v.name === undefined
-      : positive(v.event) &&
+      : revision(v.event) &&
         typeof v.name === "string" &&
         v.name.length <= 256) &&
     (v.iconEvent === undefined
       ? v.icon === undefined
-      : positive(v.iconEvent) && validIcon(v.icon)) &&
+      : revision(v.iconEvent) && validIcon(v.icon)) &&
     (v.project === undefined || validText(v.project)) &&
     (v.projectEvent === undefined ||
-      (positive(v.projectEvent) && validText(v.project))) &&
-    (v.createdBy === undefined || positive(v.createdBy)) &&
+      (revision(v.projectEvent) && validText(v.project))) &&
+    (v.createdBy === undefined || revision(v.createdBy)) &&
     (v.archiveEvent === undefined
       ? v.archived === undefined
-      : positive(v.archiveEvent) && typeof v.archived === "boolean")
+      : revision(v.archiveEvent) && typeof v.archived === "boolean")
   );
 }
 
@@ -180,7 +206,7 @@ export async function edit<T>(
       (book.latestOwner !== undefined && !positive(book.latestOwner)) ||
       (book.deletion !== undefined &&
         (!isRecord(book.deletion) ||
-          !positive(book.deletion.request) ||
+          !revision(book.deletion.request) ||
           !(book.deletion.thread === null || named(book.deletion.thread)) ||
           !named(book.deletion.id) ||
           !positive(book.deletion.issued) ||
@@ -198,21 +224,45 @@ export async function edit<T>(
               (status === "uncertain" ||
                 (status === "deleted" && !book.topics.includes(Number(id)))),
           ))) ||
+      (book.panel !== undefined &&
+        (!isRecord(book.panel) ||
+          !revision(book.panel.clock) ||
+          !isRecord(book.panel.used) ||
+          !Object.entries(book.panel.used).every(
+            ([k, v]) => /^[a-f0-9]{32}$/u.test(k) && positive(v),
+          ))) ||
       (book.writes !== undefined &&
         (!isRecord(book.writes) ||
           !Object.entries(book.writes).every(
             ([id, digest]) =>
               positive(Number(id)) &&
               String(Number(id)) === id &&
-              typeof digest === "string" &&
-              /^[a-f0-9]{64}$/u.test(digest),
+              ((typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest)) ||
+                (Array.isArray(digest) &&
+                  digest.every(
+                    (step) =>
+                      isRecord(step) &&
+                      typeof step.slot === "string" &&
+                      typeof step.digest === "string" &&
+                      /^[a-f0-9]{64}$/u.test(step.digest) &&
+                      (step.outputs === undefined ||
+                        (step.done === true &&
+                          Array.isArray(step.outputs) &&
+                          step.outputs.length > 0 &&
+                          step.outputs.length <= 100 &&
+                          step.outputs.every(
+                            (n, i, arr) =>
+                              positive(n) && n > (arr[i - 1] ?? Number(id)),
+                          ))) &&
+                      (step.done === undefined || step.done === true),
+                  ))),
           ))) ||
       (book.pending !== undefined &&
         (!Array.isArray(book.pending) ||
           !book.pending.every(
             (r) =>
               isRecord(r) &&
-              positive(r.request) &&
+              revision(r.request) &&
               validText(r.name) &&
               validText(r.project),
           ))) ||
@@ -237,6 +287,13 @@ export async function edit<T>(
               v.receipts.every(positive),
           ))) ||
       !isRecord(book.messages) ||
+      (book.posts !== undefined &&
+        (!isRecord(book.posts) ||
+          !Object.entries(book.posts).every(
+            ([id, row]) =>
+              Object.hasOwn(book.messages, id) &&
+              postRecord.safeParse(row).success,
+          ))) ||
       !Object.entries(book.messages).every(
         ([key, v]) =>
           positive(Number(key)) &&
@@ -247,6 +304,7 @@ export async function edit<T>(
       throw new Error("Invalid private topic index");
     const before = JSON.stringify(book);
     isolateLegacy(book);
+    book.topicsRelease = topicsRelease;
     const value = use(book);
     if (JSON.stringify(book) !== before) {
       // Telegram message IDs increase within a chat; prune by ID, never by activity.
@@ -254,6 +312,9 @@ export async function edit<T>(
         .map(Number)
         .sort((a, b) => a - b);
       for (const id of ids.slice(0, -2048)) delete book.messages[id];
+      if (book.posts)
+        for (const id of Object.keys(book.posts))
+          if (!Object.hasOwn(book.messages, id)) delete book.posts[id];
       await saveJsonAtomic(file, book, { mode: 0o600 });
     }
     return value;
@@ -319,6 +380,13 @@ export function observe(
   ) {
     row.name = safeLabel(data.name) ?? "";
     row.event = event;
+    if (
+      !created &&
+      row.renameAttempt?.status === "uncertain" &&
+      event > row.renameAttempt.request &&
+      row.name
+    )
+      delete row.renameAttempt;
   }
   const icon = data.icon_custom_emoji_id;
   if (

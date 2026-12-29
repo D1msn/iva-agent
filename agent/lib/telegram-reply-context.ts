@@ -36,6 +36,7 @@ export interface TelegramReplyContextResult {
   // Even assistant history must pass the gate before a new owner request
   // alongside it can manage topics. A Watch hint isn't a Telegram reply.
   cleanText?: boolean;
+  cleanMedia?: boolean;
 }
 
 type SanitizeText = (text: string) => TelegramReplySanitizeResult;
@@ -476,6 +477,13 @@ export function buildTelegramReplyContext(
   return {
     item: JSON.stringify(item),
     flagged: !own && unsafe,
+    ...(media &&
+    !unsafe &&
+    !item.truncated &&
+    !messageText.rich &&
+    text.text === rawText
+      ? { cleanMedia: true }
+      : {}),
     cleanText:
       !unsafe &&
       !item.truncated &&

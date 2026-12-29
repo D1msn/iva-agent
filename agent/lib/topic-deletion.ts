@@ -60,7 +60,9 @@ function destination(book: Book, id: number, request: number, byName: boolean) {
       row.archiveEvent ?? 0,
       row.closeEvent ?? 0,
     ) > request ||
-    book.latestOwner !== request
+    (Number.isInteger(request)
+      ? book.latestOwner !== request
+      : (book.latestOwner ?? 0) > request || book.panel?.clock !== request)
   )
     return;
   return {
@@ -102,12 +104,14 @@ export async function previewDeletion(
   target: string,
   live: () => boolean,
 ) {
-  const { address, message: request } = r;
-  const thread = r.thread ?? null;
+  const { address, revision: request } = r;
+  // Panel previews go to the selected named topic, not General. No invented
+  // inbound post: the reserved catalogue revision is the request receipt.
+  const thread = r.panel ? id : (r.thread ?? null);
   const byName = !/^\d+$/u.test(target);
   const selected = await edit(address, (book) => {
     const topic = destination(book, id, request, byName);
-    if (!topic || book.messages[request] !== thread) return;
+    if (!topic || (!r.panel && book.messages[request] !== thread)) return;
     if (byName ? key(target) === key(topic.name) : target === String(id))
       return topic;
   });
@@ -206,7 +210,9 @@ export async function confirmTopicDeletion(
           !active(issued) ||
           stopped(address, thread) ||
           book.messages[post] !== thread ||
-          book.messages[request] !== thread ||
+          (Number.isInteger(request)
+            ? book.messages[request] !== thread
+            : thread !== id) ||
           !privatePostId(
             { ok: true, result: msg },
             address.botId,
@@ -227,7 +233,7 @@ export async function confirmTopicDeletion(
       const { id, request, issued, thread } = p;
       if (!active(issued) || stopped(address, thread)) return stale;
       const result = await api(
-        { bot, address, message: request, fetchImpl },
+        { bot, address, revision: request, fetchImpl },
         "deleteForumTopic",
         {
           chat_id: address.chatId,

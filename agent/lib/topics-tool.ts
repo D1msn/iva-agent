@@ -1,3 +1,7 @@
+import { catalogue, setProfile, materials } from "./topic-catalogue.ts";
+import { operate, messages, select } from "./topic-messages.ts";
+import { active } from "./topic-records.ts";
+import { digestValue } from "./topic-request.ts";
 import { createHash } from "node:crypto";
 import {
   api,
@@ -88,6 +92,15 @@ function receiver(
   const source = sourceKey(address.botId, address.chatId, msg, thread);
   const reply = a?.iva_topic_reply_source !== undefined;
   if (reply && !allowReply) return;
+  const original = a?.iva_topic_original;
+  if (
+    original !== undefined &&
+    (!reply ||
+      !positive(Number(original)) ||
+      String(Number(original)) !== original ||
+      Number(original) >= Number(msg))
+  )
+    return;
   for (const p of [auth.initiator, auth.current]) {
     const attrs = p?.attributes;
     if (
@@ -99,6 +112,9 @@ function receiver(
       attrs.peer_bot_id !== undefined ||
       attrs.message_id !== msg ||
       attrs.message_thread_id !== thread ||
+      attrs.iva_topic_paths !== a?.iva_topic_paths ||
+      attrs.iva_topic_original !== original ||
+      attrs.iva_topic_media !== a?.iva_topic_media ||
       attrs.iva_topic_source !== (reply ? undefined : source) ||
       attrs.iva_topic_reply_source !== (reply ? source : undefined)
     )
@@ -107,7 +123,8 @@ function receiver(
   return {
     bot,
     address,
-    message: Number(msg),
+    revision: Number(msg),
+    reply: original === undefined ? undefined : Number(original),
     thread: thread ? Number(thread) : undefined,
     // Check once more at the network boundary, after locks, lookups and
     // token resolution. Never infer failure after a request has left.
@@ -119,7 +136,7 @@ function receiver(
   };
 }
 
-async function icons(r: Receiver) {
+export async function icons(r: Receiver) {
   const response = await api(r, "getForumTopicIconStickers", {});
   if (!response.ok) return response;
   if (!Array.isArray(response.result)) return uncertain;
@@ -166,7 +183,16 @@ function checkCreate(book: Book, r: Mutation, job: Reservation) {
   );
   const topics = ids.map((id) => describe(book, bot, id));
   if (ids.length > 1) return { ok: false, status: "ambiguous", topics };
-  if (ids.length) return { ok: true, status: "existing", topic: topics[0] };
+  if (ids.length) {
+    const found = topics[0];
+    if (
+      !active(book, found.id) ||
+      key(found.name ?? "") !== key(job.name) ||
+      key(found.project ?? "") !== key(job.project)
+    )
+      return { ok: false, status: "collision", topics };
+    return { ok: true, status: "existing", topic: found };
+  }
   // A quarantined name is not an address or proof of absence. Do not
   // create a possible duplicate before a real thread has been observed.
   if (book.legacy?.some((entry) => matches(entry.row, job.name, job.project)))
@@ -267,7 +293,7 @@ function checkChange(book: Book, r: Mutation, item: Change) {
   const icon = "icon" in item;
   const event = icon ? row?.iconEvent : row?.event;
   const prior = icon ? row?.iconAttempt : row?.renameAttempt;
-  if ((event ?? 0) > r.message || (prior?.request ?? 0) > r.message)
+  if ((event ?? 0) > r.revision || (prior?.request ?? 0) > r.revision)
     return conflict;
   if (
     !icon &&
@@ -276,13 +302,13 @@ function checkChange(book: Book, r: Mutation, item: Change) {
     key(row.project) !== key(item.project)
   )
     return conflict;
-  if (prior?.request !== r.message) return r.replay ? uncertain : undefined;
+  if (prior?.request !== r.revision) return r.replay ? uncertain : undefined;
   if (prior.status === "rejected") return rejected;
   if (prior.status !== "confirmed") return uncertain;
   return { ok: true, topic: describe(book, r.bot, id) };
 }
 async function change(r: Mutation, item: Change) {
-  const { address, message, bot } = r;
+  const { address, revision: message, bot } = r;
   const id = item.id;
   const field = "icon" in item ? "iconAttempt" : "renameAttempt";
   if ("icon" in item && item.icon) {
@@ -361,7 +387,14 @@ export async function topicContext(
     return;
   const r = receiver(ctx, env, fetch);
   if (!r?.thread) return;
-  const note = await consumeNote(r.address, r.thread, r.message);
+  const id = r.thread;
+  const note = await manage(r.address, async () => {
+    const revision = await edit(r.address, (b) =>
+      active(b, id) ? (b.labels?.[id]?.projectEvent ?? 0) : null,
+    );
+    if (revision === null) return;
+    return consumeNote(r.address, id, r.revision, revision);
+  });
   if (!note) return;
   markTurnUntrustedData(ctx.session.id, ctx.session.turn?.id);
   return (
@@ -371,28 +404,41 @@ export async function topicContext(
 }
 
 async function handoff(r: Mutation, input: TopicInput) {
-  const { address, bot, message: request } = r;
+  const { address, revision: request } = r;
   const id = input.id!;
   const note = input.note!;
-  const topic = await edit(address, (book) =>
-    book.topics.includes(id) && !book.removed?.[id]
-      ? describe(book, bot, id)
-      : null,
-  );
+  const topic = await edit(address, (book) => sendTarget(book, r, id) ?? null);
   if (!topic || topic.archived || id === r.thread) return conflict;
   const state = await reserveNote(address, id, request, r.replay);
   if (state === "conflict") return conflict;
   if (state === "rejected") return rejected;
   if (state === "uncertain") return uncertain;
   if (state !== "send") return { ok: true, status: "already_sent", topic };
-  const result = await postText(r, id, noteText(note));
+  const stillCurrent = (book: Book) => {
+    const current = sendTarget(book, r, id);
+    return (
+      !!current &&
+      current.name === topic.name &&
+      current.project === topic.project
+    );
+  };
+  const result = await postText(
+    r,
+    id,
+    noteText(note),
+    async () => (await edit(address, stillCurrent)) && r.live(),
+    true,
+  );
   if (!result.ok) {
     if (result.status === "rejected")
       await settleNote(address, id, { request, status: "rejected" });
     return result;
   }
   const sent = result.sent;
-  if (!(await edit(address, (book) => bind(book, sent, id)))) return uncertain;
+  if (
+    !(await edit(address, (book) => stillCurrent(book) && bind(book, sent, id)))
+  )
+    return uncertain;
   await settleNote(address, id, { request, status: "ready", post: sent, note });
   return { ok: true, status: "sent", topic };
 }
@@ -402,17 +448,18 @@ async function postText(
   r: Receiver,
   id: number,
   text: string,
-  beforeSend?: () => Promise<boolean>,
+  beforeSend: () => Promise<boolean>,
+  isNote = false,
 ) {
   const { address } = r;
   let response: Awaited<ReturnType<typeof api>> | undefined;
   const post = noticeSender(async (gated) => {
-    if (gated !== text || (beforeSend && !(await beforeSend()))) return;
+    if (gated !== text || !(await beforeSend())) return;
     response = await api(r, "sendMessage", {
       chat_id: address.chatId,
       message_thread_id: id,
       text,
-      ...(beforeSend ? { link_preview_options: { is_disabled: true } } : {}),
+      ...(!isNote ? { link_preview_options: { is_disabled: true } } : {}),
     });
   });
   await post(text);
@@ -421,9 +468,9 @@ async function postText(
   const m = response.result;
   if (
     !sent ||
-    sent <= r.message ||
+    sent <= r.revision ||
     !isRecord(m) ||
-    ((beforeSend || m.text !== undefined) && m.text !== text)
+    ((!isNote || m.text !== undefined) && m.text !== text)
   )
     return uncertain;
   return { ok: true, sent } as const;
@@ -442,14 +489,14 @@ function sendTarget(book: Book, r: Receiver, id: number) {
       row?.projectEvent ?? 0,
       row?.archiveEvent ?? 0,
       row?.closeEvent ?? 0,
-    ) > r.message
+    ) > r.revision
   )
     return;
   return describe(book, r.bot, id);
 }
 
 async function sendText(r: Mutation, input: TopicInput) {
-  const { address, message: request } = r;
+  const { address, revision: request } = r;
   const id = input.id!;
   // The source is already claimed. Reserve this exact destination before IO.
   const reserved = await edit(address, (book) => {
@@ -493,47 +540,123 @@ async function sendText(r: Mutation, input: TopicInput) {
       attempt.status = "rejected";
       return rejected;
     }
-    if (!bind(book, result.sent, id)) return uncertain;
+    if (
+      book.messages[result.sent] !== undefined ||
+      !bind(book, result.sent, id)
+    )
+      return uncertain;
+    (book.posts ??= {})[result.sent] = {
+      author: "bot",
+      kind: "text",
+      at: Math.floor(Date.now() / 1000),
+    };
     attempt.status = "confirmed";
-    return { ok: true, status: "sent", topic: describe(book, r.bot, id) };
+    return {
+      ok: true,
+      status: "sent",
+      message: result.sent,
+      topic: describe(book, r.bot, id),
+    };
   });
 }
 
-// A direct message can select only one mutation (including the whole batch).
-// Claim it before any side effect. Keep only digests, not message bodies. Even
-// an interrupted batch must never run previously unattempted items on replay.
+// Claim an operation slot before IO, preserving the exact digest for replay.
+// A lost receipt, interrupted call or partial batch freezes further steps.
 function claim(book: Book, r: Receiver, input: TopicInput) {
   const writes = (book.writes ??= {});
-  const digest = createHash("sha256")
-    .update(JSON.stringify([r.thread, input]))
-    .digest("hex");
-  const prior = writes[r.message];
-  if (prior !== undefined) return prior === digest ? "replay" : "conflict";
-  // Allow out-of-order deliveries in different threads. Never accept a
-  // pruned request as a new one, even across a process restart.
+  const id = r.revision;
   const ids = Object.keys(writes).map(Number);
-  if (ids.length >= 128) {
+  if (!writes[id] && ids.length >= 128) {
     const oldest = Math.min(...ids);
-    if (r.message <= oldest) return "conflict";
+    if (id <= oldest) return;
     delete writes[oldest];
   }
-  writes[r.message] = digest;
-  return "new";
+  const steps = (writes[id] ??= []);
+  if (typeof steps === "string") return;
+  // Omitted messages always means the original on Reply. An explicit
+  // reference there must be a complete receipt from this owner request.
+  const confirmedPosts = steps.flatMap((step) => {
+    if (!step.done || !step.outputs) return [];
+    const [action, target] = step.slot.split(":");
+    if (!["send", "file", "copy", "forward"].includes(action)) return [];
+    return step.outputs.filter((n) => book.messages[n] === Number(target));
+  });
+  if (r.reply && input.messages?.some((n) => !confirmedPosts.includes(n)))
+    return;
+  const transfer = input.action === "copy" || input.action === "forward";
+  const usesPosts = transfer || ["pin", "unpin", "edit"].includes(input.action);
+  const selection = usesPosts
+    ? select(book, { ...r, confirmedPosts }, input)?.ids
+    : undefined;
+  if (usesPosts && !selection) return;
+  const normalized = {
+    ...input,
+    ...(input.messages
+      ? { messages: [...input.messages].sort((a, b) => a - b) }
+      : {}),
+  };
+  const digest = createHash("sha256")
+    .update(JSON.stringify([r.thread, normalized]))
+    .digest("hex");
+  const slot = [
+    input.action,
+    input.id,
+    ...(selection ?? input.messages ?? []).slice().sort((a, b) => a - b),
+  ].join(":");
+  const prior = steps.find((s) => s.slot === slot);
+  if (prior && prior.digest !== digest) return;
+  if (!prior) {
+    if (
+      // Changing the verb, the album anchor or the list must not deliver
+      // the same source message to the same destination a second time.
+      transfer &&
+      selection &&
+      steps.some((s) => {
+        const [action, destination, ...priorIds] = s.slot.split(":");
+        return (
+          (action === "copy" || action === "forward") &&
+          Number(destination) === input.id &&
+          priorIds.some((n) => selection.includes(Number(n)))
+        );
+      })
+    )
+      return;
+    if (
+      steps.some((s) => !s.done || s.slot.startsWith("delete:")) ||
+      (steps.length && input.action === "delete")
+    )
+      return;
+    steps.push({ slot, digest });
+  }
+  return {
+    replay: !!prior,
+    digest,
+    confirmedPosts,
+    selection,
+  };
 }
 
-async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
+export async function mutate(
+  r: Mutation,
+  input: TopicInput,
+  deleteTarget?: string,
+) {
   const { address, bot } = r;
   switch (input.action) {
+    case "profile":
+      return edit(address, (b) =>
+        r.live() ? setProfile(b, r, input, r.replay) : denied,
+      );
+    case "copy":
+    case "forward":
+    case "file":
+    case "edit":
+    case "pin":
+    case "unpin":
+      return operate(r, input);
     case "delete": {
-      const auth = ctx.session?.auth;
-      const target = auth?.current?.attributes?.iva_delete_target;
-      if (
-        r.replay ||
-        typeof target !== "string" ||
-        target !== auth?.initiator?.attributes?.iva_delete_target
-      )
-        return denied;
-      return previewDeletion(r, input.id!, target, r.live);
+      if (r.replay || !deleteTarget) return denied;
+      return previewDeletion(r, input.id!, deleteTarget, r.live);
     }
     case "send":
       return sendText(r, input);
@@ -544,7 +667,7 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
         if (!r.live()) return denied;
         const id = input.id!;
         if (!book.topics.includes(id) || book.removed?.[id]) return conflict;
-        if (r.replay && book.labels?.[id]?.projectEvent !== r.message)
+        if (r.replay && book.labels?.[id]?.projectEvent !== r.revision)
           return conflict;
         const row = label(book, id);
         const project = safeLabel(input.project)!;
@@ -552,12 +675,19 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
           (row.projectEvent ??
             row.renameAttempt?.request ??
             row.createdBy ??
-            0) > r.message ||
-          (row.projectEvent === r.message && row.project !== project)
+            0) > r.revision ||
+          (row.projectEvent === r.revision && row.project !== project)
+        )
+          return conflict;
+        // Linked sources cannot be silently reassigned to a new project.
+        if (
+          row.project &&
+          key(row.project) !== key(project) &&
+          (row.profile?.tasks?.length || row.profile?.documents?.length)
         )
           return conflict;
         row.project = project;
-        row.projectEvent = r.message;
+        row.projectEvent = r.revision;
         return { ok: true, topic: describe(book, bot, id) };
       });
     case "archive":
@@ -566,11 +696,11 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
         if (!r.live()) return denied;
         const id = input.id!;
         if (!book.topics.includes(id) || book.removed?.[id]) return conflict;
-        if (r.replay && book.labels?.[id]?.archiveEvent !== r.message)
+        if (r.replay && book.labels?.[id]?.archiveEvent !== r.revision)
           return conflict;
         const row = label(book, id);
-        if ((row.archiveEvent ?? 0) > r.message) return conflict;
-        row.archiveEvent = r.message;
+        if ((row.archiveEvent ?? 0) > r.revision) return conflict;
+        row.archiveEvent = r.revision;
         row.archived = input.action === "archive";
         return { ok: true, topic: describe(book, bot, id) };
       });
@@ -580,7 +710,7 @@ async function mutate(r: Mutation, input: TopicInput, ctx: TopicTurn) {
         {
           name: safeLabel(input.name)!,
           project: safeLabel(input.project ?? input.name)!,
-          request: r.message,
+          request: r.revision,
         },
         input.icon,
       );
@@ -623,13 +753,35 @@ export async function topicsExecute(
     input.action !== "delete",
   );
   if (!r) return denied;
+  const attrs = ctx.session?.auth?.current?.attributes;
+  const deleteTarget = attrs?.iva_delete_target;
   if (
     input.action === "delete" &&
-    !ctx.session?.auth?.current?.attributes?.iva_delete_target
+    (typeof deleteTarget !== "string" ||
+      deleteTarget !==
+        ctx.session?.auth?.initiator?.attributes?.iva_delete_target)
+  )
+    return denied;
+  if (
+    input.action === "file" &&
+    (typeof attrs?.iva_topic_paths !== "string" ||
+      !attrs.iva_topic_paths.split(":").includes(digestValue(input.path!)))
+  )
+    return denied;
+  if (
+    ["copy", "forward", "edit", "pin", "unpin"].includes(input.action) &&
+    !input.messages &&
+    !r.reply
   )
     return denied;
   const { address, bot } = r;
   try {
+    if (input.action === "catalogue")
+      return await edit(address, (b) => catalogue(b, bot, input));
+    if (input.action === "materials")
+      return await materials(await edit(address, (b) => b), r, input.id!);
+    if (input.action === "messages")
+      return await edit(address, (b) => messages(b, input.id!, input.page));
     if (input.action === "link")
       return await edit(address, (book) => {
         const ids = book.topics.filter((id) =>
@@ -654,13 +806,36 @@ export async function topicsExecute(
       const live = () => !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx);
       if (!live()) return denied;
       const state = await edit(address, (book) => claim(book, r, input));
-      if (state === "conflict") return conflict;
+      if (!state) return conflict;
       if (!live()) return denied;
-      return await mutate(
-        { ...r, replay: state === "replay", live },
+      const result = await mutate(
+        { ...r, ...state, live },
         input,
-        ctx,
+        typeof deleteTarget === "string" ? deleteTarget : undefined,
       );
+      if (!state.replay && result.ok)
+        await edit(address, (b) => {
+          const steps = b.writes?.[r.revision];
+          if (!Array.isArray(steps)) return;
+          const step = steps.find((s) => s.digest === state.digest);
+          if (!step) return;
+          step.done = true;
+          if (
+            ["send", "file"].includes(input.action) &&
+            "message" in result &&
+            positive(result.message)
+          )
+            step.outputs = [result.message];
+          if (
+            (input.action === "copy" || input.action === "forward") &&
+            "sent" in result &&
+            Array.isArray(result.sent) &&
+            result.sent.length === state.selection?.length &&
+            result.sent.every(positive)
+          )
+            step.outputs = result.sent;
+        });
+      return result;
     });
   } catch {
     return uncertain;
