@@ -2513,7 +2513,11 @@ async function runAcpTurn(params: {
           { retryable: false, toolExecuted: true, cause: error },
         );
       }
-      if (timedOut && assistantText.trim().length > 0) {
+      // session/prompt was already dispatched. An external broker request can
+      // still be in flight, even before a tool event, text or a local counter
+      // is visible. Cancellation is not proof of non-execution. Surface the
+      // timeout without replaying the prompt or inventing a tool execution.
+      if (timedOut) {
         throw new AntigravityAcpError(error.message, { retryable: false });
       }
       throw error;

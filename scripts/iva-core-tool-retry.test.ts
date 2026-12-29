@@ -269,6 +269,14 @@ test("P2: a retryable error before any tool execution still retries the model ca
 });
 
 test("P1 (agy ACP broker): a prompt timeout after /iva/v1/broker/tools/call does not retry or re-execute the tool", async (t) => {
+  await brokerTimeout(t, false);
+});
+
+test("P1 (agy ACP broker): a timeout before the first broker request is visible must not replay session/prompt", async (t) => {
+  await brokerTimeout(t, true);
+});
+
+async function brokerTimeout(t: test.TestContext, delayed: boolean) {
   instantRetryBackoff(t);
   resetAcpRuntimeForTests();
   const dir = mkdtempSync(join(tmpdir(), "iva-t2492-acp-broker-"));
@@ -298,6 +306,8 @@ rl.on("line", async (line) => {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     appendFileSync(attemptsFile, "prompt\\n");
+    // A cold client may not have reached the broker when cancellation arrives.
+    if (${delayed}) await new Promise(resolve => setTimeout(resolve, 750));
     await fetch(brokerUrl + "/iva/v1/broker/tools/call", {
       method: "POST",
       headers: {
@@ -334,10 +344,11 @@ rl.on("line", async (line) => {
       .filter(Boolean).length;
     assert.ok(failure instanceof Error, "ACP timeout after tool must fail visibly");
     assert.match(failure.message, /session\/prompt timed out/u);
-    assert.equal(sideEffects, 1, "broker side-effect tool runs exactly once");
+    if (delayed) assert.equal(sideEffects, 0, "cancelled before dispatch");
+    else assert.equal(sideEffects, 1, "broker side-effect tool runs exactly once");
     assert.equal(promptAttempts, 1, "session/prompt must not retry after broker tool execution");
     const payload = buildModelFailurePayload(failure);
-    assert.equal(payload.details.toolExecuted, true);
+    assert.equal(payload.details.toolExecuted, delayed ? undefined : true);
     assert.equal(payload.details.attempts, 1);
   } finally {
     broker.revokeGrant(grant.token);
@@ -345,7 +356,7 @@ rl.on("line", async (line) => {
     await new Promise<void>((resolve) => http.server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}
 
 test("P1 (agy ACP native tool_call): an unexpected agy exit after session/update tool_call does not retry", async (t) => {
   instantRetryBackoff(t);
