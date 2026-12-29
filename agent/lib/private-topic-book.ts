@@ -8,12 +8,15 @@ import {
 } from "./topic-records.ts";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
-import { ownerChat } from "../../packages/notification-chat/index.ts";
-import {
-  validTelegramBotId,
-  type TelegramBotConfig,
-} from "../../packages/telegram-bots/index.ts";
+import { isRecord } from "../../packages/guards/index.ts";
+import { named, positive, type Address, type Bot } from "./topic-scope.ts";
+export {
+  named,
+  positive,
+  scope,
+  type Address,
+  type Bot,
+} from "./topic-scope.ts";
 import {
   hasInboundAttackSignal,
   sanitizeInbound,
@@ -22,8 +25,6 @@ import {
 import { dataDir } from "./data-dir.ts";
 import { acquireLock, releaseLock, saveJsonAtomic } from "./json-store.ts";
 
-export type Bot = Pick<TelegramBotConfig, "isPrimary" | "botId" | "username">;
-export type Address = { botId: string; chatId: string };
 export type Topic = number | null;
 // Existing v1 labels only have name + event. Keep field clocks independent:
 // an icon-only edit must not erase or block the corresponding name event.
@@ -87,9 +88,6 @@ export type Step = {
 // are Telegram events. Local changes sort strictly between observed events.
 export const revision = (v: unknown): v is number =>
   typeof v === "number" && v > 0 && v < 2 ** 52;
-export const positive = (n: unknown): n is number =>
-  isSafeInteger(n) && n > 0 && n < 2 ** 52;
-export const named = (n: unknown): n is number => positive(n) && n !== 1;
 // A successful HTTP exchange alone is not a receipt. The authenticated bot
 // endpoint identifies the sender; Telegram's optional `from` must agree.
 export function privatePostId(
@@ -120,23 +118,6 @@ export function privatePostId(
     return;
   return m.message_id;
 }
-
-export const scope = (
-  bot: Bot | null,
-  chatId: unknown,
-  env: NodeJS.ProcessEnv,
-): Address | undefined => {
-  if (
-    !bot?.isPrimary ||
-    !validTelegramBotId(bot.botId) ||
-    !positive(Number(chatId)) ||
-    String(Number(chatId)) !== String(chatId) ||
-    String(chatId) !== ownerChat(env) ||
-    env.TELEGRAM_PRIVATE_TOPICS === "off"
-  )
-    return;
-  return { botId: bot.botId, chatId: String(chatId) };
-};
 
 function validAttempt(value: unknown) {
   return (

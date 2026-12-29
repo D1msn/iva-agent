@@ -2,7 +2,7 @@
 // /stop в мосте использует текущую пару. Оба пути зовут cancel-роут канала.
 // Принятую отмену подтверждает терминальное событие хода в run-status.
 
-import { named, scope } from "./private-topic-book.ts";
+import { named, scope } from "./topic-scope.ts";
 import { requestTelegramCancel } from "./telegram-cancel-client.ts";
 import { verifyTelegramRequest } from "eve/channels/telegram";
 import { localCancelUrl } from "./telegram-cancel-route.ts";

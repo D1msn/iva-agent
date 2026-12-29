@@ -1768,6 +1768,7 @@ void test("a complete batch can be chained by its returned IDs, a lost receipt s
 });
 
 void test("a routing receipt is not a transferable post or a global layout capability", async () => {
+  const { scope } = await import("./topic-scope.ts");
   const { api, conflict } = await import("./topic-api.ts");
   const { catalogue } = await import("./topic-catalogue.ts");
   const { select } = await import("./topic-messages.ts");
@@ -1788,6 +1789,10 @@ void test("a routing receipt is not a transferable post or a global layout capab
     messages: { 50: 13 },
     removed: { 15: "uncertain" as const },
   };
+  const env = { TELEGRAM_ALLOWED_USER_IDS: "41" };
+  assert.deepEqual(scope(r.bot, 41, env), r.address);
+  assert.equal(scope(r.bot, 42, env), undefined);
+  assert.equal(scope({ ...r.bot, isPrimary: false }, 41, env), undefined);
   assert.equal(catalogue(book, r.bot, { action: "catalogue" }).total, 2);
   const copy = topicInput.parse({ action: "copy", id: 14, messages: [50] });
   assert.equal(select(book, r, copy), undefined);
