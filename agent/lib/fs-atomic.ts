@@ -14,6 +14,7 @@
 // разные цены ожидания. Здесь только механизм.
 import {
   closeSync,
+  constants,
   fchmodSync,
   fstatSync,
   fsyncSync,
@@ -702,14 +703,22 @@ function attemptLock(
   let fd: number | undefined;
   let directoryFd: number | undefined;
   try {
-    const createdDirectory = lstatSync(path, { bigint: true });
-    if (!createdDirectory.isDirectory()) return "retry";
-    directoryFd = openSync(path, "r");
-    const directory = fstatSync(directoryFd, { bigint: true });
-    if (!sameIdentity(createdDirectory, directory)) {
-      closeSync(directoryFd);
-      directoryFd = undefined;
-      return "retry";
+    // Pin the original inode through the second open. A removed directory's
+    // dev/ino (even its birth time) may be reused immediately on ext4.
+    const pin = openSync(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    let directory;
+    try {
+      const createdDirectory = fstatSync(pin, { bigint: true });
+      if (!createdDirectory.isDirectory()) return "retry";
+      directoryFd = openSync(path, "r");
+      directory = fstatSync(directoryFd, { bigint: true });
+      if (!sameIdentity(createdDirectory, directory)) {
+        closeSync(directoryFd);
+        directoryFd = undefined;
+        return "retry";
+      }
+    } finally {
+      closeSyncQuietly(pin);
     }
     fd = openSync(ownerPath, "wx", mode);
     closeSync(fd);
