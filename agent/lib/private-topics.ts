@@ -1,3 +1,4 @@
+import { generalEnabled, WHERE } from "./general-policy.ts";
 import { confirmTopicDeletion } from "./topic-deletion.ts";
 import { recordPost } from "./topic-records.ts";
 import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
@@ -320,6 +321,7 @@ export async function routePrivateTopic(
       msg.message_auto_delete_timer_changed !== undefined)
   )
     return;
+  const intake = generalEnabled(env);
   const wire = msg.message_thread_id;
   const reply = isRecord(msg.reply_to_message) ? msg.reply_to_message : null;
   const explicit =
@@ -336,7 +338,7 @@ export async function routePrivateTopic(
   const id = msg.message_id;
   const service = !cb && privateTopicService(msg, bot, env);
   try {
-    return await edit(addr, (book) => {
+    const resolve = (book: Book) => {
       // Service messages normally fail the content check. Record only the
       // owner's authenticated metadata before that check, never use a name
       // as authority and never promote service text to a model instruction.
@@ -395,7 +397,10 @@ export async function routePrivateTopic(
         reply?.is_topic_message === true ||
         msg.is_topic_message === true ||
         wire !== undefined;
-      const ask = () => choice(addr, bot, book, cb);
+      const ask = () =>
+        intake && !cb
+          ? { chatId: addr.chatId, text: WHERE }
+          : choice(addr, bot, book, cb);
       if (wire !== undefined && !positive(wire)) return ask();
       let target: Topic | undefined;
       if (cb && hasForeignOrigin(msg)) return ask();
@@ -408,7 +413,7 @@ export async function routePrivateTopic(
         return;
       else if (update.callback_query === undefined && freshGeneralPost(msg))
         target = null;
-      if (target === undefined) return active ? ask() : undefined;
+      if (target === undefined) return active || intake ? ask() : undefined;
       if (target !== null && book.removed?.[target])
         return { chatId: addr.chatId, text: "", silent: true } as const;
       // A repeated update may confirm its own address, never overwrite it.
@@ -444,11 +449,20 @@ export async function routePrivateTopic(
       if (target === null) Reflect.deleteProperty(msg, "message_thread_id");
       else msg.message_thread_id = target;
       return;
-    });
+    };
+    return await edit(
+      addr,
+      resolve,
+      intake && !explicit && !service && !cb && !telegramCommand(msg)?.control,
+    );
   } catch {
     console.warn("[telegram] private topic index unavailable");
     if (service) throw new Error("topic metadata not durable");
     if (explicit && !cb) return;
+    if (intake && !cb) {
+      if (telegramCommand(msg)?.control) return;
+      return { chatId: addr.chatId, text: WHERE };
+    }
     if (general && !reply && !cb) {
       Reflect.deleteProperty(msg, "message_thread_id");
       return;

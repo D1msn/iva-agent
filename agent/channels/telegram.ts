@@ -1,4 +1,4 @@
-import { canPublishProject } from "../lib/general-route.ts";
+import { claimProjectReply } from "../lib/general-route.ts";
 import { named, scope } from "../lib/private-topic-book.ts";
 import { privatePostId, rememberPrivatePost } from "../lib/private-topics.ts";
 import { isRecord } from "../../packages/guards/index.ts";
@@ -1156,7 +1156,7 @@ export function createTelegramChannel(
             const attrs = ctx.session.auth?.current?.attributes;
             if (
               attrs?.iva_execution_thread !== undefined &&
-              !(await canPublishProject(
+              !(await claimProjectReply(
                 bot,
                 tg.chatId,
                 tg.messageThreadId,

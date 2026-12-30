@@ -118,6 +118,7 @@ export function deliveredAlone(update: TelegramCollectUpdate): boolean {
   // them with a human message in the same topic, even within the quiet window.
   if (
     update.iva_execution_thread !== undefined ||
+    update.iva_general_answer !== undefined ||
     update.message?.from?.id === undefined ||
     update.update_id < 0 ||
     update.update_id >= 2 ** 52

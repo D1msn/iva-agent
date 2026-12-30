@@ -289,9 +289,11 @@ export async function processTelegramUpdate(
   // Both polling loops enter here. A disk failure must retain the update,
   // not fall through to a model or the ordinary control retry/release policy.
   let consumed = false;
-  let generalEligible = false;
   // Reserved for a local, durable decision. Never accept this from getUpdates.
-  if (Object.hasOwn(update, "iva_execution_thread")) {
+  if (
+    Object.hasOwn(update, "iva_execution_thread") ||
+    Object.hasOwn(update, "iva_general_answer")
+  ) {
     await saveOffsetImpl(update.update_id + 1);
     return { offset: update.update_id + 1, ingressBlocked: false };
   }
@@ -346,10 +348,6 @@ export async function processTelegramUpdate(
         control.hasPendingPrivateInput(update.message)
       )
     ) {
-      generalEligible =
-        update.message?.chat?.type === "private" &&
-        (update.message.message_thread_id === undefined ||
-          update.message.message_thread_id === 1);
       const pick = await routePrivateTopic(update, topicBot);
       if (pick) {
         consumed = true;
@@ -384,7 +382,7 @@ export async function processTelegramUpdate(
     return { offset, ingressBlocked: true };
   }
   let decision: GeneralDecision | undefined;
-  if (!controlResult && generalEligible && topicBot && update.message) {
+  if (!controlResult && topicBot?.isPrimary && update.message) {
     const msg = update.message;
     try {
       decision = await planGeneral(
@@ -392,9 +390,11 @@ export async function processTelegramUpdate(
         topicBot,
         classifyImpl,
         askTopicImpl,
-        () =>
+        (thread) =>
           control.hasPendingPrivateInput(msg) ||
-          queue.hasPrivateResetIntent(`${msg.chat?.id}:`),
+          queue.hasPrivateResetIntent(`${msg.chat?.id}:`) ||
+          (!!thread &&
+            queue.hasPrivateResetIntent(`${msg.chat?.id}:${thread}`)),
       );
     } catch {
       logImpl(
@@ -410,24 +410,15 @@ export async function processTelegramUpdate(
     return { offset: nextOffset, ingressBlocked: false };
   }
   const admitted = await admitImpl(
-    decision?.thread
-      ? { ...update, iva_execution_thread: decision.thread }
-      : update,
+    !decision
+      ? update
+      : "answer" in decision
+        ? { ...update, iva_general_answer: decision.answer }
+        : { ...update, iva_execution_thread: decision.thread },
   );
-  // write-failed транзиентен: диск может ожить, повтор обязателен и вход ждёт.
   if (admitted === "write-failed") {
+    if (decision && "writeFailed" in decision) await decision.writeFailed();
     return { offset, ingressBlocked: true };
-  }
-  if (decision) {
-    try {
-      await decision.admitted();
-    } catch {
-      logImpl(
-        "General routing admission not durable; retaining update",
-        update.update_id,
-      );
-      return { offset, ingressBlocked: true };
-    }
   }
   // unownable структурен и постоянен: повтор не сделает апдейт опознаваемым, а
   // задержанный offset крутит один и тот же батч вечно. Подтверждаем и идём дальше;

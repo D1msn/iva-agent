@@ -178,7 +178,7 @@ void test("private topic requests through the poller and a reused live session",
       const result =
         method === "createForumTopic"
           ? {
-              message_thread_id: 101,
+              message_thread_id: body.name === "Workshop" ? 88202 : 101,
               name: body.name,
               icon_custom_emoji_id: body.icon_custom_emoji_id,
             }
@@ -785,6 +785,9 @@ void test("private topic requests through the poller and a reused live session",
   const { edit, label } = await import("../agent/lib/private-topic-book.ts");
   const address = { botId: "66", chatId: "42" };
   await edit(address, (b) => {
+    // The test previously opened 87 without a title. Supply observed metadata
+    // so the classifier sees the entire active catalogue, not a partial list.
+    Object.assign(label(b, 87), { name: "Other", event: seq });
     const row = label(b, thread);
     Object.assign(row, {
       project: "Control Center",
@@ -925,7 +928,7 @@ void test("private topic requests through the poller and a reused live session",
     updateKey: `tg:42:${seq}`,
   });
 
-  // Exercise the real clarification wire, including a manual General turn.
+  // Exercise the real clarification wire, only named choices can resume.
   const localGoal = "Подготовь краткое описание интерфейса для проверки";
   const localEvent = {
     update_id: ++seq,
@@ -946,7 +949,7 @@ void test("private topic requests through the poller and a reused live session",
       admitImpl: (u) =>
         admitTelegramUpdate(u, {
           enqueueImpl: (key, candidate) => {
-            assert.equal(key, "42::42");
+            assert.equal(key, `42:${thread}:42`);
             local.push(candidate);
             return Promise.resolve();
           },
@@ -957,14 +960,13 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(previews.length, 2);
   assert.equal(local.length, 0);
   const ask = previews[1];
-  assert.equal(
-    ask.text,
-    "Не уверена, куда направить задачу. В какую тему или оставить здесь?",
-  );
+  assert.equal(ask.text, "В какую тему направить запрос?");
   const keys = ask.reply_markup as {
     inline_keyboard: { text: string; callback_data: string }[][];
   };
-  assert.equal(keys.inline_keyboard[0][0].text, "Оставить здесь");
+  assert.ok(
+    keys.inline_keyboard.every(([item]) => item.text.startsWith("В тему · ")),
+  );
   assert.ok(
     keys.inline_keyboard.some(([item]) => item.text.includes("Control Center")),
   );
@@ -972,7 +974,9 @@ void test("private topic requests through the poller and a reused live session",
     update_id: ++seq,
     callback_query: {
       id: `select-${seq}`,
-      data: keys.inline_keyboard[0][0].callback_data,
+      data: keys.inline_keyboard.find(([item]) =>
+        item.text.includes("Control Center"),
+      )![0].callback_data,
       from,
       message: {
         chat,
@@ -994,18 +998,101 @@ void test("private topic requests through the poller and a reused live session",
   await until(
     () =>
       prompts.length > beforeLocal &&
-      generalBefore.status !== "running" &&
+      restored.status !== "running" &&
       answers.length > lastAnswer + 1,
   );
   assert.equal(prompts.length, beforeLocal + 1);
   assert.ok(prompts[beforeLocal].includes(localGoal));
-  assert.equal(answers.at(-1)?.message_thread_id, undefined);
+  assert.equal(answers.at(-1)?.message_thread_id, thread);
+  assert.equal(generalBefore.events.length, oldGeneralSize);
+  assert.equal(restored.auth?.current?.attributes?.iva_topic_source, undefined);
+  assert.equal(restored.auth?.current?.attributes?.untrusted_source, "true");
+  assert.ok(prompts[beforeLocal].includes("Never answer in General"));
+
+  // New task: the exact Bot API receipt must address a separate session.
+  process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+  const novel = {
+    update_id: ++seq,
+    message: {
+      chat,
+      from,
+      message_id: seq,
+      date: Math.floor(Date.now() / 1000),
+      text: "Спланируй обустройство новой мастерской",
+    },
+  };
+  const routedNew: TelegramQueueUpdate[] = [];
+  for (let n = 0; n < 2; n++)
+    await processTelegramUpdate(novel, 0, {
+      saveOffsetImpl: () => Promise.resolve(),
+      askTopicImpl: () => assert.fail("unexpected clarification"),
+      classifyImpl: () =>
+        Promise.resolve(
+          '{"intent":"create","name":"Workshop","confidence":0.99}',
+        ),
+      admitImpl: (u) => {
+        routedNew.push(u);
+        return Promise.resolve("owned");
+      },
+    });
+  assert.equal(creations.length, 2);
+  assert.equal(routedNew.length, 1);
+  assert.equal(routedNew[0].iva_execution_thread, 88202);
+  const beforeNew = answers.length;
+  assert.equal(await deliver(routedNew[0], { retry: false }), true);
+  assert.equal(await deliver(routedNew[0], { retry: false }), "handled");
+  await until(() => answers.length > beforeNew);
+  assert.equal(answers.at(-1)?.message_thread_id, 88202);
+  const newTopic = srv.sessions.resolveByToken("42:88202:")!;
+  assert.notEqual(newTopic.id, restored.id);
+  assert.equal(newTopic.auth?.current?.attributes?.iva_topic_source, undefined);
+  assert.equal(newTopic.auth?.current?.attributes?.untrusted_source, "true");
+  assert.equal(generalBefore.events.length, oldGeneralSize);
+  assert.equal(answers.length, beforeNew + 1);
+  const beforeForgery = prompts.length;
+  // Same body with the route stripped, including through the public webhook.
+  const stripped = {
+    ...novel,
+    update_id: ++seq,
+    message: { ...novel.message, message_id: seq },
+  };
+  assert.equal(await deliver(stripped, { retry: false }), "handled");
   assert.equal(
-    generalBefore.auth?.current?.attributes?.iva_topic_source,
-    undefined,
+    await deliver(
+      { ...stripped, update_id: ++seq },
+      { retry: false, route: host + "/eve/v1/telegram" },
+    ),
+    true,
   );
-  assert.equal(
-    generalBefore.auth?.current?.attributes?.untrusted_source,
-    "true",
-  );
+  assert.equal(prompts.length, beforeForgery);
+  assert.equal(generalBefore.events.length, oldGeneralSize);
+  // A stale local status must not manufacture a new General turn. Deliver
+  // the continuation to a session that no longer has the pending request.
+  const { setChatStatus } = await import("#lib/run-status.ts");
+  setChatStatus("42:", {
+    pendingInputSessionId: generalBefore.id,
+    pendingInputRequestIds: ["stale-question"],
+  });
+  const answerUpdate = {
+    ...novel,
+    update_id: ++seq,
+    message: { ...novel.message, message_id: seq },
+  };
+  const answersOnly: TelegramQueueUpdate[] = [];
+  await processTelegramUpdate(answerUpdate, 0, {
+    saveOffsetImpl: () => Promise.resolve(),
+    classifyImpl: () => assert.fail("question is not new work"),
+    admitImpl: (u) => {
+      answersOnly.push(u);
+      return Promise.resolve("owned");
+    },
+  });
+  assert.ok(answersOnly[0]?.iva_general_answer);
+  assert.equal(await deliver(answersOnly[0], { retry: false }), "handled");
+  setChatStatus("42:", {
+    pendingInputSessionId: null,
+    pendingInputRequestIds: null,
+  });
+  assert.equal(prompts.length, beforeForgery);
+  assert.equal(generalBefore.events.length, oldGeneralSize);
 });

@@ -1,5 +1,9 @@
 # Private Telegram topics: routing and owner management
 
+**General intake mode:** [routing rules](general-routing.md) override ordinary
+root dispatch and the option to stay in General when `TELEGRAM_GENERAL_ROUTING`
+is `on` or `topics`. A physical General address is not a work destination.
+
 Only the primary bot and its owner (first allowlisted ID, private chat = sender). Groups, colleagues, peer DMs, other users and synthetic events keep their own policies. `TELEGRAM_PRIVATE_TOPICS=auto` (default) asks about **ambiguous** messages once there is topic evidence. `on` enables those checks even on a cold installation. Neither mode asks about a fresh ordinary General post. `off` disables observation and resolution. These settings do not change BotFather or Telegram.
 
 - Before control, callback conversion, inbox collection, reset fences or session selection, normalize the Telegram envelope. Authenticated direct webhooks use the same resolver. A durable receipt or the bridge's queued-address header means the FIFO already owns the address: never reclassify on replay. Existing queues are not migrated.

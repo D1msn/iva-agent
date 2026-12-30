@@ -1,5 +1,16 @@
 // A proposal never supplies an address. Only the authenticated, bounded local
 // book can bind a slot to an execution thread. The owner post stays in General.
+import {
+  botIdFromToken,
+  type TelegramBotConfig,
+} from "../../packages/telegram-bots/index.ts";
+import {
+  generalEnabled,
+  generalInbox,
+  generalQuestion,
+  WHERE,
+} from "./general-policy.ts";
+import { manage } from "./topic-api.ts";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
@@ -8,6 +19,7 @@ import {
   edit,
   privatePostId,
   key,
+  matches,
   named,
   positive,
   safeLabel,
@@ -16,21 +28,19 @@ import {
   type Bot,
   type Address,
 } from "./private-topic-book.ts";
+import { traceGeneralRoute } from "./trace.ts";
 import { active, safeLine } from "./topic-records.ts";
 import { deletionTarget, digestValue, topicSource } from "./topic-request.ts";
 import { chatKeyOf, chatState, getChatStatus } from "./run-status.ts";
-import {
-  TELEGRAM_BUTTON_TAP_FIELD,
-  TELEGRAM_QUEUE_RECEIPT_FIELD,
-} from "./telegram-parts.ts";
+import { TELEGRAM_QUEUE_RECEIPT_FIELD } from "./telegram-parts.ts";
 import type { TopicChoice } from "./private-topics.ts";
 import type { TelegramQueueUpdate } from "../../scripts/lib/telegram-queue.ts";
 
 const MAX_AGE = 300;
-const MAX_PROJECTS = 16;
+const MAX_PROJECTS = 64;
+const MAX_JSON = 16000;
 const MIN_CONFIDENCE = 0.99;
-const CLARIFY =
-  "Не уверена, куда направить задачу. В какую тему или оставить здесь?";
+const CLARIFY = "В какую тему направить запрос?";
 const digest = (value: unknown) => digestValue(JSON.stringify(value));
 type Raw = Record<string, unknown>;
 export type Classifier = (
@@ -54,7 +64,7 @@ export type ProjectExecution = {
 
 // Called after physical topic resolution, never on a reply or on a synthetic
 // envelope. Also used to recheck the *same* body at authenticated acceptance.
-function eventOf(
+export function eventOf(
   update: Raw,
   bot: Bot | null,
   env: NodeJS.ProcessEnv,
@@ -97,10 +107,11 @@ function eventOf(
       date,
       text,
       msg.entities,
+      msg.is_topic_message,
     ]),
   };
 }
-function fresh(event: Event) {
+export function fresh(event: Event) {
   const age = Math.floor(Date.now() / 1000) - event.date;
   return age >= -15 && age <= MAX_AGE;
 }
@@ -127,41 +138,52 @@ function acceptsNewWork(event: Event, thread: number) {
     ["free", "turn", "accepted"].includes(chatState(status))
   );
 }
+// A display name confirmed by a Telegram event is useful even without an
+// explicit project binding. Never fabricate a name from a numeric ID.
 function snapshot(book: Book) {
   const rows = [];
-  const unresolved = new Set(book.pending?.map((p) => key(p.project)));
+  const unresolved = [
+    ...(book.pending ?? []),
+    ...(book.legacy ?? []).map((r) => r.row),
+    ...book.topics
+      .filter(
+        (id) =>
+          book.removed?.[id] === "uncertain" ||
+          book.labels?.[id]?.renameAttempt?.status === "uncertain",
+      )
+      .map((id) => book.labels?.[id]),
+  ];
+  let incomplete = false;
   for (const id of book.topics) {
     const row = book.labels?.[id];
     if (
-      row?.project &&
-      (book.removed?.[id] === "uncertain" ||
-        row.renameAttempt?.status === "uncertain")
-    )
-      unresolved.add(key(row.project));
-  }
-  for (const id of book.topics) {
-    const row = book.labels?.[id];
-    if (
-      !row?.project ||
       !active(book, id) ||
-      row.profile?.status === "paused" ||
-      row.profile?.status === "done"
+      row?.profile?.status === "paused" ||
+      row?.profile?.status === "done"
     )
       continue;
-    const project = safeLabel(row.project);
-    // Never let truncation or filtering turn a tie into a unique match.
-    if (!project || !row.projectEvent || rows.length >= MAX_PROJECTS) return;
-    const description = row.profile?.description ?? "";
-    const uncertain =
-      row.sendAttempt?.status === "uncertain" ||
-      unresolved.has(key(project)) ||
-      book.deletion?.id === id ||
-      book.legacy?.some((r) => r.id === id);
+    const name = safeLabel(row?.name);
+    const project = row?.project ? safeLabel(row.project) : name;
+    if (
+      !row ||
+      !project ||
+      (row.name && !name) ||
+      !(row.project ? row.projectEvent : row.event)
+    ) {
+      incomplete = true;
+      continue;
+    }
+    if (rows.length >= MAX_PROJECTS) return;
     rows.push({
       thread: id,
       project,
-      description,
-      uncertain: !!uncertain,
+      name,
+      description: row.profile?.description ?? "",
+      uncertain:
+        row.sendAttempt?.status === "uncertain" ||
+        unresolved.some((r) => matches(r, project, name ?? project)) ||
+        book.deletion?.id === id ||
+        !!book.legacy?.some((r) => r.id === id),
       revision: [
         row.projectEvent,
         row.profileEvent,
@@ -171,14 +193,36 @@ function snapshot(book: Book) {
       ],
     });
   }
-  if (!rows.length) return;
-  const profiles = rows.map(({ project, description }, i) => ({
+  const profiles = rows.map(({ project, name, description }, i) => ({
     slot: i + 1,
     project,
+    name,
     description,
   }));
-  if (JSON.stringify(profiles).length > 5000) return;
-  return { rows, profiles, stamp: digest(rows) };
+  const size = JSON.stringify(profiles).length;
+  if (size > MAX_JSON) return;
+  const candidates = rows;
+  const canCreate =
+    !incomplete &&
+    !unresolved.length &&
+    !book.deletion &&
+    rows.length < MAX_PROJECTS &&
+    size + 256 <= MAX_JSON &&
+    !candidates.some(
+      (r) =>
+        r.uncertain ||
+        candidates.some(
+          (other) =>
+            other !== r && matches(other, r.project, r.name ?? r.project),
+        ),
+    );
+  return {
+    rows,
+    profiles,
+    incomplete,
+    canCreate,
+    stamp: digest([rows, incomplete, canCreate]),
+  };
 }
 type Snapshot = NonNullable<ReturnType<typeof snapshot>>;
 function unique(s: Snapshot, thread: number) {
@@ -186,7 +230,9 @@ function unique(s: Snapshot, thread: number) {
   if (
     !row ||
     row.uncertain ||
-    s.rows.filter((r) => key(r.project) === key(row.project)).length !== 1
+    s.rows.some(
+      (r) => r !== row && matches(r, row.project, row.name ?? row.project),
+    )
   )
     return;
   return {
@@ -196,22 +242,33 @@ function unique(s: Snapshot, thread: number) {
     binding: digest(row),
   };
 }
+const confidence = z.number().min(MIN_CONFIDENCE).max(1);
 const proposal = z.discriminatedUnion("intent", [
-  z.strictObject({ intent: z.literal("general") }),
   z.strictObject({ intent: z.literal("clarify") }),
   z.strictObject({
     intent: z.literal("work"),
-    confidence: z.number().min(0).max(1),
-    slots: z
-      .array(z.number().int().min(1).max(MAX_PROJECTS))
-      .min(1)
-      .max(MAX_PROJECTS),
+    confidence,
+    slots: z.tuple([z.number().int().min(1).max(MAX_PROJECTS)]),
+  }),
+  z.strictObject({
+    intent: z.literal("create"),
+    confidence,
+    name: z.string().min(1).max(64),
   }),
 ]);
-async function propose(event: Event, s: Snapshot, classify: Classifier) {
+async function propose(
+  event: Event,
+  s: Snapshot,
+  classify: Classifier,
+  creationAllowed: boolean,
+) {
   const signal = AbortSignal.timeout(6000);
   try {
-    const input = JSON.stringify({ profiles: s.profiles, message: event.text });
+    const input = JSON.stringify({
+      profiles: s.profiles,
+      message: event.text,
+      creationAllowed,
+    });
     const raw = await Promise.race([
       classify(input, signal),
       new Promise<never>((_, reject) =>
@@ -220,8 +277,8 @@ async function propose(event: Event, s: Snapshot, classify: Classifier) {
         }),
       ),
     ]);
-    // Reject duplicate keys (all three shapes are flat) and numbers that
-    // could round across a boundary during JSON.parse. Plain decimals only.
+    // Flat schemas: count delimiters to reject duplicate keys. Decimal numbers
+    // only; no rounding across the confidence or integer boundary.
     if (
       typeof raw !== "string" ||
       raw.length > 256 ||
@@ -229,34 +286,33 @@ async function propose(event: Event, s: Snapshot, classify: Classifier) {
     )
       return;
     const result = proposal.parse(JSON.parse(raw));
-    if (raw.split(":").length !== Object.keys(result).length + 1) return;
-    if (result.intent === "general") return null;
     if (
-      result.intent !== "work" ||
-      result.slots.length !== 1 ||
-      result.confidence < MIN_CONFIDENCE
+      raw.split(":").length !== Object.keys(result).length + 1 ||
+      result.intent === "clarify"
     )
       return;
-    const selected = s.rows[result.slots[0] - 1];
-    if (selected && unique(s, selected.thread)) return selected.thread;
+    if (result.intent === "work") {
+      const row = s.rows[result.slots[0] - 1];
+      if (row && unique(s, row.thread)) return { thread: row.thread };
+      return;
+    }
+    if (!creationAllowed) return;
+    const name = safeLabel(result.name);
+    if (
+      !name ||
+      name !== result.name ||
+      !/\p{L}/u.test(name) ||
+      !/^[\p{L}\p{M}\p{N} ()+.,—–_-]+$/u.test(name) ||
+      key(name) === "general"
+    )
+      return;
+    // A precise name collision is NOT evidence that the suggested new task
+    // belongs to the existing thread. Ask rather than create or reassign.
+    if (!s.rows.some((r) => matches(r, name))) return { name };
   } catch {
-    /* No model text or provider errors in poller logs. */
+    /* No prompt, response or provider detail in logs. */
   }
   return;
-}
-
-// Duplicate poll deliveries may overlap before the durable decision. Do not
-// hold the address book lock while waiting for an external model.
-const selecting = new Map<string, ReturnType<typeof propose>>();
-function proposalFor(event: Event, s: Snapshot, classify: Classifier) {
-  const id = event.fingerprint + s.stamp;
-  const existing = selecting.get(id);
-  if (existing) return existing;
-  const pending = propose(event, s, classify).finally(() =>
-    selecting.delete(id),
-  );
-  selecting.set(id, pending);
-  return pending;
 }
 
 // A clarification is a short-lived capability, not a second durable inbox.
@@ -290,10 +346,14 @@ async function askDestination(
     choices.set(data, slot);
     return [{ text, callback_data: data }];
   };
-  const keyboard = [button("Оставить здесь", 0)];
+  const keyboard = [];
   for (const [i, row] of s.rows.entries()) {
-    if (unique(s, row.thread))
+    if (unique(s, row.thread) && row.project.length <= 55)
       keyboard.push(button(`В тему · ${row.project}`, i + 1));
+  }
+  if (!keyboard.length) {
+    await ask({ chatId: address.chatId, text: WHERE });
+    return;
   }
   const raw = await ask({ chatId: address.chatId, text: CLARIFY, keyboard });
   const post = privatePostId(raw, address.botId, address.chatId, null);
@@ -340,7 +400,7 @@ export async function resumeGeneral(
     !msg ||
     !cb.from ||
     !msg.chat ||
-    env.TELEGRAM_GENERAL_ROUTING !== "on" ||
+    !generalEnabled(env) ||
     !env.TELEGRAM_WEBHOOK_SECRET_TOKEN ||
     !isSafeInteger(update.update_id) ||
     update.update_id < 0 ||
@@ -386,7 +446,7 @@ export async function resumeGeneral(
   if (
     !q ||
     q.busy ||
-    slot === undefined ||
+    !slot ||
     msg.date < q.event.date ||
     msg.message_id !== q.post ||
     update.update_id <= q.event.update
@@ -412,40 +472,25 @@ export async function resumeGeneral(
         !confirmed(book, event) ||
         !free(event) ||
         pending(original, thread) ||
-        (slot &&
-          (!s ||
-            s.stamp !== q.stamp ||
-            !thread ||
-            !unique(s, thread) ||
-            !acceptsNewWork(event, thread)))
+        !s ||
+        s.stamp !== q.stamp ||
+        !thread ||
+        !unique(s, thread) ||
+        !acceptsNewWork(event, thread)
       )
         return;
       // Permanently block replay of the original before handing off to the
       // normal inbox. Only an explicit write failure can retry the same tap.
       if (q.retry) {
-        if (
-          !saved.admitted ||
-          saved.thread !== thread ||
-          (thread && saved.claimed)
-        )
-          return;
+        if (!saved.admitted || saved.thread !== thread || saved.claimed) return;
       } else {
         if (!saved.claimed || saved.admitted || saved.thread) return;
         saved.admitted = true;
-        if (thread) {
-          saved.thread = thread;
-          saved.stamp = q.stamp;
-          delete saved.claimed;
-        }
+        saved.thread = thread;
+        saved.stamp = q.stamp;
+        delete saved.claimed;
       }
-      // Routed execution already strips authority. A local continuation is
-      // also a button turn: separate from adjacent input and never a grant.
-      return thread
-        ? { ...original, iva_execution_thread: thread }
-        : {
-            ...original,
-            message: { ...original.message, [TELEGRAM_BUTTON_TAP_FIELD]: true },
-          };
+      return { ...original, iva_execution_thread: thread };
     });
     if (!candidate) return;
     const status = await admit(candidate);
@@ -454,111 +499,264 @@ export async function resumeGeneral(
       return "retry";
     }
     if (questions.get(key) === q) questions.delete(key);
+    if (status === "owned") traceGeneralRoute("manual");
     return status === "owned" ? "accepted" : undefined;
   } finally {
     q.busy = false;
   }
 }
 
-// The Bridge may retry a failed inbox write. Never change its destination,
-// repeat an uncertain clarification, or re-run a decision on an offset replay.
+// Claim before classification, creation and admission. Only a *known* failed
+// inbox write can be retried, with the original named destination.
 export type GeneralDecision =
   | { consumed: true }
-  | { consumed: false; thread?: number; admitted: () => Promise<void> };
+  | { consumed: false; thread: number; writeFailed: () => Promise<void> }
+  | { consumed: false; answer: string };
+const consumed = { consumed: true } as const;
 export async function planGeneral(
   update: TelegramQueueUpdate,
-  bot: Bot,
+  bot: TelegramBotConfig,
   classify: Classifier,
   ask: (pick: TopicChoice) => Promise<unknown>,
-  pending: () => boolean,
+  pending: (thread?: number) => boolean,
   env = process.env,
 ): Promise<GeneralDecision | undefined> {
+  const address = generalInbox(update.message, bot, env);
+  if (!address) return;
+  const askWhere = async (
+    reason:
+      | "unavailable"
+      | "protected"
+      | "stale"
+      | "create-unconfirmed" = "unavailable",
+  ) => {
+    traceGeneralRoute(reason);
+    await ask({ chatId: address.chatId, text: WHERE }).catch(() =>
+      console.warn("[telegram] general clarification uncertain"),
+    );
+    return consumed;
+  };
   if (
-    env.TELEGRAM_GENERAL_ROUTING !== "on" ||
-    !env.TELEGRAM_WEBHOOK_SECRET_TOKEN
+    botIdFromToken(bot.token) !== address.botId ||
+    !env.TELEGRAM_WEBHOOK_SECRET_TOKEN ||
+    pending()
   )
-    return;
+    return askWhere();
+  const answer = pendingAnswer(update, bot, env);
+  if (answer) {
+    traceGeneralRoute("question");
+    return { consumed: false, answer: answer.stamp };
+  }
   const event = eventOf(update, bot, env);
-  if (!event) return;
-  const { address, id, fingerprint } = event;
-  const initial = await edit(address, (book) => {
-    // Telegram owns both IDs. A conflicting delivery must never relabel
-    // another owner's post with the same update_id (including a retry).
-    if (
-      Object.entries(book.generalRoutes ?? {}).some(
-        ([message, route]) =>
-          route.update === event.update && Number(message) !== id,
+  if (!event || !fresh(event) || !free(event)) return askWhere("protected");
+  const { id, fingerprint } = event;
+  const live = (thread?: number) =>
+    !!generalInbox(update.message, bot, env) &&
+    !!env.TELEGRAM_WEBHOOK_SECRET_TOKEN &&
+    eventOf(update, bot, env)?.fingerprint === fingerprint &&
+    fresh(event) &&
+    free(event) &&
+    !pending(thread);
+  const current = (book: Book) =>
+    confirmed(book, event) &&
+    book.latestOwner === id &&
+    book.generalRoutes?.[id]?.fingerprint === fingerprint;
+  const admit = (thread: number): GeneralDecision => ({
+    consumed: false,
+    thread,
+    writeFailed: async () => {
+      await edit(
+        address,
+        (book) => {
+          const saved = book.generalRoutes?.[id];
+          if (
+            saved?.fingerprint === fingerprint &&
+            saved.thread === thread &&
+            !saved.claimed
+          )
+            delete saved.admitted;
+        },
+        true,
+      );
+    },
+  });
+  const initial = await edit(
+    address,
+    (book) => {
+      const routes = (book.generalRoutes ??= {});
+      const saved = routes[id];
+      if (saved) {
+        if (
+          saved.fingerprint !== fingerprint ||
+          saved.admitted ||
+          saved.claimed ||
+          !saved.thread ||
+          !confirmed(book, event) ||
+          !live(saved.thread) ||
+          snapshot(book)?.stamp !== saved.stamp ||
+          !acceptsNewWork(event, saved.thread)
+        )
+          return { decision: consumed };
+        saved.admitted = true;
+        return { decision: admit(saved.thread) };
+      }
+      if (
+        Object.values(routes).some((r) => r.update === event.update) ||
+        book.latestOwner !== id
       )
-    )
-      return { conflict: true };
-    const saved = book.generalRoutes?.[id];
-    if (saved) return { saved };
+        return { decision: consumed };
+      if (!confirmed(book, event) || !live()) return;
+      routes[id] = { fingerprint, update: event.update, claimed: true };
+      return { snapshot: snapshot(book) };
+    },
+    true,
+  );
+  if (initial?.decision) {
+    traceGeneralRoute("replay");
+    return initial.decision;
+  }
+  const s = initial?.snapshot;
+  if (!s) return askWhere();
+  const original = structuredClone(update);
+  const allowCreate = () =>
+    env.TELEGRAM_GENERAL_ROUTING === "topics" && s.canCreate;
+  const choice =
+    !s.incomplete && (s.rows.length || allowCreate())
+      ? await propose(event, s, classify, allowCreate())
+      : undefined;
+  const clarify = async () => {
     if (
-      !confirmed(book, event) ||
-      !fresh(event) ||
-      book.latestOwner !== id ||
-      !free(event) ||
-      pending()
+      !live() ||
+      !(await edit(
+        address,
+        (b) => current(b) && snapshot(b)?.stamp === s.stamp,
+        true,
+      ))
+    )
+      return askWhere();
+    traceGeneralRoute("uncertain");
+    await askDestination(original, event, s, ask).catch(() =>
+      console.warn("[telegram] general clarification uncertain"),
+    );
+    return consumed;
+  };
+  if (!choice) return clarify();
+  let thread = choice.thread;
+  if (choice.name) {
+    const name = choice.name;
+    const permitted = () =>
+      live() && allowCreate() && botIdFromToken(bot.token) === address.botId;
+    const { createTopic } = await import("./topics-tool.ts");
+    const result = await manage(address, () =>
+      createTopic(
+        {
+          address,
+          bot,
+          revision: id,
+          replay: false,
+          live: permitted,
+          fetchImpl: (url, init) => {
+            if (!permitted()) throw new Error("inactive route");
+            return fetch(url, init);
+          },
+        },
+        { name, project: name, request: id },
+        undefined,
+        (book) =>
+          current(book) &&
+          snapshot(book)?.stamp === s.stamp &&
+          !book.writes?.[id],
+      ),
+    ).catch(() => undefined);
+    if (
+      !result?.ok ||
+      !("topic" in result) ||
+      result.status !== "created" ||
+      result.topic?.name !== name ||
+      result.topic.project !== name
+    )
+      return askWhere("create-unconfirmed");
+    thread = result.topic.id;
+  }
+  if (!thread) return clarify();
+  const target = thread;
+  const decided = await edit(
+    address,
+    (book) => {
+      if (!current(book) || !live(target) || !acceptsNewWork(event, target))
+        return;
+      const saved = book.generalRoutes![id];
+      const next = snapshot(book);
+      if (!next || !unique(next, target)) return;
+      if (choice.name) {
+        const row = book.labels?.[target];
+        if (
+          !allowCreate() ||
+          row?.createdBy !== id ||
+          row.projectEvent !== id ||
+          row.name !== choice.name ||
+          row.project !== choice.name ||
+          snapshot({ ...book, topics: book.topics.filter((t) => t !== target) })
+            ?.stamp !== s.stamp
+        )
+          return;
+      } else if (next.stamp !== s.stamp) return;
+      saved.thread = target;
+      saved.stamp = next.stamp;
+      saved.admitted = true;
+      delete saved.claimed;
+      return admit(target);
+    },
+    true,
+  );
+  if (decided) {
+    traceGeneralRoute(choice.name ? "created" : "reuse");
+    return decided;
+  }
+  return askWhere("stale");
+}
+
+// A plain owner answer can continue an existing question. A quote, command,
+// forwarded item, attachment or stale button cannot start work through it.
+export function pendingAnswer(
+  update: Raw,
+  bot: Bot | null,
+  env: NodeJS.ProcessEnv,
+) {
+  const m = update.message;
+  if (!isRecord(m) || !isRecord(m.chat)) return;
+  const address = generalInbox(m, bot, env);
+  if (!address) return;
+  const q = generalQuestion(address.chatId);
+  if (!q) return;
+  const message = { ...m };
+  delete message[TELEGRAM_QUEUE_RECEIPT_FIELD];
+  const reply = message.reply_to_message;
+  if (reply !== undefined) {
+    if (
+      !isRecord(reply) ||
+      !isRecord(reply.from) ||
+      !isRecord(reply.chat) ||
+      reply.chat.type !== "private" ||
+      reply.chat.id !== m.chat.id ||
+      reply.from.is_bot !== true ||
+      String(reply.from.id) !== address.botId ||
+      !positive(reply.message_id) ||
+      named(reply.message_thread_id) ||
+      reply.is_topic_message === true ||
+      reply.forward_origin !== undefined
     )
       return;
-    const s = snapshot(book);
-    if (s) return { s };
-    return;
-  });
-  if (!initial) return;
-  if (initial.conflict) return { consumed: true };
-  const original = structuredClone(update);
-  const target = initial.s
-    ? await proposalFor(event, initial.s, classify)
-    : undefined;
-  const decision = await edit(address, (book) => {
-    const routes = (book.generalRoutes ??= {});
-    const old = routes[id];
-    if (old)
-      return old.fingerprint === fingerprint && !old.admitted && !old.claimed
-        ? old
-        : undefined;
-    if (!initial.s || !confirmed(book, event)) return;
-    const waiting = pending();
-    const general = target === null && !waiting;
-    const route =
-      !general &&
-      target != null &&
-      !waiting &&
-      free(event) &&
-      fresh(event) &&
-      book.latestOwner === id &&
-      snapshot(book)?.stamp === initial.s.stamp &&
-      acceptsNewWork(event, target)
-        ? target
-        : undefined;
-    const result = {
-      fingerprint,
-      update: event.update,
-      ...(route ? { thread: route, stamp: initial.s.stamp } : {}),
-      ...(!general && !route ? { claimed: true as const } : {}),
-    };
-    routes[id] = result;
-    return result;
-  });
-  if (!decision) return { consumed: true };
-  if (decision.claimed) {
-    if (initial.s)
-      await askDestination(original, event, initial.s, ask).catch(() =>
-        console.warn("[telegram] general clarification uncertain"),
-      );
-    return { consumed: true };
+    delete message.reply_to_message;
   }
-  return {
-    consumed: false,
-    thread: decision.thread,
-    admitted: async () => {
-      await edit(address, (book) => {
-        const saved = book.generalRoutes?.[id];
-        if (saved?.fingerprint === fingerprint) saved.admitted = true;
-      });
-    },
-  };
+  const event = eventOf({ ...update, message }, bot, env);
+  if (event && fresh(event))
+    return {
+      ...q,
+      reply: !!reply,
+      chatId: address.chatId,
+      stamp: digest([event.fingerprint, reply, q]),
+    };
 }
 
 // One atomic claim *before* entering Eve. An ambiguous crash is not a warrant
@@ -583,6 +781,7 @@ export async function claimGeneral(
     const saved = book.generalRoutes?.[event.id];
     if (
       saved?.fingerprint !== event.fingerprint ||
+      !saved.admitted ||
       saved.claimed ||
       saved.thread !== thread ||
       saved.update !== event.update
@@ -591,7 +790,8 @@ export async function claimGeneral(
     saved.claimed = true;
     const current = snapshot(book);
     if (
-      env.TELEGRAM_GENERAL_ROUTING !== "on" ||
+      !generalEnabled(env) ||
+      !env.TELEGRAM_WEBHOOK_SECRET_TOKEN ||
       !current ||
       current.stamp !== saved.stamp ||
       !fresh(event) ||
@@ -605,7 +805,7 @@ export async function claimGeneral(
 
 // A topic may be archived, closed, deleted or reassigned while the answer is
 // generated. Never send that result to the changed destination or to General.
-export async function canPublishProject(
+export async function claimProjectReply(
   bot: Bot | null,
   chatId: string,
   thread: number | undefined,
@@ -616,18 +816,29 @@ export async function canPublishProject(
   if (
     !addr ||
     !named(thread) ||
+    typeof attrs.message_id !== "string" ||
     attrs.iva_execution_thread !== String(thread) ||
     attrs.chat_id !== addr.chatId ||
     attrs.user_id !== addr.chatId ||
     attrs.message_thread_id !== undefined ||
-    env.TELEGRAM_GENERAL_ROUTING !== "on"
+    !generalEnabled(env)
   )
     return false;
   try {
     return await edit(addr, (book) => {
       const current = snapshot(book);
       const selected = current && unique(current, thread);
-      return !!selected && selected.binding === attrs.iva_execution_binding;
+      const saved = book.generalRoutes?.[String(attrs.message_id)];
+      if (
+        !selected ||
+        selected.binding !== attrs.iva_execution_binding ||
+        !saved?.claimed ||
+        saved.thread !== thread ||
+        saved.publishing
+      )
+        return false;
+      saved.publishing = true;
+      return true;
     });
   } catch {
     return false;

@@ -420,6 +420,30 @@ function emitInScope(build: (scope: TraceScope) => TraceInput): void {
   emit(() => build(scope));
 }
 
+// Anonymous routing outcomes, independent of opt-in content capture. Never
+// include the text, model output, IDs, title, stack or provider diagnostics.
+export function traceGeneralRoute(
+  result:
+    | "protected"
+    | "unavailable"
+    | "question"
+    | "uncertain"
+    | "create-unconfirmed"
+    | "created"
+    | "reuse"
+    | "replay"
+    | "manual"
+    | "stale"
+    | "blocked",
+) {
+  emit(() => ({
+    kind: "bridge",
+    name: "general_route",
+    source: "bridge",
+    data: { result },
+  }));
+}
+
 // --- Корреляция: ключ апдейта ↔ ход ---
 
 // В журнал попадает только то, что имеет текстовый вид: чужой объект в поле id даёт

@@ -74,6 +74,7 @@ export type Book = {
       stamp?: string;
       admitted?: true;
       claimed?: true;
+      publishing?: true;
     }
   >;
   deletion?: {
@@ -202,6 +203,7 @@ function isolateLegacy(book: Book) {
 export async function edit<T>(
   addr: Address,
   use: (book: Book) => T,
+  requireExisting = false,
 ): Promise<T> {
   const dir = join(dataDir(), "private-topics");
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -213,7 +215,7 @@ export async function edit<T>(
     // lookup into a fresh root conversation.
     const source = await readFile(file, "utf8").catch(
       (err: NodeJS.ErrnoException) => {
-        if (err.code === "ENOENT") return null;
+        if (err.code === "ENOENT" && !requireExisting) return null;
         throw err;
       },
     );
@@ -245,7 +247,11 @@ export async function edit<T>(
                   typeof r.stamp === "string" &&
                   /^[a-f0-9]{64}$/u.test(r.stamp)) &&
               (r.admitted === undefined || r.admitted === true) &&
-              (r.claimed === undefined || r.claimed === true),
+              (r.claimed === undefined || r.claimed === true) &&
+              (r.publishing === undefined ||
+                (r.publishing === true &&
+                  r.claimed === true &&
+                  named(r.thread))),
           ))) ||
       (book.deletion !== undefined &&
         (!isRecord(book.deletion) ||

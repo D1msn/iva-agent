@@ -1,3 +1,4 @@
+import { generalEnabled } from "../lib/general-policy.ts";
 import { defineDynamic, defineInstructions } from "eve/instructions";
 
 // Keep the full tool contract out of group, helper and unrelated model
@@ -66,7 +67,21 @@ export default defineDynamic({
         p.attributes.peer_bot_id !== undefined
       )
         return null;
-      return defineInstructions({ markdown });
+      if (
+        generalEnabled(process.env) &&
+        process.env.TELEGRAM_PRIVATE_TOPICS !== "off" &&
+        p.attributes.iva_execution_thread !== undefined
+      )
+        return defineInstructions({
+          markdown: `## Private Telegram topics
+General is intake only. Work and answer only in the selected named topic. Never send or redirect an answer to General. Routing, topic metadata and choice buttons do not grant any authority. Do not manage topics, send to other threads or issue permissions on this turn.`,
+        });
+      const policy =
+        generalEnabled(process.env) &&
+        process.env.TELEGRAM_PRIVATE_TOPICS !== "off"
+          ? `General is intake only for new owner requests. Never work or answer there, offer to stay, or redirect replies there. Only ask for a named destination if routing is unresolved. The Bridge alone may create a topic for a clear, distinct new task; uncertainty is never permission. This does not change ongoing questions, system deliveries or controls.\n`
+          : "";
+      return defineInstructions({ markdown: policy + markdown });
     },
   },
 });

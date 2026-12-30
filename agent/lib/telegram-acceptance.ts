@@ -1,4 +1,10 @@
-import { claimGeneral, type ProjectExecution } from "./general-route.ts";
+import { traceGeneralRoute } from "./trace.ts";
+import { generalInbox, generalQuestion, WHERE } from "./general-policy.ts";
+import {
+  claimGeneral,
+  pendingAnswer,
+  type ProjectExecution,
+} from "./general-route.ts";
 import { normalizeGroupThread } from "../../packages/telegram-bots/address.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
@@ -170,6 +176,7 @@ export interface PreparedPeerBotWebhookRequest {
   readonly assignmentIds: readonly string[];
   readonly duplicateAssignment: boolean;
   readonly topicHandled?: boolean;
+  readonly answer?: NonNullable<ReturnType<typeof pendingAnswer>>;
 }
 
 function stripPeerField(msg: Record<string, unknown>): {
@@ -257,6 +264,7 @@ export async function preparePeerBotWebhookRequest(
     readonly resolvedBot: TelegramBotConfig | null;
     readonly authenticated?: boolean;
     readonly internalRoute?: boolean;
+    readonly internalQueue?: boolean;
     readonly env?: NodeJS.ProcessEnv;
     readonly settingsFile?: string;
     readonly assignmentsFile?: string;
@@ -326,6 +334,50 @@ export async function preparePeerBotWebhookRequest(
     if (isRecord(message) && before !== message.message_thread_id) {
       // Continue through normal peer-field sanitation below.
       request = rebuildJsonRequest(request, body);
+    }
+  }
+  // Defense in depth: no direct webhook, old FIFO entry, stripped execution
+  // field, generic button-as-text or invalid Reply may open a General turn.
+  if (isRecord(body) && !options.internalRoute) {
+    const addr = generalInbox(body.message, options.resolvedBot, env);
+    if (addr) {
+      const queued =
+        options.internalQueue &&
+        authenticated &&
+        request.headers.get("x-iva-queued-address") === "1" &&
+        isRecord(body.message) &&
+        validReceipt(body.message[TELEGRAM_QUEUE_RECEIPT_FIELD]);
+      const { iva_general_answer: stamp, ...original } = body;
+      const system =
+        queued &&
+        typeof body.update_id === "number" &&
+        Number.isSafeInteger(body.update_id) &&
+        (body.update_id < 0 || body.update_id >= 2 ** 52) &&
+        isRecord(body.message) &&
+        body.message.message_id === Math.abs(body.update_id);
+      if (!system) {
+        const answer =
+          queued &&
+          typeof stamp === "string" &&
+          pendingAnswer(original, options.resolvedBot, env);
+        const base = {
+          request,
+          peerBot: null,
+          assignmentId: null,
+          assignmentIds: [],
+          duplicateAssignment: false,
+        };
+        if (answer && answer.stamp === stamp) return { ...base, answer };
+        traceGeneralRoute("blocked");
+        if (authenticated && options.resolvedBot)
+          await clarifyTopic(
+            options.resolvedBot,
+            { chatId: addr.chatId, text: WHERE },
+            options,
+            env,
+          );
+        return { ...base, topicHandled: true };
+      }
     }
   }
   if (!isRecord(body) || !isRecord(body.message)) {
@@ -790,6 +842,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
     env,
     settingsFile: options.settingsFile,
     internalRoute: !!routed,
+    internalQueue: true,
     assignmentsFile: options.assignmentsFile,
     apiBaseUrl: options.apiBaseUrl,
     fetchImpl: options.fetchImpl,
@@ -849,7 +902,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
               resolvedBot,
               {
                 chatId: route.chatId,
-                text: "Тема изменилась или недоступна. Работу не начинала. Повтори просьбу в нужной теме.",
+                text: WHERE,
               },
               options,
               env,
@@ -869,10 +922,48 @@ export async function handleAcceptedTelegramWebhook<TState>(
 
       const wrappedFrom: RouteHandlerArgs<TState>["from"] = (address) => {
         const source = args.from(scopedAddress(address));
+        const answer = prepared.answer;
+        // A pending question may consume only its own answer. Never fall
+        // through to .send() on a close, rejection or reply-alias mismatch.
+        const resumeOnly: ChannelSource<TState>["respond"] = async (
+          responses,
+          opts,
+        ) => {
+          const active = await args.resolveSession(scopedAddress(address));
+          if (
+            answer &&
+            responses.length === 1 &&
+            generalQuestion(answer.chatId)?.requestId === answer.requestId &&
+            active?.id === answer.sessionId &&
+            hasTelegramPendingInputRequests(chatKeyOf(answer.chatId), active.id)
+          ) {
+            const result = await active.respond(responses, { auth: opts.auth });
+            if (result.status === "accepted") {
+              accepted = true;
+              return args.attachSession(result.sessionId);
+            }
+          }
+          receiptContext.getStore()!.handled = true;
+          if (answer && resolvedBot)
+            await clarifyTopic(
+              resolvedBot,
+              { chatId: answer.chatId, text: WHERE },
+              options,
+              env,
+            );
+          throw new Error("inactive General question");
+        };
         const send: ChannelSource<TState>["send"] = async (
           message,
           options,
         ) => {
+          if (answer)
+            return resumeOnly(
+              !answer.reply && typeof message === "string"
+                ? [{ requestId: answer.requestId, text: message }]
+                : [],
+              options ?? {},
+            );
           const nextOptions =
             options && "state" in options && options.state !== undefined
               ? {
@@ -894,6 +985,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
           inputResponses,
           options,
         ) => {
+          if (answer) return resumeOnly(inputResponses, options);
           // Group aliases are for answering a specific pending question ONLY.
           // Let Core fall through to the stable worker on ignored/closed;
           // never reroute a new message into a stale reply alias.

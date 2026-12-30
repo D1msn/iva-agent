@@ -206,7 +206,12 @@ function checkCreate(book: Book, r: Mutation, job: Reservation) {
   if (r.replay) return uncertain;
 }
 
-async function create(r: Mutation, job: Reservation, icon?: string) {
+export async function createTopic(
+  r: Mutation,
+  job: Reservation,
+  icon?: string,
+  current?: (book: Book) => boolean,
+) {
   const { address, bot } = r;
   if (icon) {
     const existing = await edit(address, (book) => checkCreate(book, r, job));
@@ -215,10 +220,14 @@ async function create(r: Mutation, job: Reservation, icon?: string) {
     if (failed) return failed;
   }
   // Recheck after the sticker lookup, then reserve before the single POST.
+  // A new topic may be observed while the POST is in flight, but its ID
+  // must not already belong to another thread at reservation time.
+  let known: Set<number>;
   const existing = await edit(address, (book) => {
-    if (!r.live()) return denied;
+    if (!r.live() || (current && !current(book))) return denied;
     const result = checkCreate(book, r, job);
     if (result) return result;
+    known = new Set(book.topics);
     (book.pending ??= []).push(job);
     return null;
   });
@@ -245,11 +254,20 @@ async function create(r: Mutation, job: Reservation, icon?: string) {
     if (
       !isRecord(result) ||
       !named(result.message_thread_id) ||
-      (result.name !== undefined && result.name !== job.name)
+      ((current || result.name !== undefined) && result.name !== job.name)
     )
       return uncertain;
     const id = result.message_thread_id;
-    if (book.removed?.[id]) return uncertain;
+    if (
+      known.has(id) ||
+      (current &&
+        (id <= job.request ||
+          book.topics.includes(id) ||
+          book.messages[id] !== undefined)) ||
+      book.removed?.[id] ||
+      book.legacy?.some((r) => r.id === id)
+    )
+      return uncertain;
     if (!book.topics.includes(id)) book.topics.push(id);
     const row = label(book, id);
     if (
@@ -705,7 +723,7 @@ export async function mutate(
         return { ok: true, topic: describe(book, bot, id) };
       });
     case "create":
-      return create(
+      return createTopic(
         r,
         {
           name: safeLabel(input.name)!,
