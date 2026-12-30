@@ -13,7 +13,8 @@ const ok = (result: unknown) => Response.json({ ok: true, result });
 const name = "Мастерская";
 const make = { action: "create", name };
 async function scenario(
-  response = () => ok([{ message_id: 140 }]),
+  response: () => Response | Promise<Response> = () =>
+    ok([{ message_id: 140 }]),
   destination = 52,
 ) {
   const botId = String(++seq);
@@ -248,4 +249,26 @@ void test("skip, rejection, wrong receipt and transport uncertainty never admit,
       assert.ok(Array.isArray(steps) && steps.length === 2 && !steps[1].done);
     });
   }
+});
+
+void test("a real receipt with a substituted thread cannot be redirected; late revocation cannot admit", async () => {
+  const tampered = await scenario();
+  const result = tampered.result;
+  assert.ok(result.ok && "topic" in result && result.topic);
+  result.topic.id = 77;
+  assert.equal((await tampered.forward()).ok, false);
+  result.topic.id = 52;
+  assert.equal((await tampered.forward()).ok, false);
+  assert.equal(tampered.calls.length, 1);
+
+  const race = await scenario(async () => {
+    await edit(race.address, (b) => {
+      b.latestOwner = 120;
+    });
+    return ok([{ message_id: 140 }]);
+  });
+  const late = await race.forward();
+  assert.ok(!late.ok && "status" in late && late.status === "uncertain");
+  assert.equal((await race.forward()).ok, false);
+  assert.equal(race.calls.length, 2);
 });
