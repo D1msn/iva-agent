@@ -1,3 +1,4 @@
+import { createdReceipt, takeCreation } from "./general-forward.ts";
 import { catalogue, setProfile, materials } from "./topic-catalogue.ts";
 import { operate, messages, select } from "./topic-messages.ts";
 import { active } from "./topic-records.ts";
@@ -290,12 +291,13 @@ export async function createTopic(
       row.icon = result.icon_custom_emoji_id;
     }
     book.pending!.splice(pending, 1);
-    return {
+    const receipt = {
       ok: true,
       status: "created",
       topic: describe(book, bot, id),
       ...(icon ? { iconConfirmed: row.icon === icon } : {}),
     };
+    return createdReceipt(receipt, address, job, id);
   });
 }
 
@@ -820,41 +822,103 @@ export async function topicsExecute(
         ...page(book, bot, input.query ?? "", !!input.archive, input.page ?? 1),
       }));
     if (input.action === "icons") return await icons(r);
-    return await manage(address, async () => {
-      const live = () => !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx);
-      if (!live()) return denied;
-      const state = await edit(address, (book) => claim(book, r, input));
-      if (!state) return conflict;
-      if (!live()) return denied;
-      const result = await mutate(
-        { ...r, ...state, live },
-        input,
-        typeof deleteTarget === "string" ? deleteTarget : undefined,
-      );
-      if (!state.replay && result.ok)
-        await edit(address, (b) => {
-          const steps = b.writes?.[r.revision];
-          if (!Array.isArray(steps)) return;
-          const step = steps.find((s) => s.digest === state.digest);
-          if (!step) return;
-          step.done = true;
-          if (
-            ["send", "file"].includes(input.action) &&
-            "message" in result &&
-            positive(result.message)
-          )
-            step.outputs = [result.message];
-          if (
-            (input.action === "copy" || input.action === "forward") &&
-            "sent" in result &&
-            Array.isArray(result.sent) &&
-            result.sent.length === state.selection?.length &&
-            result.sent.every(positive)
-          )
-            step.outputs = result.sent;
-        });
-      return result;
+    return await writeTopic(
+      r,
+      input,
+      () => !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx),
+      typeof deleteTarget === "string" ? deleteTarget : undefined,
+    );
+  } catch {
+    return uncertain;
+  }
+}
+
+// One claim, one protected mutation and one durable receipt per operation.
+async function writeTopic(
+  r: Receiver,
+  input: TopicInput,
+  live: () => boolean,
+  deleteTarget?: string,
+) {
+  const { address } = r;
+  return manage(address, async () => {
+    if (!live()) return denied;
+    const state = await edit(address, (book) => claim(book, r, input));
+    if (!state) return conflict;
+    if (!live()) return denied;
+    const result = await mutate({ ...r, ...state, live }, input, deleteTarget);
+    if (!state.replay && result.ok)
+      await edit(address, (b) => {
+        const steps = b.writes?.[r.revision];
+        if (!Array.isArray(steps)) return;
+        const step = steps.find((s) => s.digest === state.digest);
+        if (!step) return;
+        step.done = true;
+        if (
+          ["send", "file"].includes(input.action) &&
+          "message" in result &&
+          positive(result.message)
+        )
+          step.outputs = [result.message];
+        if (
+          (input.action === "copy" || input.action === "forward") &&
+          "sent" in result &&
+          Array.isArray(result.sent) &&
+          result.sent.length === state.selection?.length &&
+          result.sent.every(positive)
+        )
+          step.outputs = result.sent;
+      });
+    return result;
+  });
+}
+
+// No agent-facing action or flag. Only the authenticated creation path may
+// continue an explicit request to forward this same General post. Never call
+// under an existing management lock; writeTopic acquires it for the claim.
+export async function forwardCreatedOriginal(
+  result: unknown,
+  original: Record<string, unknown>,
+  ctx: TopicTurn,
+  deps: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch } = {},
+) {
+  const env = deps.env ?? process.env;
+  const r = receiver(ctx, env, deps.fetchImpl ?? fetch);
+  if (
+    !r ||
+    r.thread ||
+    env.TELEGRAM_GENERAL_ROUTING !== "on" ||
+    !env.TELEGRAM_WEBHOOK_SECRET_TOKEN ||
+    !isRecord(result) ||
+    result.ok !== true ||
+    result.status !== "created" ||
+    !isRecord(result.topic)
+  )
+    return denied;
+  try {
+    const { eventOf, fresh } = await import("./general-route.ts");
+    const event = eventOf(original, r.bot, env);
+    if (
+      !event ||
+      event.id !== r.revision ||
+      event.address.chatId !== r.address.chatId
+    )
+      return denied;
+    const proof = takeCreation(
+      result,
+      r.address,
+      event,
+      (b) => b.latestOwner === event.id,
+    );
+    if (!proof || result.topic.id !== proof.thread) return denied;
+    const live = () =>
+      fresh(event) && !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx);
+    const input = topicInput.parse({
+      action: "forward",
+      id: proof.thread,
+      messages: [proof.message],
     });
+    return await writeTopic({ ...r, originalForward: proof }, input, live);
   } catch {
     return uncertain;
   }

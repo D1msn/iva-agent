@@ -13,6 +13,8 @@ export type Receiver = {
   revision: number;
   panel?: boolean;
   confirmedPosts?: number[];
+  // Private to a verified new General route. Never a TopicInput field.
+  originalForward?: import("./general-forward.ts").OriginalForward;
   selection?: number[];
   thread?: number;
   reply?: number;

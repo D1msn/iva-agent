@@ -20,12 +20,15 @@ import {
   uncertain,
   type Receiver,
 } from "./topic-api.ts";
+import { matchesOriginal } from "./general-forward.ts";
 import type { TopicInput } from "./topic-request.ts";
 
 type Mutation = Receiver & { live: () => boolean; replay: boolean };
 export function select(book: Book, r: Receiver, input: TopicInput) {
   const id = input.id!;
   if (!active(book, id)) return;
+  const proof = r.originalForward;
+  if (proof && !matchesOriginal(book, proof, input)) return;
   const row = book.labels?.[id];
   if (
     Math.max(
@@ -42,8 +45,7 @@ export function select(book: Book, r: Receiver, input: TopicInput) {
   const source = book.messages[ids[0]];
   if (
     source === undefined ||
-    source === null ||
-    !active(book, source) ||
+    (source === null ? !proof : !active(book, source)) ||
     (r.reply && !input.messages && source !== (r.thread ?? null))
   )
     return;
@@ -62,7 +64,9 @@ export function select(book: Book, r: Receiver, input: TopicInput) {
   if (
     ids.some(
       (n) =>
-        (n >= r.revision && !r.confirmedPosts?.includes(n)) ||
+        (n >= r.revision &&
+          n !== proof?.message &&
+          !r.confirmedPosts?.includes(n)) ||
         book.messages[n] !== source ||
         !book.posts?.[n] ||
         n === book.deletion?.post,
@@ -206,7 +210,11 @@ export async function operate(r: Mutation, input: TopicInput) {
     );
     if (sent.some((n, i) => n <= (sent[i - 1] ?? r.revision))) return uncertain;
     return edit(address, (b) => {
-      if (!active(b, id) || sent.some((n) => b.messages[n] !== undefined))
+      if (
+        !active(b, id) ||
+        (r.originalForward && !matchesOriginal(b, r.originalForward, input)) ||
+        sent.some((n) => b.messages[n] !== undefined)
+      )
         return uncertain;
       for (const n of sent) {
         bind(b, n, id);
