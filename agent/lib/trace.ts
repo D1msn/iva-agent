@@ -429,6 +429,7 @@ export function traceGeneralRoute(
     | "question"
     | "uncertain"
     | "create-unconfirmed"
+    | "forward-unconfirmed"
     | "created"
     | "reuse"
     | "replay"

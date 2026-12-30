@@ -10,16 +10,17 @@ import type { TopicInput } from "./topic-request.ts";
 
 // A create response is evidence only in the trusted process that received it.
 // A copy of the JSON, an "existing" result or a model-selected ID is not a
-// capability. Keep no body, token or turn context, and never reconstruct it.
-type Issued = Reservation & Address & { thread: number };
+// capability. Bind it to the same ephemeral issuer; never reconstruct it.
+type Issued = Reservation & Address & { thread: number; issuer: object };
 const issued = new WeakMap<object, Issued>();
 export function createdReceipt<T extends object>(
   result: T,
   address: Address,
   job: Reservation,
   thread: number,
+  issuer: object,
 ) {
-  issued.set(result, { ...address, ...job, thread });
+  issued.set(result, { ...address, ...job, thread, issuer });
   return result;
 }
 
@@ -33,6 +34,7 @@ export type OriginalForward = {
 // authorize this specific route; this module never manufactures a principal.
 export function takeCreation(
   result: unknown,
+  issuer: object,
   address: Address,
   original: { id: number; date: number; fingerprint: string; update: number },
   current: (book: Book) => boolean,
@@ -42,6 +44,7 @@ export function takeCreation(
   issued.delete(result);
   if (
     !receipt ||
+    receipt.issuer !== issuer ||
     receipt.botId !== address.botId ||
     receipt.chatId !== address.chatId ||
     receipt.request !== original.id ||
@@ -63,7 +66,9 @@ export function takeCreation(
         !!route &&
         route.fingerprint === fingerprint &&
         route.update === update &&
-        (!route.thread || route.thread === thread) &&
+        route.claimed === true &&
+        !route.admitted &&
+        route.thread === undefined &&
         book.messages[id] === null &&
         post?.kind === "text" &&
         post.author === "owner" &&

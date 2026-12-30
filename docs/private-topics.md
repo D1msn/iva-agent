@@ -3,6 +3,8 @@
 **General intake mode:** [routing rules](general-routing.md) override ordinary
 root dispatch and the option to stay in General when `TELEGRAM_GENERAL_ROUTING`
 is `on` or `topics`. A physical General address is not a work destination.
+In `topics` only, a [single guarded forward](general-forward.md) must succeed
+before starting work in a newly created topic. Ordinary tools cannot do it.
 
 Only the primary bot and its owner (first allowlisted ID, private chat = sender). Groups, colleagues, peer DMs, other users and synthetic events keep their own policies. `TELEGRAM_PRIVATE_TOPICS=auto` (default) asks about **ambiguous** messages once there is topic evidence. `on` enables those checks even on a cold installation. Neither mode asks about a fresh ordinary General post. `off` disables observation and resolution. These settings do not change BotFather or Telegram.
 

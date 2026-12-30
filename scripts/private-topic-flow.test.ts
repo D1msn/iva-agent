@@ -119,6 +119,7 @@ void test("private topic requests through the poller and a reused live session",
   const real = globalThis.fetch;
   const methods: string[] = [];
   const creations: Raw[] = [];
+  const forwards: Raw[] = [];
   const edits: Raw[] = [];
   const keyboards: unknown[] = [];
   const transfers: Raw[] = [];
@@ -157,6 +158,11 @@ void test("private topic requests through the poller and a reused live session",
             { custom_emoji_id: "392", emoji: "🌲" },
           ],
         });
+      if (method === "forwardMessages") {
+        forwards.push(body);
+        post = 88203;
+        return Response.json({ ok: true, result: [{ message_id: post }] });
+      }
       if (method === "copyMessages") {
         copies.push(body);
         return Response.json({ ok: true, result: [{ message_id: ++post }] });
@@ -1022,6 +1028,8 @@ void test("private topic requests through the poller and a reused live session",
     },
   };
   const routedNew: TelegramQueueUpdate[] = [];
+  const startNew = methods.length;
+  assert.equal(forwards.length, 0);
   for (let n = 0; n < 2; n++)
     await processTelegramUpdate(novel, 0, {
       saveOffsetImpl: () => Promise.resolve(),
@@ -1031,18 +1039,47 @@ void test("private topic requests through the poller and a reused live session",
           '{"intent":"create","name":"Workshop","confidence":0.99}',
         ),
       admitImpl: (u) => {
+        methods.push("admit");
         routedNew.push(u);
         return Promise.resolve("owned");
       },
     });
   assert.equal(creations.length, 2);
   assert.equal(routedNew.length, 1);
+  assert.deepEqual(methods.slice(startNew), [
+    "createForumTopic",
+    "forwardMessages",
+    "admit",
+  ]);
+  assert.deepEqual(forwards, [
+    {
+      chat_id: "42",
+      from_chat_id: "42",
+      message_thread_id: 88202,
+      message_ids: [novel.message.message_id],
+    },
+  ]);
   assert.equal(routedNew[0].iva_execution_thread, 88202);
   const beforeNew = answers.length;
   assert.equal(await deliver(routedNew[0], { retry: false }), true);
   assert.equal(await deliver(routedNew[0], { retry: false }), "handled");
   await until(() => answers.length > beforeNew);
   assert.equal(answers.at(-1)?.message_thread_id, 88202);
+  assert.deepEqual(
+    methods
+      .slice(startNew)
+      .filter((m) =>
+        [
+          "sendMessage",
+          "copyMessages",
+          "forwardMessages",
+          "deleteMessage",
+          "admit",
+          "createForumTopic",
+        ].includes(m),
+      ),
+    ["createForumTopic", "forwardMessages", "admit", "sendMessage"],
+  );
   const newTopic = srv.sessions.resolveByToken("42:88202:")!;
   assert.notEqual(newTopic.id, restored.id);
   assert.equal(newTopic.auth?.current?.attributes?.iva_topic_source, undefined);

@@ -116,6 +116,7 @@ const seed = () =>
   });
 Object.assign(process.env, {
   TELEGRAM_ALLOWED_USER_IDS: "42,43",
+  TELEGRAM_BOT_TOKEN: bot.token,
   TELEGRAM_GENERAL_ROUTING: "on",
   TELEGRAM_WEBHOOK_SECRET_TOKEN: "fixture",
 });
@@ -480,6 +481,14 @@ void test("new work requires separate opt-in, a full catalogue and matching Bot 
   const before = sent.length;
   const requests: unknown[] = [];
   t.mock.method(globalThis, "fetch", (url: unknown, init: RequestInit) => {
+    if (url === "https://api.telegram.org/bot60:fixture/forwardMessages") {
+      assert.equal(init.redirect, "error");
+      assert.ok(typeof init.body === "string");
+      requests.push(JSON.parse(init.body));
+      return Promise.resolve(
+        Response.json({ ok: true, result: [{ message_id: 88103 }] }),
+      );
+    }
     assert.equal(
       url,
       "https://api.telegram.org/bot60:fixture/createForumTopic",
@@ -522,7 +531,15 @@ void test("new work requires separate opt-in, a full catalogue and matching Bot 
   await route(event, create(), true);
   await Promise.all([route(event), route(event)]);
   await route(event);
-  assert.deepEqual(requests, [{ chat_id: "42", name: "Мастерская" }]);
+  assert.deepEqual(requests, [
+    { chat_id: "42", name: "Мастерская" },
+    {
+      chat_id: "42",
+      from_chat_id: "42",
+      message_thread_id: 88102,
+      message_ids: [event.message!.message_id],
+    },
+  ]);
   assert.equal(sent.length, before + 1);
   assert.deepEqual(sent.at(-1), { ...event, iva_execution_thread: 88102 });
   const accepted = await claimGeneral(
@@ -537,7 +554,7 @@ void test("new work requires separate opt-in, a full catalogue and matching Bot 
   assert.equal(await edit(address, (b) => b.pending?.length), 0);
   const again = incoming();
   await route(again, create());
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
   assert.equal(sent.length, before + 1);
 });
 
@@ -628,6 +645,11 @@ void test("no work or retry after malformed, missing, stale or rejected create r
     () => {
       throw new Error("transport");
     },
+    () =>
+      Response.json({
+        ok: true,
+        result: { name: "Мастерская", message_thread_id: 90221, chat_id: 43 },
+      }),
   ];
   t.mock.method(globalThis, "fetch", () => Promise.resolve(replies[posts++]()));
   for (let i = 0; i < replies.length; i++) {
@@ -799,4 +821,97 @@ void test("fences an in-flight change to owner, policy or catalogue, including a
   await route(newTask, create());
   assert.equal(posts, 1);
   assert.equal(sent.length, count);
+});
+
+void test("integrated create then forward: lost, skipped, malformed, conflicting or superseded receipts block work and every replay", async (t) => {
+  process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+  const before = sent.length;
+  const ok = (result: unknown) => Response.json({ ok: true, result });
+  const outcomes = [
+    () => ok([]),
+    () => ok([{ message_id: 1 }]),
+    () => ok([{ message_id: 90004 }]),
+    () => ok([{ message_id: 99999, extra: true }]),
+    () => ok([{ message_id: 100001 }, { message_id: 100002 }]),
+    () => Response.json({ ok: false, error_code: 403 }, { status: 403 }),
+    () => {
+      throw new Error("transport");
+    },
+    async () => {
+      await edit(address, (b) => {
+        b.latestOwner = seq + 101;
+      });
+      return ok([{ message_id: 100003 }]);
+    },
+  ];
+  let step = 0;
+  const operations: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    const method = url.split("/").at(-1)!;
+    operations.push(method);
+    if (method === "createForumTopic")
+      return ok({ name: "Мастерская", message_thread_id: 90000 + 2 * step });
+    if (method === "forwardMessages") return outcomes[step]();
+    throw new Error("unexpected API");
+  });
+  for (; step < outcomes.length; step++) {
+    await seed();
+    const event = incoming();
+    const n = asks.length;
+    await Promise.all([route(event, create()), route(event, create())]);
+    await route(event, create());
+    assert.deepEqual(operations.splice(0), [
+      "createForumTopic",
+      "forwardMessages",
+    ]);
+    assert.equal(sent.length, before);
+    assert.equal(asks.length, n + 1);
+    assert.match(asks.at(-1)!, /^Пересылка не подтверждена/u);
+    await edit(address, (b) => {
+      const id = event.message!.message_id!;
+      assert.equal(b.messages[id], null);
+      assert.equal(b.generalRoutes?.[id]?.admitted, undefined);
+      assert.equal(b.generalRoutes?.[id]?.thread, undefined);
+    });
+  }
+});
+void test("no reservation from a quote, callback, foreign source or mismatched primary; changed catalogue blocks forward", async (t) => {
+  process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+  await seed();
+  const before = sent.length;
+  const operations: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    operations.push(url.split("/").at(-1)!);
+    await edit(address, (b) => {
+      label(b, 82).projectEvent = 15;
+    });
+    return Response.json({
+      ok: true,
+      result: { name: "Мастерская", message_thread_id: 90211 },
+    });
+  });
+  for (const fields of [
+    { quote: { text: "task" } },
+    { forward_origin: { type: "channel" } },
+    { reply_to_message: { message_id: 23, text: "quoted" } },
+    { via_bot: { id: 99 } },
+    { entities: [{ type: "blockquote", offset: 0, length: 8 }] },
+  ])
+    await route(incoming(fields), create());
+  await route(
+    {
+      ...incoming(),
+      callback_query: { ...tap(0).callback_query, data: "iva_gr:invalid" },
+    },
+    create(),
+  );
+  process.env.TELEGRAM_BOT_TOKEN = "61:other";
+  await route(incoming(), create());
+  process.env.TELEGRAM_BOT_TOKEN = bot.token;
+  assert.equal(operations.length, 0);
+  const event = incoming();
+  await route(event, create());
+  await route(event, create());
+  assert.deepEqual(operations, ["createForumTopic"]);
+  assert.equal(sent.length, before);
 });

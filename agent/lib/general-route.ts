@@ -2,6 +2,7 @@
 // book can bind a slot to an execution thread. The owner post stays in General.
 import {
   botIdFromToken,
+  resolveTelegramBot,
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
 import {
@@ -531,9 +532,13 @@ export async function planGeneral(
       | "create-unconfirmed" = "unavailable",
   ) => {
     traceGeneralRoute(reason);
-    await ask({ chatId: address.chatId, text: WHERE }).catch(() =>
-      console.warn("[telegram] general clarification uncertain"),
-    );
+    await ask({
+      chatId: address.chatId,
+      text:
+        reason === "create-unconfirmed"
+          ? "Создание темы не подтверждено. Работу не начинала. Проверь список тем перед повторной просьбой."
+          : WHERE,
+    }).catch(() => console.warn("[telegram] general clarification uncertain"));
     return consumed;
   };
   if (
@@ -558,6 +563,10 @@ export async function planGeneral(
     free(event) &&
     !pending(thread);
   const current = (book: Book) =>
+    book.generalRoutes?.[id]?.update === event.update &&
+    book.generalRoutes[id].claimed === true &&
+    !book.generalRoutes[id].admitted &&
+    book.generalRoutes[id].thread === undefined &&
     confirmed(book, event) &&
     book.latestOwner === id &&
     book.generalRoutes?.[id]?.fingerprint === fingerprint;
@@ -619,7 +628,9 @@ export async function planGeneral(
   if (!s) return askWhere();
   const original = structuredClone(update);
   const allowCreate = () =>
-    env.TELEGRAM_GENERAL_ROUTING === "topics" && s.canCreate;
+    env.TELEGRAM_GENERAL_ROUTING === "topics" &&
+    s.canCreate &&
+    resolveTelegramBot(null, env)?.token === bot.token;
   const choice =
     !s.incomplete && (s.rows.length || allowCreate())
       ? await propose(event, s, classify, allowCreate())
@@ -641,25 +652,51 @@ export async function planGeneral(
     return consumed;
   };
   if (!choice) return clarify();
+  // Fence the same catalogue before forwarding and again before admission.
+  const createdCurrent = (book: Book, target: number) => {
+    const row = book.labels?.[target];
+    const next = snapshot(book);
+    return (
+      !!choice.name &&
+      current(book) &&
+      allowCreate() &&
+      live(target) &&
+      acceptsNewWork(event, target) &&
+      !!next &&
+      !!unique(next, target) &&
+      row?.createdBy === id &&
+      row.projectEvent === id &&
+      row.name === choice.name &&
+      row.project === choice.name &&
+      snapshot({ ...book, topics: book.topics.filter((t) => t !== target) })
+        ?.stamp === s.stamp
+    );
+  };
   let thread = choice.thread;
+  let forwarded: number | undefined;
   if (choice.name) {
     const name = choice.name;
     const permitted = () =>
-      live() && allowCreate() && botIdFromToken(bot.token) === address.botId;
-    const { createTopic } = await import("./topics-tool.ts");
+      live(thread) &&
+      allowCreate() &&
+      botIdFromToken(bot.token) === address.botId &&
+      (!thread || acceptsNewWork(event, thread));
+    const { createTopic, forwardCreatedOriginal } =
+      await import("./topics-tool.ts");
+    const receiver = {
+      address,
+      bot,
+      revision: id,
+      replay: false,
+      live: permitted,
+      fetchImpl: (url: RequestInfo | URL, init?: RequestInit) => {
+        if (!permitted()) throw new Error("inactive route");
+        return fetch(url, init);
+      },
+    };
     const result = await manage(address, () =>
       createTopic(
-        {
-          address,
-          bot,
-          revision: id,
-          replay: false,
-          live: permitted,
-          fetchImpl: (url, init) => {
-            if (!permitted()) throw new Error("inactive route");
-            return fetch(url, init);
-          },
-        },
+        receiver,
         { name, project: name, request: id },
         undefined,
         (book) =>
@@ -677,6 +714,31 @@ export async function planGeneral(
     )
       return askWhere("create-unconfirmed");
     thread = result.topic.id;
+    const transfer: unknown = await forwardCreatedOriginal(
+      result,
+      original,
+      receiver,
+      createdCurrent,
+      env,
+    );
+    if (
+      !isRecord(transfer) ||
+      transfer.ok !== true ||
+      transfer.status !== "sent" ||
+      !isRecord(transfer.topic) ||
+      transfer.topic.id !== thread ||
+      !Array.isArray(transfer.sent) ||
+      transfer.sent.length !== 1 ||
+      !positive(transfer.sent[0])
+    ) {
+      traceGeneralRoute("forward-unconfirmed");
+      await ask({
+        chatId: address.chatId,
+        text: "Пересылка не подтверждена. Оригинал остался в General, работу не начинала.",
+      }).catch(() => console.warn("[telegram] general status uncertain"));
+      return consumed;
+    }
+    forwarded = transfer.sent[0];
   }
   if (!thread) return clarify();
   const target = thread;
@@ -689,15 +751,17 @@ export async function planGeneral(
       const next = snapshot(book);
       if (!next || !unique(next, target)) return;
       if (choice.name) {
-        const row = book.labels?.[target];
+        const steps = book.writes?.[id];
         if (
-          !allowCreate() ||
-          row?.createdBy !== id ||
-          row.projectEvent !== id ||
-          row.name !== choice.name ||
-          row.project !== choice.name ||
-          snapshot({ ...book, topics: book.topics.filter((t) => t !== target) })
-            ?.stamp !== s.stamp
+          !createdCurrent(book, target) ||
+          !forwarded ||
+          book.messages[forwarded] !== target ||
+          book.posts?.[forwarded]?.author !== "transfer" ||
+          !Array.isArray(steps) ||
+          steps.length !== 1 ||
+          !steps[0].done ||
+          steps[0].slot !== `forward:${target}:${id}` ||
+          steps[0].outputs?.[0] !== forwarded
         )
           return;
       } else if (next.stamp !== s.stamp) return;

@@ -255,6 +255,12 @@ export async function createTopic(
     if (
       !isRecord(result) ||
       !named(result.message_thread_id) ||
+      // ForumTopic has no chat address; reject conflicting envelopes rather
+      // than accepting a Message or an unrelated response as proof.
+      (current &&
+        (result.chat !== undefined ||
+          result.chat_id !== undefined ||
+          result.message_id !== undefined)) ||
       ((current || result.name !== undefined) && result.name !== job.name)
     )
       return uncertain;
@@ -297,7 +303,9 @@ export async function createTopic(
       topic: describe(book, bot, id),
       ...(icon ? { iconConfirmed: row.icon === icon } : {}),
     };
-    return createdReceipt(receipt, address, job, id);
+    // Only the guarded Bridge path can continue. Ordinary owner tools and
+    // the panel never mint this capability, even for an identical request.
+    return current ? createdReceipt(receipt, address, job, id, r) : receipt;
   });
 }
 
@@ -873,52 +881,68 @@ async function writeTopic(
   });
 }
 
-// No agent-facing action or flag. Only the authenticated creation path may
-// continue an explicit request to forward this same General post. Never call
-// under an existing management lock; writeTopic acquires it for the claim.
+// Before there is an Eve turn: use the actual Bridge receiver of the direct
+// owner event. Never synthesize a TopicTurn or infer permission from a tap.
+// This must run AFTER manage(createTopic) releases its lock.
 export async function forwardCreatedOriginal(
   result: unknown,
   original: Record<string, unknown>,
-  ctx: TopicTurn,
-  deps: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch } = {},
+  r: Mutation,
+  current: (book: Book, thread: number) => boolean,
+  env = process.env,
 ) {
-  const env = deps.env ?? process.env;
-  const r = receiver(ctx, env, deps.fetchImpl ?? fetch);
-  if (
-    !r ||
-    r.thread ||
-    env.TELEGRAM_GENERAL_ROUTING !== "on" ||
-    !env.TELEGRAM_WEBHOOK_SECRET_TOKEN ||
-    !isRecord(result) ||
-    result.ok !== true ||
-    result.status !== "created" ||
-    !isRecord(result.topic)
-  )
-    return denied;
   try {
     const { eventOf, fresh } = await import("./general-route.ts");
     const event = eventOf(original, r.bot, env);
     if (
       !event ||
+      r.thread ||
+      r.reply ||
+      r.panel ||
+      r.replay ||
       event.id !== r.revision ||
-      event.address.chatId !== r.address.chatId
+      event.address.botId !== r.address.botId ||
+      event.address.chatId !== r.address.chatId ||
+      !isRecord(result) ||
+      result.ok !== true ||
+      result.status !== "created" ||
+      !isRecord(result.topic) ||
+      !named(result.topic.id)
     )
       return denied;
+    const thread = result.topic.id;
     const proof = takeCreation(
       result,
+      r,
       r.address,
       event,
-      (b) => b.latestOwner === event.id,
+      (b) => b.latestOwner === event.id && current(b, thread),
     );
-    if (!proof || result.topic.id !== proof.thread) return denied;
+    if (!proof || thread !== proof.thread) return denied;
     const live = () =>
-      fresh(event) && !ctx.abortSignal?.aborted && !!ownerChatOriginOf(ctx);
+      env.TELEGRAM_GENERAL_ROUTING === "topics" &&
+      !!env.TELEGRAM_WEBHOOK_SECRET_TOKEN &&
+      resolveTelegramBot(null, env)?.token === r.bot.token &&
+      eventOf(original, r.bot, env)?.fingerprint === event.fingerprint &&
+      fresh(event) &&
+      r.live();
     const input = topicInput.parse({
       action: "forward",
       id: proof.thread,
       messages: [proof.message],
     });
-    return await writeTopic({ ...r, originalForward: proof }, input, live);
+    return await writeTopic(
+      {
+        ...r,
+        originalForward: proof,
+        fetchImpl: (url, init) => {
+          if (!live()) throw new Error("inactive route");
+          return r.fetchImpl(url, init);
+        },
+      },
+      input,
+      live,
+    );
   } catch {
     return uncertain;
   }

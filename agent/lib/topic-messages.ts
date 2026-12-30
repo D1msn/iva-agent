@@ -212,7 +212,9 @@ export async function operate(r: Mutation, input: TopicInput) {
     return edit(address, (b) => {
       if (
         !active(b, id) ||
-        (r.originalForward && !matchesOriginal(b, r.originalForward, input)) ||
+        (r.originalForward &&
+          (!matchesOriginal(b, r.originalForward, input) ||
+            sent.some((n) => b.topics.includes(n)))) ||
         sent.some((n) => b.messages[n] !== undefined)
       )
         return uncertain;

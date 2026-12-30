@@ -5,7 +5,11 @@ import { edit, type Book } from "./private-topic-book.ts";
 import { routePrivateTopic } from "./private-topics.ts";
 import { eventOf } from "./general-route.ts";
 import { topicSource } from "./topic-request.ts";
-import { forwardCreatedOriginal, topicsExecute } from "./topics-tool.ts";
+import {
+  createTopic,
+  forwardCreatedOriginal,
+  topicsExecute,
+} from "./topics-tool.ts";
 
 process.env.ASSISTANT_DATA_DIR = tempDir("iva-general-forward-");
 let seq = 75230;
@@ -15,7 +19,7 @@ const make = { action: "create", name };
 async function scenario(
   response: () => Response | Promise<Response> = () =>
     ok([{ message_id: 140 }]),
-  destination = 52,
+  destination = 120,
 ) {
   const botId = String(++seq);
   const address = { botId, chatId: "41" };
@@ -23,7 +27,7 @@ async function scenario(
   const env = {
     TELEGRAM_ALLOWED_USER_IDS: "41,42",
     TELEGRAM_BOT_TOKEN: `${botId}:test`,
-    TELEGRAM_GENERAL_ROUTING: "on",
+    TELEGRAM_GENERAL_ROUTING: "topics",
     TELEGRAM_WEBHOOK_SECRET_TOKEN: "fixture",
   };
   const message = {
@@ -34,6 +38,7 @@ async function scenario(
     text: "Создай тему Мастерская и перешли туда это сообщение",
   };
   const original = { update_id: 700, message };
+  await edit(address, () => undefined);
   await routePrivateTopic(original, bot, env);
   const event = eventOf(original, bot, env)!;
   const principal = {
@@ -83,15 +88,42 @@ async function scenario(
   };
   const deps = { env, fetchImpl };
   const run = (input: unknown) => topicsExecute(input, ctx, deps);
-  const result = await run(make);
+  let live = true;
+  const receiver = {
+    address,
+    bot: { ...bot, token: env.TELEGRAM_BOT_TOKEN },
+    revision: 100,
+    fetchImpl,
+    replay: false,
+    live: () => live,
+  };
+  const result = await createTopic(
+    receiver,
+    { name, project: name, request: 100 },
+    undefined,
+    () => true,
+  );
   const forward = (receipt: unknown = result, update: unknown = original) =>
     forwardCreatedOriginal(
       receipt,
       update as Record<string, unknown>,
-      ctx,
-      deps,
+      receiver,
+      () => true,
+      env,
     );
-  return { address, calls, ctx, forward, original, result, run };
+  return {
+    address,
+    calls,
+    receiver,
+    env,
+    forward,
+    original,
+    result,
+    run,
+    revoke: () => {
+      live = false;
+    },
+  };
 }
 
 void test("only the original General request is forwarded, once, before admission", async () => {
@@ -108,7 +140,7 @@ void test("only the original General request is forwarded, once, before admissio
       method: "forwardMessages",
       chat_id: "41",
       from_chat_id: "41",
-      message_thread_id: 52,
+      message_thread_id: 120,
       message_ids: [100],
     },
     "admit",
@@ -116,17 +148,14 @@ void test("only the original General request is forwarded, once, before admissio
   await edit(f.address, (b) => {
     assert.equal(b.messages[100], null);
     assert.equal(b.posts?.[100].author, "owner");
-    assert.equal(b.messages[140], 52);
+    assert.equal(b.messages[140], 120);
     assert.equal(b.posts?.[140].author, "transfer");
     assert.doesNotMatch(JSON.stringify(b), /перешли туда/u);
     const steps = b.writes?.[100];
     assert.ok(Array.isArray(steps));
     assert.deepEqual(
       steps.map((s) => [s.slot, s.done]),
-      [
-        ["create:", true],
-        ["forward:52:100", true],
-      ],
+      [["forward:120:100", true]],
     );
   });
 });
@@ -162,9 +191,7 @@ void test("forged result, existing topic, callback and another owner's turn do n
     ).ok,
     false,
   );
-  Object.assign(f.ctx.session.auth.current.attributes, {
-    untrusted_source: "true",
-  });
+  f.revoke();
   assert.equal((await f.forward()).ok, false);
   assert.equal(f.calls.length, 1);
   assert.equal(other.calls.length, 1);
@@ -174,7 +201,7 @@ void test("direct tools cannot opt into the route, transfer the General post or 
   const f = await scenario();
   for (const action of ["forward", "copy"])
     for (const messages of [[100], [99], [99, 100]]) {
-      const input = { action, id: 52, messages };
+      const input = { action, id: 120, messages };
       for (const attempt of [input, { ...input, originalForward: true }])
         assert.equal((await f.run(attempt)).ok, false);
     }
@@ -190,14 +217,14 @@ void test("changed source, target or reservation, stale owner and prior claims s
       b.posts![100].author = "bot";
     },
     (b) => {
-      b.labels![52].createdBy = 99;
+      b.labels![120].createdBy = 99;
     },
     (b) => {
-      b.labels![52].archived = true;
-      b.labels![52].archiveEvent = 102;
+      b.labels![120].archived = true;
+      b.labels![120].archiveEvent = 102;
     },
     (b) => {
-      b.labels![52].project = "Другая";
+      b.labels![120].project = "Другая";
     },
     (b) => {
       b.latestOwner = 102;
@@ -209,7 +236,9 @@ void test("changed source, target or reservation, stale owner and prior claims s
       b.generalRoutes![100].update = 701;
     },
     (b) => {
-      b.writes![100] = [{ slot: "forward:52:100", digest: "a".repeat(64) }];
+      (b.writes ??= {})[100] = [
+        { slot: "forward:120:100", digest: "a".repeat(64) },
+      ];
     },
   ];
   for (const change of changes) {
@@ -246,7 +275,7 @@ void test("skip, rejection, wrong receipt and transport uncertainty never admit,
     assert.equal(f.calls.length, 2);
     await edit(f.address, (b) => {
       const steps = b.writes?.[100];
-      assert.ok(Array.isArray(steps) && steps.length === 2 && !steps[1].done);
+      assert.ok(Array.isArray(steps) && steps.length === 1 && !steps[0].done);
     });
   }
 });
@@ -257,7 +286,7 @@ void test("a real receipt with a substituted thread cannot be redirected; late r
   assert.ok(result.ok && "topic" in result && result.topic);
   result.topic.id = 77;
   assert.equal((await tampered.forward()).ok, false);
-  result.topic.id = 52;
+  result.topic.id = 120;
   assert.equal((await tampered.forward()).ok, false);
   assert.equal(tampered.calls.length, 1);
 
@@ -271,4 +300,32 @@ void test("a real receipt with a substituted thread cannot be redirected; late r
   assert.ok(!late.ok && "status" in late && late.status === "uncertain");
   assert.equal((await race.forward()).ok, false);
   assert.equal(race.calls.length, 2);
+});
+
+void test("only the same live Bridge issuer in topics mode may spend a receipt", async () => {
+  const f = await scenario();
+  assert.equal(
+    (
+      await forwardCreatedOriginal(
+        f.result,
+        f.original,
+        { ...f.receiver },
+        () => true,
+        f.env,
+      )
+    ).ok,
+    false,
+  );
+  assert.equal((await f.forward()).ok, false);
+  assert.equal(f.calls.length, 1);
+  for (const changed of [
+    { TELEGRAM_GENERAL_ROUTING: "on" },
+    { TELEGRAM_BOT_TOKEN: "999:other" },
+    { TELEGRAM_WEBHOOK_SECRET_TOKEN: "" },
+  ]) {
+    const g = await scenario();
+    Object.assign(g.env, changed);
+    assert.equal((await g.forward()).ok, false);
+    assert.equal(g.calls.length, 1);
+  }
 });
