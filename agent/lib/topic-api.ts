@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { callTelegramApi } from "eve/channels/telegram";
 import { isRecord } from "../../packages/guards/index.ts";
 import type { TelegramBotConfig } from "../../packages/telegram-bots/index.ts";
-import type { Address } from "./private-topic-book.ts";
+import type { Address, Book } from "./private-topic-book.ts";
 import { dataDir } from "./data-dir.ts";
 import { acquireLock, releaseLock } from "./json-store.ts";
 
@@ -15,6 +15,7 @@ export type Receiver = {
   confirmedPosts?: number[];
   // Private to a verified new General route. Never a TopicInput field.
   originalForward?: import("./general-forward.ts").OriginalForward;
+  summaryCurrent?: (book: Book, r: Receiver) => boolean;
   selection?: number[];
   thread?: number;
   reply?: number;

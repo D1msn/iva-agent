@@ -30,17 +30,39 @@ import {
   type Address,
 } from "./private-topic-book.ts";
 import { traceGeneralRoute } from "./trace.ts";
-import { active, safeLine } from "./topic-records.ts";
-import { deletionTarget, digestValue, topicSource } from "./topic-request.ts";
+import { active } from "./topic-records.ts";
+import { digestValue } from "./topic-request.ts";
 import { chatKeyOf, chatState, getChatStatus } from "./run-status.ts";
 import { TELEGRAM_QUEUE_RECEIPT_FIELD } from "./telegram-parts.ts";
 import type { TopicChoice } from "./private-topics.ts";
-import type { TelegramQueueUpdate } from "../../scripts/lib/telegram-queue.ts";
+import { createTopic, forwardCreatedOriginal } from "./topics-tool.ts";
+import { eventOf, fresh, MAX_AGE, type Event } from "./general-event.ts";
+export { eventOf, fresh };
 
-const MAX_AGE = 300;
+// Structural, read-only view of the wire fields we actually inspect. The
+// Bridge owns its queue format, not a dependency of the authored tree.
+type Peer = { id?: number | string; is_bot?: boolean };
+type Post = Raw & {
+  chat?: { id: number };
+  from?: Peer;
+  date?: number;
+  text?: string;
+  message_id?: number;
+  message_thread_id?: number;
+};
+type TelegramQueueUpdate = Raw & {
+  update_id: number;
+  message?: Post;
+  callback_query?: Raw & {
+    id: string;
+    data?: string;
+    from?: Peer;
+    message?: Post;
+  };
+};
+
 const MAX_PROJECTS = 64;
 const MAX_JSON = 16000;
-const MIN_CONFIDENCE = 0.99;
 const CLARIFY = "В какую тему направить запрос?";
 const digest = (value: unknown) => digestValue(JSON.stringify(value));
 type Raw = Record<string, unknown>;
@@ -48,14 +70,6 @@ export type Classifier = (
   input: string,
   signal: AbortSignal,
 ) => Promise<string>;
-type Event = {
-  address: Address;
-  id: number;
-  update: number;
-  date: number;
-  text: string;
-  fingerprint: string;
-};
 export type ProjectExecution = {
   thread: number;
   project: string;
@@ -63,59 +77,6 @@ export type ProjectExecution = {
   binding: string;
 };
 
-// Called after physical topic resolution, never on a reply or on a synthetic
-// envelope. Also used to recheck the *same* body at authenticated acceptance.
-export function eventOf(
-  update: Raw,
-  bot: Bot | null,
-  env: NodeJS.ProcessEnv,
-): Event | undefined {
-  const msg = update.message;
-  if (!isRecord(msg) || !isRecord(msg.chat) || !isRecord(msg.from)) return;
-  const address = scope(bot, msg.chat.id, env);
-  if (
-    !address ||
-    !isSafeInteger(update.update_id) ||
-    update.update_id < 0 ||
-    update.update_id >= 2 ** 52 ||
-    !Object.keys(update).every((k) => k === "message" || k === "update_id") ||
-    !positive(msg.message_id) ||
-    !positive(msg.date) ||
-    msg.message_thread_id !== undefined ||
-    msg.reply_to_message !== undefined ||
-    msg.has_protected_content !== undefined ||
-    !topicSource(msg, address.botId) ||
-    typeof msg.text !== "string" ||
-    msg.text.trimStart().startsWith("/") ||
-    (Array.isArray(msg.entities) &&
-      msg.entities.some((e) => !isRecord(e) || e.type === "bot_command")) ||
-    deletionTarget(msg.text) ||
-    !safeLine(msg.text)
-  )
-    return;
-  const { message_id: id, date, text } = msg;
-  return {
-    address,
-    id,
-    update: update.update_id,
-    date,
-    text,
-    fingerprint: digest([
-      address.botId,
-      address.chatId,
-      update.update_id,
-      id,
-      date,
-      text,
-      msg.entities,
-      msg.is_topic_message,
-    ]),
-  };
-}
-export function fresh(event: Event) {
-  const age = Math.floor(Date.now() / 1000) - event.date;
-  return age >= -15 && age <= MAX_AGE;
-}
 function confirmed(book: Book, event: Event) {
   const post = book.posts?.[event.id];
   return (
@@ -243,17 +204,14 @@ function unique(s: Snapshot, thread: number) {
     binding: digest(row),
   };
 }
-const confidence = z.number().min(MIN_CONFIDENCE).max(1);
 const proposal = z.discriminatedUnion("intent", [
   z.strictObject({ intent: z.literal("clarify") }),
   z.strictObject({
     intent: z.literal("work"),
-    confidence,
     slots: z.tuple([z.number().int().min(1).max(MAX_PROJECTS)]),
   }),
   z.strictObject({
     intent: z.literal("create"),
-    confidence,
     name: z.string().min(1).max(64),
   }),
 ]);
@@ -278,14 +236,8 @@ async function propose(
         }),
       ),
     ]);
-    // Flat schemas: count delimiters to reject duplicate keys. Decimal numbers
-    // only; no rounding across the confidence or integer boundary.
-    if (
-      typeof raw !== "string" ||
-      raw.length > 256 ||
-      /\d[eE]|\.\d{16}/u.test(raw)
-    )
-      return;
+    // Flat schemas: reject duplicate keys and non-literal slot numbers.
+    if (typeof raw !== "string" || raw.length > 512) return;
     const result = proposal.parse(JSON.parse(raw));
     if (
       raw.split(":").length !== Object.keys(result).length + 1 ||
@@ -293,6 +245,7 @@ async function propose(
     )
       return;
     if (result.intent === "work") {
+      if (!/\[\s*[1-9]\d?\s*\]/u.test(raw)) return;
       const row = s.rows[result.slots[0] - 1];
       if (row && unique(s, row.thread)) return { thread: row.thread };
       return;
@@ -681,8 +634,6 @@ export async function planGeneral(
       allowCreate() &&
       botIdFromToken(bot.token) === address.botId &&
       (!thread || acceptsNewWork(event, thread));
-    const { createTopic, forwardCreatedOriginal } =
-      await import("./topics-tool.ts");
     const receiver = {
       address,
       bot,

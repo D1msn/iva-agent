@@ -6,8 +6,15 @@
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
 import { ownerChat } from "../../packages/notification-chat/index.ts";
+import { safeLine } from "./topic-records.ts";
+import { summaryRequest } from "./topic-summary.ts";
 import { sameTopicReply } from "./private-topics.ts";
-import { fileEvidence, deletionTarget, topicSource } from "./topic-request.ts";
+import {
+  fileEvidence,
+  deletionTarget,
+  topicSource,
+  digestValue,
+} from "./topic-request.ts";
 import { freeTopicFor } from "../../packages/telegram-bots/free-topics.ts";
 import {
   canUseBotReply,
@@ -1091,7 +1098,17 @@ export async function runTelegramInbound(
         // A reply is eligible only for non-destructive management. It can't
         // arm deletion or consume a pending cross-topic handoff.
         if (await sameTopicReply(raw, selfBotId)) {
+          // A quoted body cannot authorize a summary. For a plain send on a
+          // Reply require the actual outgoing body in the owner's new text.
           principal.attributes.iva_topic_reply_source = key;
+          const literal =
+            /^(?:отправь|напиши|пришли|send|post) +(?:в (?:тему|ветку)|to topic) +([^:\n]+): +([\s\S]+)$/iu.exec(
+              message.text,
+            );
+          if (literal && literal[1].length <= 128 && safeLine(literal[1])) {
+            principal.attributes.iva_reply_send_label = literal[1];
+            principal.attributes.iva_reply_send_body = digestValue(literal[2]);
+          }
           principal.attributes.iva_topic_original = String(
             (raw.reply_to_message as TelegramRawMessage).message_id,
           );
@@ -1100,6 +1117,15 @@ export async function runTelegramInbound(
         }
       } else if (key) {
         principal.attributes.iva_topic_source = key;
+        // Only the fresh, gated owner body; no Reply, previous model output,
+        // tool argument, URL or other attached text participates in the intent.
+        if (
+          raw.has_protected_content === undefined &&
+          raw.message_thread_id !== undefined
+        ) {
+          const request = summaryRequest(message.text);
+          if (request) principal.attributes.iva_summary_request = request;
+        }
         const target = deletionTarget(message.text);
         if (target) principal.attributes.iva_delete_target = target;
       }

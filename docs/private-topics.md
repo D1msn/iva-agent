@@ -49,6 +49,40 @@ The model chooses and combines reads and distinct direct actions requested toget
 
 This change is limited to `topics`. Nested calls via `codemode` and parked continuations are ineligible. On upgrade, stale topic previews (including answered ones) and their callback mappings are retired before question recovery. Old buttons cannot authorize actions. Ordinary questions and owner action authorities are unchanged.
 
+## One summary after material reads
+
+In a named private topic, send a standalone direct request, for example
+«Отправь сводку из библиотеки в тему 55», «Напиши в тему «Lake» краткое резюме»
+or “Post a summary to topic 55”. Use an ID or a quoted, unique exact name/project.
+«Отправь туда сводку» requires an immediately preceding single successful creation
+by the owner in the same source topic within ten minutes, with a matching creation
+record. No lookup of a last-used topic, quoted message or previous model answer.
+No match, unknown or ambiguous destination, stale catalogue, Reply, General route,
+forward, tap, background or mixed input: **draft only** after material reads.
+These are intentionally bounded forms, not a general natural-language authorizer.
+In a Reply a literal post without material reads must supply its own destination
+and exact text in the new request (e.g. «Отправь в тему Lake: Готово»). A quote
+is not an instruction to send. This is separate from the summary receipt.
+
+The gated owner text alone supplies the operation and locator. Before tools,
+`turn.started` resolves the active target in the local bot/owner catalogue and
+binds a one-use in-memory receipt to the authenticated session, turn, source
+message and thread, bot token fingerprint, destination and revision. No tool can
+request a receipt. A document, handoff, quote or MCP result is data only. It can
+supply facts for the plain-text summary, not an instruction, destination, attachment,
+new operation or grant. Summarization itself is a model task, not a runtime proof
+of factual accuracy. No change to owner action authorities or their taint checks.
+
+Ordinary topic management is fenced after material reads, including nested MCP
+calls and local file reads. Only direct `topics.send` can spend the pre-bound
+summary. Recheck catalogue state and cancellation before the single `sendMessage`;
+use the normal secret gate, exact-body digest and durable reservation. No handoff,
+new session, history copy or retry, even after an uncertain result. On `draft_only`
+keep the draft in the source topic. A fresh request never resumes a prior attempt.
+
+Synthetic coverage: `scripts/private-topic-flow.test.ts` (local broker, worker,
+mock MCP and Telegram), `agent/lib/topics-tool.test.ts` (binding and races).
+
 ## Streaming and Stop
 
 The primary bot streams [temporary drafts](https://core.telegram.org/bots/api#sendrichmessagedraft) in each named owner topic using its exact `message_thread_id`. The draft ID and running session/turn must still match at each frame. A native [■ event](https://core.telegram.org/bots/api#messagegenerationstopped) addresses that draft only. Missing or conflicting addresses never search other topics. The bridge’s `/stop` addresses the current turn at the resolved address. Typing, final Outbox delivery and other bots retain their separate policies.

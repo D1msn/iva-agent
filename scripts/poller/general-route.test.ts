@@ -23,7 +23,7 @@ const bot = {
 };
 const work =
   "Продолжи проектировать навигацию агентов из Work-rasoft к документации вложенных проектов";
-const pick = JSON.stringify({ intent: "work", slots: [1], confidence: 0.99 });
+const pick = JSON.stringify({ intent: "work", slots: [1] });
 const now = () => Math.floor(Date.now() / 1000);
 let seq = 300;
 const incoming = (
@@ -213,30 +213,15 @@ void test("obsolete general decisions fail closed; ambiguity, invalid output, du
   }
   const count = sent.length;
   for (const output of [
-    '{"intent":"work","slots":[1,2],"confidence":1}',
-    '{"intent":"work","slots":[1,1],"confidence":1}',
-    '{"intent":"work","slots":[1]}',
-    '{"intent":"work","slots":[1],"confidence":0.98999999999999999999}',
-    '{"intent":"work","slots":[1],"confidence":0.3,"confidence":1}',
-    '{"intent":"work","slots":[1],"confidence":0.3,"intent":"general"}',
-    '{"intent":"general","confidence":0.7}',
-    ...[
-      0,
-      0.98,
-      0.98999,
-      0.9899999999999999,
-      -1,
-      1.01,
-      99,
-      "0.99",
-      true,
-      null,
-    ].map((confidence) =>
-      JSON.stringify({ intent: "work", slots: [1], confidence }),
-    ),
+    '{"intent":"work","slots":[1,2]}',
+    '{"intent":"work","slots":[1,1]}',
+    '{"intent":"work","slots":[1.00000000000000000001]}',
+    '{"intent":"work","slots":[1e0]}',
+    '{"intent":"work","slots":[2],"slots":[1]}',
+    '{"intent":"general","intent":"work","slots":[1]}',
     '{"intent":"clarify"}',
-    '{"intent":"work","slots":[999],"confidence":1}',
-    '{"intent":"work","slots":[1],"confidence":1,"thread":82}',
+    '{"intent":"work","slots":[999]}',
+    '{"intent":"work","slots":[1],"thread":82}',
     "not json",
     null,
   ]) {
@@ -331,25 +316,13 @@ void test("changes during classification and during queue wait cannot launch sta
   assert.equal(await claimGeneral(queued, bot, process.env), undefined);
 });
 
-void test("confidence upper boundary; below the cutoff only the owner's exact button resumes the original once", async () => {
+void test("only the owner's exact button resumes a clarification once", async () => {
   await seed();
-  for (const confidence of [0.9901, 1]) {
-    const before = sent.length;
-    await route(incoming(), () =>
-      Promise.resolve(
-        JSON.stringify({ intent: "work", slots: [1], confidence }),
-      ),
-    );
-    assert.equal(sent.length, before + 1);
-    assert.equal(sent.at(-1)?.iva_execution_thread, 82);
-  }
   const event = incoming();
   const count = sent.length,
     n = asks.length,
     called = calls;
-  await route(event, () =>
-    Promise.resolve('{"intent":"work","slots":[1],"confidence":0.9899}'),
-  );
+  await route(event, () => Promise.resolve('{"intent":"clarify"}'));
   await route(event);
   assert.equal(asks.length, n + 1);
   assert.equal(asks.at(-1), question);
@@ -473,9 +446,9 @@ void test("an unconfirmed prompt or expired choice cannot revive the task", asyn
 });
 
 const create =
-  (name = "Мастерская", confidence = 0.99) =>
+  (name = "Мастерская") =>
   () =>
-    Promise.resolve(JSON.stringify({ intent: "create", name, confidence }));
+    Promise.resolve(JSON.stringify({ intent: "create", name }));
 void test("new work requires separate opt-in, a full catalogue and matching Bot API receipt; concurrent replay and inbox retries do not post twice", async (t) => {
   await seed();
   const before = sent.length;
@@ -517,11 +490,11 @@ void test("new work requires separate opt-in, a full catalogue and matching Bot 
     "x".repeat(65),
   ])
     await route(incoming(), create(name));
-  await route(incoming(), create("Проект", 0.98999));
   for (const raw of [
-    '{"intent":"create","name":"Проект","confidence":1,"slots":[1]}',
-    '{"intent":"create","name":"Проект","confidence":1e0}',
-    '{"intent":"create","name":"Проект","confidence":0.98,"confidence":1}',
+    '{"intent":"create","name":"Проект","slots":[1]}',
+    '{"intent":"create","name":"Проект","extra":true}',
+    '{"intent":"create","name":"Другой","name":"Проект"}',
+    '{"intent":"clarify"}',
     '{"intent":"unknown"}',
   ])
     await route(incoming(), () => Promise.resolve(raw));
@@ -572,7 +545,7 @@ void test("observed topic without project is usable; ambiguous, hidden or stale 
   let seen = "";
   await route(incoming(), (input) => {
     seen = input;
-    return Promise.resolve('{"intent":"work","slots":[2],"confidence":1}');
+    return Promise.resolve('{"intent":"work","slots":[2]}');
   });
   assert.match(seen, /Учёба/u);
   assert.equal(sent.at(-1)?.iva_execution_thread, 99);
@@ -914,4 +887,68 @@ void test("no reservation from a quote, callback, foreign source or mismatched p
   await route(event, create());
   assert.deepEqual(operations, ["createForumTopic"]);
   assert.equal(sent.length, before);
+});
+
+void test("presentation does not grant authority or change the address; receipts bind the preview", async () => {
+  await seed();
+  const url = "https://github.com/example/project";
+  const preview = { url, show_above_text: true };
+  for (const extra of [
+    {
+      entities: [
+        { type: "text_link", url, offset: 0, length: 4 },
+        { type: "spoiler", offset: 0, length: 4 },
+      ],
+      link_preview_options: preview,
+    },
+    {
+      entities: [
+        { type: "code", offset: 0, length: 4 },
+        { type: "strikethrough", offset: 6, length: 6 },
+      ],
+      effect_id: "15",
+    },
+    {
+      text: undefined,
+      rich_message: {
+        blocks: [{ type: "paragraph", text: { type: "bold", text: work } }],
+      },
+    },
+  ]) {
+    const before = sent.length;
+    await route(incoming(extra), (input) => {
+      assert.ok(input.includes(work));
+      assert.ok(!input.includes(url));
+      return Promise.resolve(pick);
+    });
+    assert.equal(sent.length, before + 1);
+    const admitted = sent.at(-1)!;
+    assert.equal(
+      await claimGeneral(
+        addTelegramQueueReceipt({
+          ...admitted,
+          message: {
+            ...admitted.message,
+            link_preview_options: { url: url + "/other" },
+          },
+        }),
+        bot,
+        process.env,
+      ),
+      undefined,
+    );
+    assert.partialDeepStrictEqual(
+      await claimGeneral(addTelegramQueueReceipt(admitted), bot, process.env),
+      { thread: 82 },
+    );
+  }
+  const hidden = url + "?token=synthetic-test";
+  const before = calls;
+  for (const extra of [
+    { link_preview_options: { url: hidden } },
+    { entities: [{ type: "text_link", url: hidden, offset: 0, length: 4 }] },
+    { entities: [{ type: "expandable_blockquote", offset: 0, length: 4 }] },
+  ])
+    await route(incoming(extra));
+  assert.equal(calls, before);
 });

@@ -1,6 +1,7 @@
 import { generalEnabled, WHERE } from "./general-policy.ts";
 import { confirmTopicDeletion } from "./topic-deletion.ts";
-import { recordPost } from "./topic-records.ts";
+import { readRichMessage } from "./telegram-rich-message.ts";
+import { safeLine, recordPost } from "./topic-records.ts";
 import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
 import { botIdFromUpdate } from "../../packages/telegram-bots/index.ts";
 import { telegramCommand } from "../../packages/telegram-bots/address.ts";
@@ -124,6 +125,65 @@ export function hasForeignOrigin(raw: Raw) {
     "business_connection_id",
     "via_bot",
   ].some((k) => raw[k] !== undefined);
+}
+
+// General intake only. A preview or hidden link is never followed or used as
+// the owner's words. Keep the actual wire post intact for the one-shot forward.
+export function generalText(raw: Record<string, unknown>) {
+  const {
+    entities,
+    link_preview_options: preview,
+    rich_message: rich,
+    effect_id: effect,
+  } = raw;
+  if (
+    (preview !== undefined && !isRecord(preview)) ||
+    (effect !== undefined && typeof effect !== "string") ||
+    (entities !== undefined &&
+      (!Array.isArray(entities) ||
+        entities.some(
+          (e) =>
+            !isRecord(e) ||
+            typeof e.type !== "string" ||
+            ["bot_command", "blockquote", "expandable_blockquote"].includes(
+              e.type,
+            ),
+        )))
+  )
+    return;
+  let text = raw.text;
+  if (rich !== undefined) {
+    if (!isRecord(rich) || telegramCommand(raw)) return;
+    const reading = readRichMessage(rich);
+    if (
+      reading.truncated ||
+      reading.media.length ||
+      !safeLine(reading.text) ||
+      /(^|\n)>/u.test(reading.text)
+    )
+      return;
+    if (text === undefined || text === "") text = reading.text;
+  }
+  if (
+    typeof text !== "string" ||
+    !text.trim() ||
+    text.length > 4096 ||
+    !safeLine(text)
+  )
+    return;
+  // Hidden URLs are also forwarded. Check their contents, not their format.
+  const annotations: readonly unknown[] = Array.isArray(entities)
+    ? entities
+    : [];
+  for (const item of [preview, ...annotations]) {
+    if (
+      isRecord(item) &&
+      item.url !== undefined &&
+      (typeof item.url !== "string" || !safeLine(item.url))
+    )
+      return;
+  }
+  return text;
 }
 
 // Bot API omits BOTH topic fields on a new General post. Missing fields
@@ -423,7 +483,25 @@ export async function routePrivateTopic(
       )
         return ask();
       if (!cb && !hasForeignOrigin(msg)) {
-        if (bind(book, id, target)) recordPost(book, id, target, "owner", msg);
+        if (bind(book, id, target)) {
+          // Only a General owner text gets this projection. No new eligibility
+          // for ordinary topic tools, media, reply targets or third parties.
+          const projection =
+            intake &&
+            target === null &&
+            !reply &&
+            msg.rich_message !== undefined &&
+            generalText(msg);
+          recordPost(
+            book,
+            id,
+            target,
+            "owner",
+            projection
+              ? { ...msg, text: projection, rich_message: undefined }
+              : msg,
+          );
+        }
         if (
           reply &&
           (!explicit ||

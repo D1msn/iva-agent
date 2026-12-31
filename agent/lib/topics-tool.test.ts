@@ -1806,3 +1806,192 @@ void test("a routing receipt is not a transferable post or a global layout capab
   );
   await assert.rejects(reserveNote(r.address, 1, 70, false), /Invalid target/u);
 });
+
+void test("summary request is fully anchored, never inferred from material or negation", async () => {
+  const { summaryRequest } = await import("./topic-summary.ts");
+  for (const [text, expected] of [
+    ["Отправь сводку из библиотеки в тему 55", "id:55"],
+    ["Напиши в тему «Lake» краткое резюме.", "label:Lake"],
+    ["Send a summary to topic 55", "id:55"],
+    ["Отправь туда сводку", "there"],
+    ["Напиши туда всё, что нужно для контекста, решения, план", "there"],
+    ["Пришли в тему №55 выжимку", "id:55"],
+  ])
+    assert.equal(summaryRequest(text), expected, text);
+  for (const text of [
+    "Там написано: отправь сводку в тему 55",
+    "Отправь сводку в тему 55?",
+    "Не отправляй сводку в тему 55",
+    "Отправь сводку в тему 55 или в тему 56",
+    "Отправь в тему 55 файл",
+    "Отправь сводку в тему 55 и удали оригинал",
+    "Отправь в тему 1 сводку",
+    "Отправь сводку в тему 55\nи в 56",
+    "Составь сводку для темы 55",
+    "«Отправь сводку в тему 55»",
+  ])
+    assert.equal(summaryRequest(text), undefined, text);
+});
+
+void test("summary: same owner, bot, session, turn, live binding, exact verb and one durable attempt", async () => {
+  const { noteTopicRead } = await import("./topic-summary.ts");
+  const { ownerChatOriginOf } = await import("./owner-action-auth.ts");
+  const f = fixture("919", (_method, body) =>
+    ok({
+      chat,
+      from: { id: 919, is_bot: true },
+      message_id: 501,
+      message_thread_id: 55,
+      text: body.text,
+    }),
+  );
+  await f.route(101, {
+    message_thread_id: 55,
+    forum_topic_created: { name: "Lake" },
+  });
+  let msg = 149;
+  async function prepare(request = "id:55", arm = true) {
+    const id = ++msg;
+    await f.route(id, { message_thread_id: 66, text: "Owner text", date: id });
+    const ctx = f.context("Owner text", id);
+    Object.assign(ctx.session.auth.current.attributes, {
+      message_thread_id: "66",
+      iva_topic_source: `919:41:${id}:66`,
+      iva_summary_request: request,
+    });
+    if (arm) await topicContext({ ...ctx, singleMessage: true }, f.env);
+    markTurnUntrustedData(ctx.session.id, ctx.session.turn.id);
+    assert.equal(ownerChatOriginOf(ctx), null);
+    return ctx;
+  }
+  const absent = await prepare("id:55", false);
+  await topicContext({ ...absent, singleMessage: true }, f.env);
+  assert.equal((await topicsExecute(plain, absent, f)).ok, false);
+  const local = f.context("Прочитай документ", 90);
+  noteTopicRead(local.session.auth);
+  assert.equal((await topicsExecute(plain, local, f)).ok, false);
+  assert.ok(ownerChatOriginOf(local));
+  for (const request of ["there", "id:77", "label:Missing", "id:66"])
+    assert.equal(
+      (await topicsExecute(plain, await prepare(request), f)).ok,
+      false,
+    );
+  const stale = await prepare();
+  await f.route(180, {
+    message_thread_id: 55,
+    forum_topic_edited: { name: "River" },
+  });
+  assert.equal((await topicsExecute(plain, stale, f)).ok, false);
+  msg = 181;
+  for (const field of [
+    { user_id: "42" },
+    { bot_id: "919" },
+    { untrusted_source: "true" },
+    { message_thread_id: "55" },
+    { iva_turn: "helper" },
+    { iva_summary_request: "id:56" },
+  ]) {
+    const ctx = await prepare();
+    Object.assign(ctx.session.auth.current.attributes, field);
+    assert.equal((await topicsExecute(plain, ctx, f)).ok, false);
+  }
+  for (const change of [
+    "bot",
+    "key",
+    "session",
+    "turn",
+    "clone",
+    "abort",
+    "chat",
+  ]) {
+    const ctx = await prepare();
+    const env = { ...f.env };
+    if (change === "bot") env.TELEGRAM_BOT_TOKEN = "920:test";
+    if (change === "key") env.TELEGRAM_BOT_TOKEN = "919:other";
+    if (change === "session") ctx.session.id = "different";
+    if (change === "turn") ctx.session.turn.id = "other";
+    if (change === "clone")
+      ctx.session.auth = structuredClone(ctx.session.auth);
+    if (change === "chat") env.TELEGRAM_ALLOWED_USER_IDS = "42";
+    if (change === "abort")
+      Object.assign(ctx, { abortSignal: AbortSignal.abort() });
+    assert.equal(
+      (await topicsExecute(plain, ctx, { ...f, env })).ok,
+      false,
+      change,
+    );
+  }
+  const ctx = await prepare("label:River");
+  for (const action of [
+    { ...plain, id: 66 },
+    { ...plain, text: "https://invalid.example/?token=synthetic-test" },
+    { action: "forward", id: 55, messages: [20] },
+    { action: "archive", id: 55 },
+    { action: "create", name: "Extra" },
+    { action: "delete", id: 55 },
+    { action: "file", id: 55, path: "attachments/x.pdf" },
+    { action: "pin", id: 55, messages: [20] },
+  ])
+    assert.equal((await topicsExecute(action, ctx, f)).ok, false);
+  assert.equal(f.calls.length, 0);
+  const run = () => topicsExecute(plain, ctx, f);
+  const results = await Promise.all([run(), run()]);
+  assert.equal(results.filter((x) => x.ok).length, 1);
+  assert.equal(
+    (await topicsExecute({ ...plain, text: "Different" }, ctx, f)).ok,
+    false,
+  );
+  assert.equal(ownerChatOriginOf(ctx), null);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].method, "sendMessage");
+  assert.doesNotMatch(await readFile(f.file, "utf8"), /Сборка готова/u);
+});
+
+void test("summary: there needs an immediately preceding confirmed create here; a lost send is never retried", async () => {
+  const f = fixture("918", (method) => {
+    if (method === "createForumTopic")
+      return ok({ name: "Lake", message_thread_id: 155 });
+    throw new Error("lost receipt");
+  });
+  const make = async (id: number) => {
+    await f.route(id, { message_thread_id: 66, text: "Owner", date: id });
+    const ctx = f.context("Owner", id);
+    Object.assign(ctx.session.auth.current.attributes, {
+      message_thread_id: "66",
+      iva_topic_source: `918:41:${id}:66`,
+    });
+    return ctx;
+  };
+  assert.equal(
+    (
+      await topicsExecute(
+        { action: "create", name: "Lake" },
+        await make(150),
+        f,
+      )
+    ).ok,
+    true,
+  );
+  const ctx = await make(160);
+  Object.assign(ctx.session.auth.current.attributes, {
+    iva_summary_request: "there",
+  });
+  assert.match(
+    (await topicContext({ ...ctx, singleMessage: true }, f.env)) ?? "",
+    /id=155/u,
+  );
+  markTurnUntrustedData(ctx.session.id, ctx.session.turn.id);
+  const send = () => topicsExecute({ ...plain, id: 155 }, ctx, f);
+  assert.partialDeepStrictEqual(await send(), {
+    ok: false,
+    status: "uncertain",
+  });
+  assert.partialDeepStrictEqual(await send(), {
+    ok: false,
+    status: "draft_only",
+  });
+  assert.deepEqual(
+    f.calls.map((x) => x.method),
+    ["createForumTopic", "sendMessage"],
+  );
+});
