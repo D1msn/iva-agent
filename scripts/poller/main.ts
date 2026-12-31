@@ -11,6 +11,9 @@ import {
   type Classifier,
   type GeneralDecision,
 } from "#lib/general-route.ts";
+import { CLARIFY } from "#lib/general-event.ts";
+import { generalInbox } from "#lib/general-policy.ts";
+import { traceGeneralRoute } from "#lib/trace.ts";
 import { classifyGeneral } from "./general-model.ts";
 import { reconcileDeferred } from "../lib/deferred-command.ts";
 import { chatHeld, chatState, listChatStatuses } from "#lib/run-status.ts";
@@ -241,11 +244,13 @@ export async function handleControlSafely(
 }
 
 async function askPrivateTopic(pick: TopicChoice): Promise<unknown> {
-  if (pick.keyboard)
+  if (pick.keyboard || pick.text === CLARIFY)
     return tg("sendMessage", {
       chat_id: pick.chatId,
       text: pick.text,
-      reply_markup: { inline_keyboard: pick.keyboard },
+      ...(pick.keyboard
+        ? { reply_markup: { inline_keyboard: pick.keyboard } }
+        : {}),
     });
   if (pick.callbackId) {
     await tg("answerCallbackQuery", {
@@ -291,6 +296,7 @@ export async function processTelegramUpdate(
   let consumed = false;
   // Reserved for a local, durable decision. Never accept this from getUpdates.
   if (
+    Object.hasOwn(update, "iva_general_context") ||
     Object.hasOwn(update, "iva_execution_thread") ||
     Object.hasOwn(update, "iva_general_answer")
   ) {
@@ -314,6 +320,7 @@ export async function processTelegramUpdate(
         admitImpl,
       );
       if (result === "retry") return { offset, ingressBlocked: true };
+      if (result !== "accepted") traceGeneralRoute("input-button");
       const cb = update.callback_query!;
       if (
         cb.id &&
@@ -329,7 +336,7 @@ export async function processTelegramUpdate(
           callbackId: cb.id,
           text:
             result === "accepted"
-              ? "Задача принята."
+              ? "✅ Задача принята."
               : "Этот выбор уже недоступен.",
         }).catch(() => logImpl("General choice acknowledgement unavailable"));
       }
@@ -350,6 +357,8 @@ export async function processTelegramUpdate(
     ) {
       const pick = await routePrivateTopic(update, topicBot);
       if (pick) {
+        if (generalInbox(update.message, topicBot, process.env))
+          traceGeneralRoute("input-address");
         consumed = true;
         if (!pick.silent)
           await askTopicImpl(pick).catch(() =>
@@ -381,57 +390,64 @@ export async function processTelegramUpdate(
   if (controlResult === "retry") {
     return { offset, ingressBlocked: true };
   }
-  let decision: GeneralDecision | undefined;
-  if (!controlResult && topicBot?.isPrimary && update.message) {
-    const msg = update.message;
-    try {
-      decision = await planGeneral(
-        update,
-        topicBot,
-        classifyImpl,
-        askTopicImpl,
-        (thread) =>
-          control.hasPendingPrivateInput(msg) ||
-          queue.hasPrivateResetIntent(`${msg.chat?.id}:`) ||
-          (!!thread &&
-            queue.hasPrivateResetIntent(`${msg.chat?.id}:${thread}`)),
-      );
-    } catch {
-      logImpl(
-        "General routing storage unavailable; retaining update",
-        update.update_id,
-      );
+  let owned = false;
+  try {
+    let decision: GeneralDecision | undefined;
+    if (!controlResult && topicBot?.isPrimary && update.message) {
+      const msg = update.message;
+      try {
+        decision = await planGeneral(
+          update,
+          topicBot,
+          classifyImpl,
+          askTopicImpl,
+          (thread) =>
+            control.hasPendingPrivateInput(msg) ||
+            queue.hasPrivateResetIntent(`${msg.chat?.id}:`) ||
+            (!!thread &&
+              queue.hasPrivateResetIntent(`${msg.chat?.id}:${thread}`)),
+        );
+      } catch {
+        traceGeneralRoute("unavailable");
+        logImpl(
+          "General routing storage unavailable; retaining update",
+          update.update_id,
+        );
+        return { offset, ingressBlocked: true };
+      }
+    }
+    if (controlResult || decision?.consumed) {
+      const nextOffset = update.update_id + 1;
+      await saveOffsetImpl(nextOffset);
+      return { offset: nextOffset, ingressBlocked: false };
+    }
+    const admitted = await admitImpl(
+      !decision
+        ? update
+        : "answer" in decision
+          ? { ...update, iva_general_answer: decision.answer }
+          : decision.candidate,
+    );
+    owned = admitted === "owned";
+    if (admitted === "write-failed") {
+      if (decision && "writeFailed" in decision) await decision.writeFailed();
       return { offset, ingressBlocked: true };
     }
-  }
-  if (controlResult || decision?.consumed) {
+    // unownable структурен и постоянен: повтор не сделает апдейт опознаваемым, а
+    // задержанный offset крутит один и тот же батч вечно. Подтверждаем и идём дальше;
+    // строка в журнале называет update_id и причину.
+    if (admitted === "unownable") {
+      logImpl(`update ${update.update_id} has no durable ingress key`);
+    }
     const nextOffset = update.update_id + 1;
+    if (admitted === "terminal-drop") {
+      logImpl(terminalDropLine(update));
+    }
     await saveOffsetImpl(nextOffset);
     return { offset: nextOffset, ingressBlocked: false };
+  } finally {
+    await control.finishButtonTap(update, owned);
   }
-  const admitted = await admitImpl(
-    !decision
-      ? update
-      : "answer" in decision
-        ? { ...update, iva_general_answer: decision.answer }
-        : { ...update, iva_execution_thread: decision.thread },
-  );
-  if (admitted === "write-failed") {
-    if (decision && "writeFailed" in decision) await decision.writeFailed();
-    return { offset, ingressBlocked: true };
-  }
-  // unownable структурен и постоянен: повтор не сделает апдейт опознаваемым, а
-  // задержанный offset крутит один и тот же батч вечно. Подтверждаем и идём дальше;
-  // строка в журнале называет update_id и причину.
-  if (admitted === "unownable") {
-    logImpl(`update ${update.update_id} has no durable ingress key`);
-  }
-  const nextOffset = update.update_id + 1;
-  if (admitted === "terminal-drop") {
-    logImpl(terminalDropLine(update));
-  }
-  await saveOffsetImpl(nextOffset);
-  return { offset: nextOffset, ingressBlocked: false };
 }
 
 // Пачка getUpdates по порядку. Апдейт, не прошедший проверку, подтверждается сдвигом offset

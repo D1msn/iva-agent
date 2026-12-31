@@ -29,6 +29,8 @@ import {
   type TelegramQueueUpdate as TelegramUpdate,
 } from "../lib/telegram-queue.ts";
 import type { TelegramFlowState } from "../lib/tg-flow.ts";
+import { generalInbox } from "#lib/general-policy.ts";
+import { traceGeneralRoute } from "#lib/trace.ts";
 import { getChatStatus } from "#lib/run-status.ts";
 import {
   TELEGRAM_BUTTON_TAP_FIELD,
@@ -964,8 +966,8 @@ function tapGroupHint(
   return trusted && isGroupChat(chat) ? privateChatOnlyText() : undefined;
 }
 
-// Кнопка, написанная моделью: её data — это реплика пользователя. Спиннер гасим
-// сами и сразу: дальше тап едет сообщением, колбэком его уже никто не увидит
+// Кнопка модели вне General проходит обычную приёмку. Гасим спиннер после
+// решения inbox: дальше тап едет сообщением, колбэком его уже никто не увидит
 // (сессию наполняет только inbound pipeline, а он читает сообщения). Чужому —
 // пустой ack без подсказок, контрол ему знать нечего. В группе тап сообщением не
 // станет: там текст принимается лишь как упоминание, команда или reply боту, а
@@ -984,6 +986,29 @@ async function handleButtonTap(context: CallbackContext) {
 // «Уже выбрано»; тот же апдейт после write-failed проходит как свежий (specs/ButtonTap.tla).
 // Дерево снимается до applyTelegramButtonTap: он удаляет callback_query из апдейта.
 async function handleOwnerTap({ update, callback, io }: CallbackContext) {
+  // Ordinary rich/classic callback data is not an owner post. The only
+  // destination selector in General is the separate, receipted iva_gr path.
+  if (
+    generalInbox(
+      callback.message,
+      { botId: BOT_USER_ID, isPrimary: true },
+      process.env,
+    )
+  ) {
+    traceGeneralRoute("input-button");
+    await io
+      .ackImpl(
+        callback.id,
+        tr("Type the request in your topic.", "Напиши запрос в нужной теме."),
+      )
+      .catch(() => {});
+    return true;
+  }
+  const button = tapKey(callback);
+  if (button && pendingTaps.has(button)) {
+    await io.ackImpl(callback.id).catch(() => {});
+    return true;
+  }
   const restartTap = isInterruptedTap(callback.data);
   const key = chatKey(update);
   const accepted =
@@ -1005,12 +1030,33 @@ async function handleOwnerTap({ update, callback, io }: CallbackContext) {
     await io.ackImpl(callback.id).catch(() => {});
     return true;
   }
-  const { edit, label } = tapEdit(snapshot, callback);
-  await io
-    .ackImpl(callback.id, tappedText(label || callback.data))
-    .catch(() => {});
-  settleTap(io, update, callback, edit);
+  // The poller, not conversion to text, decides whether the inbox owns
+  // this update. Do not persist a tap closure or put it in queue metadata.
+  if (button) pendingTaps.add(button);
+  stagedTaps.set(update, async (owned) => {
+    if (button) pendingTaps.delete(button);
+    if (!owned) {
+      await io.ackImpl(callback.id).catch(() => {});
+      return;
+    }
+    const { edit, label } = tapEdit(snapshot, callback);
+    settleTap(io, update, callback, edit);
+    await io
+      .ackImpl(callback.id, tappedText(label || callback.data))
+      .catch(() => {});
+  });
   return false;
+}
+const pendingTaps = new Set<string>();
+const stagedTaps = new WeakMap<
+  TelegramUpdate,
+  (owned: boolean) => Promise<void>
+>();
+export async function finishButtonTap(update: TelegramUpdate, owned: boolean) {
+  const finish = stagedTaps.get(update);
+  if (!finish) return;
+  stagedTaps.delete(update);
+  await finish(owned).catch(() => log("tap feedback failed"));
 }
 
 // ── Отклик кнопки: подсказка, память «уже нажато», правка сообщения ──
@@ -1088,7 +1134,7 @@ function tapEdit(
 const tapMethod = (edit: TapEdit) =>
   "rich" in edit ? "editMessageText" : "editMessageReplyMarkup";
 
-// Ключ в память всегда: тап уже стал сообщением, второй тап — второе сообщение. Правка
+// Ключ в память после приёмки: второй тап был бы вторым сообщением. Правка
 // уходит фоном, её исход ключа не снимает.
 function settleTap(
   io: ControlIo,

@@ -444,6 +444,9 @@ export async function routePrivateTopic(
       // Any later owner message (including /stop or a correction in a
       // different thread) also revokes a preview still in flight.
       if (!cb && id > (book.latestOwner ?? 0)) {
+        // Preserve adjacency through physical resolution, including a retry of
+        // this same update. A correction or /stop in another topic breaks it.
+        book.previousOwner = book.latestOwner;
         book.latestOwner = id;
         if (book.deletion && book.deletion.request < id) delete book.deletion;
       }
@@ -489,7 +492,6 @@ export async function routePrivateTopic(
           const projection =
             intake &&
             target === null &&
-            !reply &&
             msg.rich_message !== undefined &&
             generalText(msg);
           recordPost(

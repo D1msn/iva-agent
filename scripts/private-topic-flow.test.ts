@@ -1125,6 +1125,81 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(restored.auth?.current?.attributes?.untrusted_source, "true");
   assert.ok(prompts[beforeLocal].includes("Never answer in General"));
 
+  // The text reply must resume the ORIGINAL request through the real wire,
+  // not respond to an Eve alias or run the clarification as a new task.
+  seq = Math.max(seq, post);
+  const rootTask = "Построй карту связей для проекта Сириус";
+  const rootRequest = {
+    update_id: ++seq,
+    message: {
+      chat,
+      from,
+      message_id: seq,
+      date: Math.floor(Date.now() / 1000),
+      text: rootTask,
+    },
+  };
+  post = Math.max(seq, post);
+  await handle(rootRequest);
+  const routingPrompt = previews.at(-1)!;
+  seq = Math.max(seq, post);
+  const routingAnswer = "В Control Center, только навигация";
+  const response = {
+    update_id: ++seq,
+    message: {
+      chat,
+      from,
+      message_id: seq,
+      date: rootRequest.message.date,
+      text: routingAnswer,
+      reply_to_message: {
+        chat,
+        from: bot,
+        message_id: Number(routingPrompt.message_id),
+        date: rootRequest.message.date,
+        text: String(routingPrompt.text),
+      },
+    },
+  };
+  const linkedRoute: TelegramQueueUpdate[] = [];
+  await processTelegramUpdate(response, 0, {
+    saveOffsetImpl: () => Promise.resolve(),
+    classifyImpl: (input) => {
+      const { profiles } = JSON.parse(input) as {
+        profiles: { project: string; slot: number }[];
+      };
+      const slot = profiles.find((r) => r.project === "Control Center")?.slot;
+      return Promise.resolve(
+        JSON.stringify({ intent: "work", slots: [slot], linked: true }),
+      );
+    },
+    admitImpl: (u) =>
+      admitTelegramUpdate(u, {
+        enqueueImpl: (key, item) => {
+          assert.equal(key, `42:${thread}:42`);
+          linkedRoute.push(item);
+          return Promise.resolve();
+        },
+      }),
+  });
+  assert.equal(linkedRoute.length, 1);
+  assert.equal(linkedRoute[0].update_id, rootRequest.update_id);
+  const priorAnswers = answers.length;
+  const priorTurns = prompts.length;
+  assert.equal(await deliver(linkedRoute[0], { retry: false }), true);
+  assert.equal(await deliver(linkedRoute[0], { retry: false }), "handled");
+  await until(
+    () => answers.length > priorAnswers && restored.status !== "running",
+  );
+  assert.equal(prompts.length, priorTurns + 1);
+  assert.ok(prompts.at(-1)?.includes(rootTask));
+  assert.ok(prompts.at(-1)?.includes(routingAnswer));
+  assert.equal(answers.at(-1)?.message_thread_id, thread);
+  assert.equal(restored.auth?.current?.attributes?.iva_topic_source, undefined);
+  assert.equal(restored.auth?.current?.attributes?.untrusted_source, "true");
+  assert.equal(generalBefore.events.length, oldGeneralSize);
+  seq = Math.max(seq, post);
+
   // New task: the exact Bot API receipt must address a separate session.
   process.env.TELEGRAM_GENERAL_ROUTING = "topics";
   const repo = "https://github.com/example/workshop";

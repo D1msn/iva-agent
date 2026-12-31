@@ -25,6 +25,7 @@ type CancelCall = {
 };
 type ControlUpdate = Record<string, unknown>;
 type ControlModule = {
+  finishButtonTap: (update: ControlUpdate, owned: boolean) => Promise<void>;
   applyTelegramButtonTap: (
     update: ControlUpdate,
     callback: Record<string, unknown>,
@@ -142,12 +143,20 @@ const [controlModule, runStatusModule, wizardsModule, queueModule, mainModule] =
 const {
   applyTelegramButtonTap,
   handleAwaitNonText,
-  handleControl,
+  handleControl: convertControl,
+  finishButtonTap,
   OUT_OF_BAND_COMMANDS,
   TAP_CONTEXT_LIMIT,
   tapContextText,
   TELEGRAM_EVE_CALLBACK_PREFIXES,
 } = controlModule as ControlModule;
+// Unless testing admission itself, simulate the poller handing a converted
+// tap to a successful inbox. A consumed control is NOT an admitted tap.
+const handleControl: ControlModule["handleControl"] = async (update, deps) => {
+  const result = await convertControl(update, deps);
+  await finishButtonTap(update, result === false);
+  return result;
+};
 const status = runStatusModule as RunStatusModule;
 const { flows } = wizardsModule as WizardsModule;
 const queue = queueModule as QueueModule;
@@ -3451,4 +3460,49 @@ test("live address: rich non-text nodes cannot synthesize /new or clear the priv
   assert.equal(await run("/new"), true);
   assert.equal(resets, 1);
   assert.deepEqual(await pending(), []);
+});
+
+test("button: no tick before durable admission, on rejection or while a conflicting tap is pending", async () => {
+  const { deps, acks, edits } = tapDeps();
+  const first = modelTap(4521, 5511, "Не надо", richChoice);
+  assert.equal(await convertControl(first, deps), false);
+  assert.equal(acks.length, 0);
+  assert.equal(edits.length, 0);
+  assert.equal(
+    await convertControl(modelTap(4522, 5511, "Не надо", richChoice), deps),
+    true,
+  );
+  await finishButtonTap(first, false);
+  await finishButtonTap(first, true);
+  assert.ok(acks.every(([, text]) => !text));
+  assert.equal(edits.length, 0);
+  const retry = modelTap(4523, 5511, "Не надо", richChoice);
+  assert.equal(await convertControl(retry, deps), false);
+  await finishButtonTap(retry, true);
+  assert.equal(edits.length, 1);
+  assert.equal(acks.at(-1)?.[1], "✅ Не надо");
+});
+
+test("General generic callback is not a request, a retry, an acceptance or a remembered choice", async () => {
+  const { deps, acks, edits } = tapDeps();
+  const previous = process.env.TELEGRAM_GENERAL_ROUTING;
+  process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+  try {
+    for (const id of [4531, 4532]) {
+      const tap = modelTap(id, 5512, "Не надо", {
+        ...richChoice,
+        chat: { type: "private", id: 42 },
+      });
+      assert.equal(await handleControl(tap, deps), true);
+      assert.equal(tap.message, undefined);
+    }
+    assert.equal(edits.length, 0);
+    assert.equal(acks.length, 2);
+    assert.ok(
+      acks.every(([, text]) => text === "Напиши запрос в нужной теме."),
+    );
+  } finally {
+    if (previous === undefined) delete process.env.TELEGRAM_GENERAL_ROUTING;
+    else process.env.TELEGRAM_GENERAL_ROUTING = previous;
+  }
 });

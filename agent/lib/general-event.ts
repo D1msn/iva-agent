@@ -3,11 +3,13 @@ import { isRecord, isSafeInteger } from "../../packages/guards/index.ts";
 import {
   positive,
   scope,
+  privatePostId,
+  type Book,
   type Address,
   type Bot,
 } from "./private-topic-book.ts";
 import { deletionTarget, digestValue, topicSource } from "./topic-request.ts";
-import { generalText } from "./private-topics.ts";
+import { generalText, hasForeignOrigin } from "./private-topics.ts";
 
 export const MAX_AGE = 300;
 const digest = (value: unknown) => digestValue(JSON.stringify(value));
@@ -86,4 +88,79 @@ export function eventOf(
 export function fresh(event: Event) {
   const age = Math.floor(Date.now() / 1000) - event.date;
   return age >= -15 && age <= MAX_AGE;
+}
+
+export const CLARIFY = "В какую тему направить запрос?";
+
+// A Reply is evidence of a link only. Do not copy the quoted body, markup,
+// entities or button data into a request or the classifier. Its post ID must
+// also match an open, receipted question under the address-book lock.
+export function intakeOf(update: Raw, bot: Bot | null, env: NodeJS.ProcessEnv) {
+  const msg = update.message;
+  if (!isRecord(msg)) return;
+  const { reply_to_message: reply, ...body } = msg;
+  const event = eventOf({ ...update, message: body }, bot, env);
+  if (!event) return;
+  if (reply === undefined) return { event };
+  if (
+    !isRecord(reply) ||
+    !isRecord(reply.from) ||
+    hasForeignOrigin(reply) ||
+    reply.edit_date !== undefined ||
+    reply.text !== CLARIFY ||
+    !positive(reply.date) ||
+    reply.date > event.date ||
+    !Object.keys(reply).every((k) =>
+      [
+        "message_id",
+        "date",
+        "from",
+        "chat",
+        "is_topic_message",
+        "message_thread_id",
+        "text",
+        "reply_markup",
+      ].includes(k),
+    )
+  )
+    return;
+  const post = privatePostId(
+    { ok: true, result: reply },
+    event.address.botId,
+    event.address.chatId,
+    null,
+  );
+  if (post && post < event.id)
+    return { event, reply: { post, date: reply.date } };
+}
+
+// Internal, bounded queue metadata, never a Telegram principal. The index
+// holds only its digest and the two independently claimed event fingerprints.
+export type Clarification = Pick<Event, "id" | "date" | "update" | "text"> & {
+  post: number;
+  directReply: boolean;
+};
+export const clarificationKey = (c: Clarification) =>
+  digest([c.id, c.date, c.update, c.text, c.post, c.directReply]);
+export function linked(book: Book, original: Event, c: Clarification) {
+  const answer = book.generalRoutes?.[c.id];
+  const post = book.posts?.[c.id];
+  return (
+    original.id < c.post &&
+    c.post < c.id &&
+    original.update < c.update &&
+    original.date <= c.date &&
+    fresh({ ...original, date: c.date }) &&
+    book.messages[c.post] === null &&
+    book.messages[c.id] === null &&
+    post?.author === "owner" &&
+    post.kind === "text" &&
+    post.at === c.date &&
+    !post.album &&
+    answer?.update === c.update &&
+    answer.claimed === true &&
+    !answer.admitted &&
+    !answer.thread &&
+    book.generalRoutes?.[original.id]?.clarification === clarificationKey(c)
+  );
 }

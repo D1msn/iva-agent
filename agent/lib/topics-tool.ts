@@ -1,4 +1,4 @@
-import { eventOf, fresh } from "./general-event.ts";
+import { eventOf, fresh, linked, type Clarification } from "./general-event.ts";
 import {
   afterTopicRead,
   bindSummary,
@@ -1039,6 +1039,7 @@ export async function forwardCreatedOriginal(
   r: Mutation,
   current: (book: Book, thread: number) => boolean,
   env = process.env,
+  clarification?: Clarification,
 ) {
   try {
     const event = eventOf(original, r.bot, env);
@@ -1064,7 +1065,12 @@ export async function forwardCreatedOriginal(
       r,
       r.address,
       event,
-      (b) => b.latestOwner === event.id && current(b, thread),
+      (b) =>
+        b.latestOwner === (clarification?.id ?? event.id) &&
+        (clarification
+          ? linked(b, event, clarification)
+          : !b.generalRoutes?.[event.id]?.clarification) &&
+        current(b, thread),
     );
     if (!proof || thread !== proof.thread) return denied;
     const live = () =>

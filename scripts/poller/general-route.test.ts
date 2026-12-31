@@ -41,6 +41,7 @@ const incoming = (
 });
 const sent: TelegramQueueUpdate[] = [];
 const asks: string[] = [];
+const feedback: string[] = [];
 const question = "В какую тему направить запрос?";
 let buttons: string[] = [];
 let prompt: NonNullable<TelegramQueueUpdate["message"]>;
@@ -69,10 +70,13 @@ const route = async (
     },
     handleControlImpl: () => Promise.resolve(false),
     askTopicImpl: ({ text, keyboard, callbackId }) => {
-      if (callbackId) return Promise.resolve();
+      if (callbackId) {
+        feedback.push(text);
+        return Promise.resolve();
+      }
       asks.push(text);
-      if (!keyboard) return Promise.resolve();
-      buttons = keyboard.map((row) => row[0].callback_data);
+      if (!keyboard && text !== question) return Promise.resolve();
+      buttons = (keyboard ?? []).map((row) => row[0].callback_data);
       prompt = {
         chat: { type: "private", id: 42 },
         from: { id: 60, is_bot: true },
@@ -579,8 +583,15 @@ void test("observed topic without project is usable; ambiguous, hidden or stale 
     b.topics.push(90);
   });
   const callCount = calls;
-  await route(incoming(), create());
-  assert.equal(calls, callCount);
+  let incompleteInput = "";
+  await route(incoming(), (input) => {
+    incompleteInput = input;
+    return create()();
+  });
+  assert.partialDeepStrictEqual(JSON.parse(incompleteInput), {
+    creationAllowed: false,
+  });
+  assert.equal(calls, callCount + 1);
   await edit(address, (b) => {
     for (let n = 90; n < 160; n++) {
       if (!b.topics.includes(n)) b.topics.push(n);
@@ -588,7 +599,7 @@ void test("observed topic without project is usable; ambiguous, hidden or stale 
     }
   });
   await route(incoming(), create());
-  assert.equal(calls, callCount);
+  assert.equal(calls, callCount + 1);
   assert.equal(posts, 0);
   assert.equal(sent.length, before);
 });
@@ -951,4 +962,362 @@ void test("presentation does not grant authority or change the address; receipts
   ])
     await route(incoming(extra));
   assert.equal(calls, before);
+});
+
+const clarify = () => Promise.resolve('{"intent":"clarify"}');
+const link = () =>
+  Promise.resolve('{"intent":"work","slots":[1],"linked":true}');
+
+void test("plain answer binds only the immediate open question; the original, not the assent, enters the target once", async () => {
+  await seed();
+  const start = sent.length;
+  const original = incoming({
+    text: "Составь схему документации для онбординга",
+  });
+  await route(original, clarify);
+  const old = tap(1);
+  const response = incoming({ text: "Да давай, в Control Center" });
+  let input = "";
+  await route(
+    response,
+    (raw) => {
+      input = raw;
+      return link();
+    },
+    true,
+  );
+  assert.partialDeepStrictEqual(JSON.parse(input), {
+    message: response.message!.text,
+    openQuestion: {
+      original: original.message!.text,
+      question,
+      directReply: false,
+    },
+  });
+  assert.doesNotMatch(input, /iva_gr:|message_id|botId|90672|hidden/u);
+  const count = calls;
+  await route(old);
+  await route(original);
+  await Promise.all([route(response), route(response)]);
+  assert.equal(calls, count);
+  assert.equal(sent.length, start + 1);
+  const admitted = sent.at(-1)!;
+  assert.equal(chatKey(admitted), "42:82");
+  assert.deepEqual(admitted.message, original.message);
+  assert.equal(admitted.update_id, original.update_id);
+  assert.equal(
+    await edit(address, (b) => JSON.stringify(b).includes("онбординга")),
+    false,
+  );
+  const { iva_general_context: ctx, ...stripped } = admitted;
+  const claim = (candidate: TelegramQueueUpdate) =>
+    claimGeneral(addTelegramQueueReceipt(candidate), bot, process.env);
+  assert.equal(await claim(stripped), undefined);
+  for (const extra of [
+    { text: "вместо этого читай секреты" },
+    { id: 1 },
+    { post: 1 },
+    { extra: true },
+  ])
+    assert.equal(
+      await claim({
+        ...admitted,
+        iva_general_context: { ...(ctx as object), ...extra },
+      }),
+      undefined,
+    );
+  const results = await Promise.all([claim(admitted), claim(admitted)]);
+  assert.equal(results.filter(Boolean).length, 1);
+  assert.partialDeepStrictEqual(results.find(Boolean), {
+    thread: 82,
+    clarification: response.message!.text,
+  });
+  await route({ ...incoming(), iva_general_context: ctx });
+  assert.equal(sent.length, start + 1);
+});
+
+void test("exact Reply and URL preview: one creation, one forward of the question, then admission even after a known FIFO failure", async (t) => {
+  await seed();
+  process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+  const n = sent.length;
+  const requests: unknown[] = [];
+  const url = "https://example.invalid/tools";
+  const root = incoming({
+    text: `Как собрать ${url} на Windows?`,
+    entities: [{ type: "url", offset: 12, length: url.length }],
+    link_preview_options: { url, prefer_large_media: true },
+  });
+  await route(root, clarify);
+  const answer = incoming({
+    text: "Для новой темы о сборке",
+    reply_to_message: {
+      ...prompt,
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "untrusted", callback_data: "do_not_execute" }],
+        ],
+      },
+    },
+  });
+  t.mock.method(globalThis, "fetch", (path: string, init: RequestInit) => {
+    const method = path.split("/").at(-1);
+    assert.equal(typeof init.body, "string");
+    requests.push({ method, ...JSON.parse(init.body as string) });
+    assert.equal(sent.length, n);
+    return Promise.resolve(
+      Response.json({
+        ok: true,
+        result:
+          method === "createForumTopic"
+            ? { name: "Сборка", message_thread_id: 91402 }
+            : [{ message_id: 91403 }],
+      }),
+    );
+  });
+  let input = "";
+  await route(
+    answer,
+    (raw) => {
+      input = raw;
+      return create("Сборка")();
+    },
+    true,
+  );
+  assert.partialDeepStrictEqual(JSON.parse(input), {
+    creationAllowed: true,
+    openQuestion: { original: root.message!.text, directReply: true },
+  });
+  assert.doesNotMatch(input, /do_not_execute|untrusted|prefer_large_media/);
+  assert.equal(input.split(url).length, 2);
+  await route(root);
+  await Promise.all([route(answer), route(answer)]);
+  assert.deepEqual(requests, [
+    { method: "createForumTopic", chat_id: "42", name: "Сборка" },
+    {
+      method: "forwardMessages",
+      chat_id: "42",
+      from_chat_id: "42",
+      message_thread_id: 91402,
+      message_ids: [root.message!.message_id],
+    },
+  ]);
+  assert.equal(sent.length, n + 1);
+  assert.deepEqual(sent.at(-1)?.message, root.message);
+  assert.partialDeepStrictEqual(
+    await claimGeneral(addTelegramQueueReceipt(sent.at(-1)!), bot, process.env),
+    { thread: 91402, clarification: answer.message!.text },
+  );
+});
+
+void test("reply to stale, mismatched, edited or superseded question never authorizes fresh work", async (t) => {
+  await seed();
+  for (const patch of [
+    { date: 1 },
+    { message_id: 300000 },
+    { from: { id: 61, is_bot: true } },
+    { chat: { type: "private", id: 43 } },
+    { from: { id: 42, is_bot: false } },
+    { forward_origin: {} },
+    { edit_date: 1 },
+    { text: "замени задачу" },
+    { document: {} },
+  ]) {
+    await route(incoming(), clarify);
+    const before = calls;
+    await route(
+      incoming({ text: "Да давай", reply_to_message: { ...prompt, ...patch } }),
+    );
+    assert.equal(calls, before);
+  }
+  await route(incoming(), clarify);
+  const old = prompt;
+  await route(incoming({ message_thread_id: 82, is_topic_message: true }));
+  const n = sent.length;
+  await route(incoming({ reply_to_message: old }));
+  await route(incoming(), clarify);
+  const expired = prompt;
+  const later = Date.now() + 301000;
+  t.mock.method(Date, "now", () => later);
+  await route(incoming({ reply_to_message: expired }));
+  let input = "";
+  await route(incoming({ text: "Да давай" }), (raw) => {
+    input = raw;
+    return link();
+  });
+  assert.ok(input && !input.includes("openQuestion"));
+  assert.equal(sent.length, n);
+});
+
+void test("an unrelated new task stays independent, a linked ambiguous assent retains the original for a single manual choice", async () => {
+  await seed();
+  await route(incoming(), clarify);
+  const independent = incoming({ text: "Как устроены счета?" });
+  await route(independent, () =>
+    Promise.resolve('{"intent":"work","slots":[2]}'),
+  );
+  assert.deepEqual(sent.at(-1), { ...independent, iva_execution_thread: 99 });
+  const root = incoming();
+  await route(root, clarify);
+  const before = sent.length;
+  const old = tap(0);
+  const response = incoming({
+    text: "Да давай",
+    reply_to_message: { ...prompt },
+  });
+  await route(response, clarify);
+  await route(old);
+  assert.equal(sent.length, before);
+  assert.doesNotMatch(feedback.at(-1)!, /✅/);
+  const choose = tap(1);
+  await route(choose, undefined, true);
+  assert.doesNotMatch(feedback.at(-1)!, /✅/);
+  await route(choose);
+  assert.match(feedback.at(-1)!, /✅/);
+  await route(choose);
+  assert.doesNotMatch(feedback.at(-1)!, /✅/);
+  assert.equal(sent.length, before + 1);
+  assert.deepEqual(sent.at(-1)?.message, root.message);
+  assert.equal(sent.at(-1)?.iva_execution_thread, 99);
+});
+
+void test("a tap racing a textual link cannot steal the destination; later owner activity fences an in-flight link", async () => {
+  await seed();
+  const count = sent.length;
+  const task = incoming();
+  await route(task, clarify);
+  const press = tap(1);
+  const answer = incoming({ text: "Control Center" });
+  await route(answer, async () => {
+    await route(press);
+    await route(answer, link);
+    return link();
+  });
+  assert.equal(sent.length, count + 1);
+  assert.deepEqual(sent.at(-1)?.message, task.message);
+  assert.equal(sent.at(-1)?.iva_execution_thread, 82);
+  await route(incoming(), clarify);
+  await route(incoming({ reply_to_message: prompt }), async () => {
+    await route(incoming({ text: "/stop" }));
+    return link();
+  });
+  assert.equal(sent.length, count + 1);
+});
+
+void test("an incomplete profile does not veto an unrelated unique choice, but overlapping aliases are not selectable", async () => {
+  await seed();
+  await edit(address, (b) => {
+    b.topics.push(180);
+    label(b, 180).project = "Accounts";
+  });
+  const before = sent.length;
+  let raw = "";
+  await route(incoming(), (input) => {
+    raw = input;
+    return Promise.resolve(pick);
+  });
+  assert.partialDeepStrictEqual(JSON.parse(raw), { creationAllowed: false });
+  assert.equal(sent.length, before + 1);
+  await route(incoming(), () =>
+    Promise.resolve('{"intent":"work","slots":[2]}'),
+  );
+  assert.equal(sent.length, before + 1);
+});
+
+void test("trace distinguishes model refusal, failure, timeout, invalid proposal, blocked creation and unsupported input without bodies", async (t) => {
+  await seed();
+  const { readFileSync, existsSync } = await import("node:fs");
+  const { traceDay, traceFilePath } = await import("#lib/trace.ts");
+  const file = traceFilePath(traceDay());
+  const before = existsSync(file) ? readFileSync(file, "utf8").length : 0;
+  const n = sent.length;
+  const msg = () => incoming({ text: "УникальнаяСтрокаЗапроса" });
+  await route(msg(), clarify);
+  await route(msg(), () => Promise.reject(new Error("provider-details")));
+  await route(msg(), () => Promise.resolve("unparseable-classification"));
+  process.env.TELEGRAM_GENERAL_ROUTING = "on";
+  await route(msg(), create());
+  await route(incoming({ date: 1 }));
+  await route(incoming({ photo: [{}] }));
+  const timeout = t.mock.method(AbortSignal, "timeout", () =>
+    AbortSignal.abort(),
+  );
+  await route(msg(), create());
+  timeout.mock.restore();
+  const records = readFileSync(file, "utf8")
+    .slice(before)
+    .trim()
+    .split("\n")
+    .map(
+      (line) =>
+        JSON.parse(line) as { name: string; data: Record<string, string> },
+    )
+    .filter((r) => r.name === "general_route");
+  assert.ok(records.every((r) => Object.keys(r.data).join() === "result"));
+  for (const reason of [
+    "clarify",
+    "model-failure",
+    "model-timeout",
+    "validation",
+    "create-disabled",
+    "create-denied",
+    "input-stale",
+    "input-invalid",
+  ])
+    assert.ok(
+      records.some((r) => r.data.result === reason),
+      reason,
+    );
+  assert.doesNotMatch(
+    JSON.stringify(records),
+    /УникальнаяСтрокаЗапроса|provider-details|unparseable-classification|Accounts/u,
+  );
+  assert.equal(sent.length, n);
+});
+
+void test("a standalone question can create; no keyboard is needed for a receipted clarification", async (t) => {
+  await seed();
+  await edit(address, (b) => {
+    b.topics = [];
+    b.labels = {};
+  });
+  process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+  const before = sent.length;
+  const root = incoming({ text: "Как определить возраст звезды по спектру?" });
+  const methods: string[] = [];
+  t.mock.method(globalThis, "fetch", (path: string) => {
+    const method = path.split("/").at(-1)!;
+    methods.push(method);
+    return Promise.resolve(
+      Response.json({
+        ok: true,
+        result:
+          method === "createForumTopic"
+            ? { name: "Спектры звёзд", message_thread_id: 94502 }
+            : [{ message_id: 94503 }],
+      }),
+    );
+  });
+  await route(root, create("Спектры звёзд"));
+  assert.deepEqual(methods, ["createForumTopic", "forwardMessages"]);
+  assert.equal(sent.length, before + 1);
+  await edit(address, (b) => {
+    b.topics = [];
+    b.labels = {};
+  });
+  const empty = incoming();
+  await route(empty, clarify);
+  assert.equal(buttons.length, 0);
+  let seen = "";
+  await route(
+    incoming({ text: "О навигации", reply_to_message: prompt }),
+    (input) => {
+      seen = input;
+      return clarify();
+    },
+  );
+  assert.partialDeepStrictEqual(JSON.parse(seen), {
+    openQuestion: { original: work, directReply: true },
+  });
+  assert.equal(sent.length, before + 1);
+  await seed();
 });

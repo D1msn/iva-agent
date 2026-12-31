@@ -289,7 +289,8 @@ export async function preparePeerBotWebhookRequest(
   }
   if (
     isRecord(body) &&
-    Object.hasOwn(body, "iva_execution_thread") &&
+    (Object.hasOwn(body, "iva_execution_thread") ||
+      Object.hasOwn(body, "iva_general_context")) &&
     !options.internalRoute
   )
     return {

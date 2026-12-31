@@ -65,10 +65,12 @@ export type Book = {
   labels?: Record<string, Label>;
   pending?: Reservation[];
   latestOwner?: number;
+  previousOwner?: number;
   generalRoutes?: Record<
     string,
     {
       fingerprint: string;
+      clarification?: string;
       update: number;
       thread?: number;
       stamp?: string;
@@ -229,6 +231,7 @@ export async function edit<T>(
       !book.topics.every(named) ||
       new Set(book.topics).size !== book.topics.length ||
       (book.latestOwner !== undefined && !positive(book.latestOwner)) ||
+      (book.previousOwner !== undefined && !positive(book.previousOwner)) ||
       (book.generalRoutes !== undefined &&
         (!isRecord(book.generalRoutes) ||
           !Object.entries(book.generalRoutes).every(
@@ -241,6 +244,9 @@ export async function edit<T>(
               r.update < 2 ** 52 &&
               typeof r.fingerprint === "string" &&
               /^[a-f0-9]{64}$/u.test(r.fingerprint) &&
+              (r.clarification === undefined ||
+                (typeof r.clarification === "string" &&
+                  /^[a-f0-9]{64}$/u.test(r.clarification))) &&
               (r.thread === undefined
                 ? r.stamp === undefined
                 : named(r.thread) &&
