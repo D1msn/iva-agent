@@ -175,6 +175,66 @@ void test("Reminder records an iva:next failure even when the last part succeeds
   assert.equal(row.error, "HTTP 400");
 });
 
+for (const failure of ["empty receipt", "partial refusal"] as const) {
+  void test(`Reminder: ${failure} survives a locked fact table without success or replay`, async () => {
+    await firedRow({ id: "555", threadId: "83" });
+    const at = NOW + 31 * 60_000;
+    await closeAbandoned(at);
+    const { sendBackgroundTelegram } = await import("../lib/telegram-send.ts");
+    const { runTurn, prompts } = turn(
+      "completed",
+      failure === "empty receipt" ? "one" : "one<!-- iva:next -->two",
+    );
+    const calls: unknown[] = [];
+    const send: typeof sendBackgroundTelegram = (bot, chat, text, options) =>
+      sendBackgroundTelegram(bot, chat, text, {
+        ...options,
+        sleep: () => assert.fail("no transient retry"),
+        fetchImpl: (_url, init) => {
+          assert.ok(typeof init?.body === "string");
+          calls.push(JSON.parse(init.body));
+          if (failure === "empty receipt")
+            return Promise.resolve(Response.json({ ok: true, result: {} }));
+          return Promise.resolve(
+            calls.length === 1
+              ? Response.json({
+                  ok: true,
+                  result: {
+                    message_id: 35,
+                    chat: { id: 555, type: "private" },
+                    message_thread_id: 83,
+                  },
+                })
+              : Response.json({ ok: false, error_code: 403 }, { status: 403 }),
+          );
+        },
+      });
+    const wiring = { send, runTurn, now: () => at };
+    const locked = deps({
+      ...wiring,
+      recordDelivery: () => Promise.reject(new Error("store is locked")),
+    });
+    assert.equal(await runReminderFire("r1", locked, "abandoned"), 1);
+    assert.equal((await list())[0]?.delivered, null);
+    assert.equal((await claimAbandonedRetry("r1", NOW)).delivered, false);
+    assert.equal(await runReminderFire("r1", deps(wiring), "abandoned"), 1);
+    assert.equal(await runReminderFire("r1", deps(wiring), "abandoned"), 0);
+    const [row] = await list();
+    assert.equal(row.delivered, false);
+    assert.match(row.error ?? "", /unconfirmed|unknown|partial/u);
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(
+      calls,
+      (failure === "empty receipt" ? ["one"] : ["one", "two"]).map((text) => ({
+        chat_id: "555",
+        message_thread_id: "83",
+        parse_mode: "HTML",
+        text,
+      })),
+    );
+  });
+}
+
 void test("Reminder treats only iva:next separators as a missing reply", async () => {
   await firedRow();
   const { calls, send } = makeSend();

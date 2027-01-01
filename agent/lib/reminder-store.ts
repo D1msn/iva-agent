@@ -284,7 +284,7 @@ function abandonedRetryFile(file: string): string {
 type AbandonedRetryEntry = {
   readonly firedAt: number;
   readonly attempts: number;
-  readonly delivered?: true;
+  readonly delivered?: boolean;
 };
 
 function loadAbandonedRetries(
@@ -306,7 +306,9 @@ function loadAbandonedRetries(
         entries[id] = {
           firedAt: value.firedAt,
           attempts: value.attempts,
-          ...(value.delivered === true ? { delivered: true } : {}),
+          ...(typeof value.delivered === "boolean"
+            ? { delivered: value.delivered }
+            : {}),
         };
       }
     }
@@ -343,7 +345,7 @@ export async function claimAbandonedRetry(
 ): Promise<{
   readonly attempt: number;
   readonly exhausted: boolean;
-  readonly delivered?: true;
+  readonly delivered?: boolean;
 }> {
   const retryFile = abandonedRetryFile(file);
   return mutate(retryFile, async () => {
@@ -352,9 +354,13 @@ export async function claimAbandonedRetry(
     if (
       existing !== undefined &&
       existing.firedAt === firedAt &&
-      existing.delivered === true
+      existing.delivered !== undefined
     ) {
-      return { attempt: existing.attempts, exhausted: false, delivered: true };
+      return {
+        attempt: existing.attempts,
+        exhausted: false,
+        delivered: existing.delivered,
+      };
     }
     const previous =
       existing !== undefined && existing.firedAt === firedAt
@@ -370,25 +376,22 @@ export async function claimAbandonedRetry(
   });
 }
 
-/** Текст повтора уже принят Telegram, но факт не лёг в таблицу: следующий тик не шлёт второй раз. */
-export function isAbandonedRetryDelivered(
+// A terminal mark is scoped to one firing, not just its id. Old files only
+// used true. False forbids replay of a partial or uncertain send; it is NOT
+// evidence of successful delivery. Absence alone allows another attempt.
+export function abandonedRetryOutcome(
   id: string,
   firedAt: number,
   file = reminderFile(),
-): boolean {
-  const entries = loadAbandonedRetries(abandonedRetryFile(file));
-  const existing = entries?.[id];
-  return (
-    existing !== undefined &&
-    existing.firedAt === firedAt &&
-    existing.delivered === true
-  );
+): boolean | undefined {
+  const existing = loadAbandonedRetries(abandonedRetryFile(file))?.[id];
+  return existing?.firedAt === firedAt ? existing.delivered : undefined;
 }
 
-/** Помечает, что текст повтора уже доставлен в Telegram, пока запись факта не удалась. */
-export async function markAbandonedRetryDelivered(
+export async function markAbandonedRetryOutcome(
   id: string,
   firedAt: number,
+  delivered: boolean,
   file = reminderFile(),
 ): Promise<void> {
   const retryFile = abandonedRetryFile(file);
@@ -399,7 +402,7 @@ export async function markAbandonedRetryDelivered(
       existing !== undefined && existing.firedAt === firedAt
         ? existing.attempts
         : 1;
-    entries[id] = { firedAt, attempts, delivered: true };
+    entries[id] = { firedAt, attempts, delivered };
     await writeAbandonedRetries(retryFile, entries);
   });
 }

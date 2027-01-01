@@ -45,11 +45,11 @@ import {
 } from "#lib/telegram-turn-start.ts";
 import {
   ABANDONED_RETRY_LIMIT,
+  abandonedRetryOutcome,
   claimAbandonedRetry,
   clearAbandonedRetry,
-  isAbandonedRetryDelivered,
   list,
-  markAbandonedRetryDelivered,
+  markAbandonedRetryOutcome,
   needsAbandonedRetry,
   reminderContent,
   reminderPreflight,
@@ -170,8 +170,12 @@ type Outcome = {
   readonly wake?: { readonly reason: string; readonly done?: string };
 };
 
-/** Итог отправки: причина есть, только если Telegram отказал. */
-type Sent = { readonly noReplay?: boolean; readonly delivered: boolean; readonly error: string | null };
+/** Only complete success is delivery. A partial or unknown send also forbids replay. */
+type Sent = {
+  readonly noReplay?: boolean;
+  readonly delivered: boolean;
+  readonly error: string | null;
+};
 
 /**
  * Запись в состояние чата — вспомогательный след хода: её сбой (лок, диск) не должен ронять
@@ -651,8 +655,10 @@ async function deliver(
       trace: { ...trace, source: "reminder" },
       ...(beforeAttempt === undefined ? {} : { beforeAttempt }),
     });
-    if (!result.ok) errors.push(result.error);
-    if (result.outcomeUnknown || result.messageIds?.length) noReplay = true;
+    if (!result.ok || result.outcomeUnknown)
+      errors.push(result.error || "delivery outcome unknown");
+    if (result.ok || result.outcomeUnknown || result.messageIds?.length)
+      noReplay = true;
   }
   const error = errors.length ? errors.join("; ") : null;
   const sent = { delivered: error === null, error, noReplay };
@@ -774,7 +780,28 @@ async function fireRow(row: Reminder, deps: Wiring): Promise<void> {
     return;
   }
   const sent = await deliver(row, routed.target, outcome.parts, deps, outcome.trace);
-  await recordFact(row, sent, reason(outcome, sent), deps);
+  await recordSent(row, sent, reason(outcome, sent), deps);
+}
+
+// A busy fact table must not turn a partial/unknown send into a fresh job.
+// Persist only the terminal bit in the existing retry journal, never API text.
+async function recordSent(
+  row: Reminder,
+  sent: Sent,
+  error: string | null,
+  deps: Wiring,
+): Promise<boolean> {
+  const recorded = await recordFact(row, sent, error, deps);
+  if (!recorded && sent.noReplay && row.firedAt !== null) {
+    try {
+      await markAbandonedRetryOutcome(row.id, row.firedAt, sent.delivered);
+    } catch (failure) {
+      deps.log(
+        `reminders: ${row.id} delivery mark not recorded: ${message(failure)}`,
+      );
+    }
+  }
+  return recorded;
 }
 
 /**
@@ -794,23 +821,17 @@ async function retryAbandoned(id: string, deps: Wiring): Promise<number> {
     return 0;
   }
   const firedAt = row.firedAt;
-  const finishDelivered = async (): Promise<number> => {
-    deps.log(
-      `reminders: ${row.id} abandoned retry already delivered, recording fact without re-sending`,
-    );
-    const recorded = await recordFact(
-      row,
-      { delivered: true, error: null },
-      null,
-      deps,
-    );
-    if (!recorded) return 1;
+  const finishMarked = async (delivered: boolean): Promise<number> => {
+    deps.log(`reminders: ${row.id} recording fact without re-sending`);
+    const error = delivered
+      ? null
+      : "delivery outcome unknown or partial; not replayed";
+    if (!(await recordFact(row, { delivered, error }, error, deps))) return 1;
     await clearAbandonedRetry(row.id);
-    return 0;
+    return delivered ? 0 : 1;
   };
-  if (isAbandonedRetryDelivered(row.id, firedAt)) {
-    return finishDelivered();
-  }
+  const marked = abandonedRetryOutcome(row.id, firedAt);
+  if (marked !== undefined) return finishMarked(marked);
   if (shouldSkipAbandonedRetry(row, deps.now())) {
     deps.log(
       `reminders: ${row.id} abandoned retry skipped: next scheduled run is closer than half its interval`,
@@ -828,9 +849,7 @@ async function retryAbandoned(id: string, deps: Wiring): Promise<number> {
   }
 
   const claim = await claimAbandonedRetry(row.id, firedAt);
-  if (claim.delivered) {
-    return finishDelivered();
-  }
+  if (claim.delivered !== undefined) return finishMarked(claim.delivered);
   if (claim.exhausted) {
     const reasonText = `abandoned: failed after ${ABANDONED_RETRY_LIMIT} retries`;
     deps.log(`reminders: ${row.id} ${reasonText}`);
@@ -932,27 +951,11 @@ async function retryAbandoned(id: string, deps: Wiring): Promise<number> {
     await clearAbandonedRetry(row.id);
     return 0;
   }
-  if (!sent.delivered) {
-    // A replay of this whole job could duplicate a confirmed or uncertain part.
-    if (sent.noReplay) {
-      if (await recordFact(row, sent, sent.error, deps)) await clearAbandonedRetry(row.id);
-      return 1;
-    }
+  if (!sent.delivered && !sent.noReplay)
     return recordRetryFailure(sent.error ?? "delivery failed");
-  }
-  const recorded = await recordFact(row, sent, null, deps);
-  if (!recorded) {
-    try {
-      await markAbandonedRetryDelivered(row.id, firedAt);
-    } catch (error) {
-      deps.log(
-        `reminders: ${row.id} abandoned retry delivery mark not recorded: ${message(error)}`,
-      );
-    }
-    return 1;
-  }
+  if (!(await recordSent(row, sent, sent.error, deps))) return 1;
   await clearAbandonedRetry(row.id);
-  return 0;
+  return sent.delivered ? 0 : 1;
 }
 
 /** Строка срабатывания или код выхода: чужой id и нечитаемая таблица заканчивают ребёнка. */

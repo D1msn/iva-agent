@@ -238,7 +238,9 @@ void test("ReminderLifecycle TextNeverRunsTurn: exact-second cron through a real
 globalThis.fetch = async (input, init) => {
   if (!String(input).startsWith("https://api.telegram.org/")) throw new Error("TextNeverRunsTurn: unexpected request: " + String(input));
   appendFileSync(process.env.REMINDER_WIRE, JSON.stringify({ at: Number(process.hrtime.bigint()), body: JSON.parse(init.body) }) + "\\n");
-  return new Response('{"ok":true,"result":{}}', { status: 200 });
+  return Response.json({ ok: true, result: {
+    message_id: 35, chat: { id: 555, type: "private" }, from: { id: 66, is_bot: true },
+  } });
 };
 `,
   );
@@ -254,7 +256,7 @@ globalThis.fetch = async (input, init) => {
           HOME: process.env.HOME,
           TMPDIR: process.env.TMPDIR,
           ASSISTANT_DATA_DIR: data,
-          TELEGRAM_BOT_TOKEN: "fixture",
+          TELEGRAM_BOT_TOKEN: "66:fixture",
           TELEGRAM_DIGEST_CHAT_ID: "555",
           IVA_TEST_NOW: new Date(due).toISOString(),
           REMINDER_WIRE: sendLog,
@@ -267,8 +269,16 @@ globalThis.fetch = async (input, init) => {
   const wire = readFileSync(sendLog, "utf8")
     .trim()
     .split("\n")
-    .map((line) => JSON.parse(line) as { at: number; body: { text: string } });
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          at: number;
+          body: { text: string; chat_id: string; message_thread_id?: string };
+        },
+    );
   assert.equal(wire.length, 1);
+  assert.equal(wire[0].body.chat_id, "555");
+  assert.equal(wire[0].body.message_thread_id, undefined);
   assert.equal(wire[0].body.text, "готовый текст");
   const delay = next.getTime() - due + (wire[0].at - started) / 1_000_000;
   t.diagnostic(`transport started ${delay.toFixed(3)}ms after the due point`);
