@@ -9,10 +9,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import type {
-  TelegramApiResponse,
-  TelegramHandle,
+import {
+  TelegramSendError,
+  type TelegramApiResponse,
+  type TelegramHandle,
 } from "eve/channels/telegram";
+import { freePort } from "./lib/eve-app.ts";
+import { listAgentWakes } from "../agent/lib/agent-wake.ts";
 import { sendThroughOutbox } from "../agent/lib/outbox.ts";
 import { richRepliesMode } from "../agent/lib/telegram-rich-replies.ts";
 
@@ -21,7 +24,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "iva-rich-replies-data-"));
 process.env.ASSISTANT_DATA_DIR = dataDir;
 process.env.ASSISTANT_VAULT_DIR = vault;
 process.env.TELEGRAM_ALLOWED_USER_IDS = "9";
-process.env.TELEGRAM_BOT_TOKEN = `bot-${randomUUID()}`;
+process.env.TELEGRAM_BOT_TOKEN = `424242:${randomUUID()}`;
 process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN = `webhook-${randomUUID()}`;
 process.env.TELEGRAM_BOT_USERNAME = "my_bot";
 process.env.AGENT_LANGUAGE = "en";
@@ -77,8 +80,11 @@ type WiringAdapter = {
 
 type WiringCall = { readonly method: string; readonly body: unknown };
 
-// Двойник Bot API: все вызовы канала видны по имени метода, ответы успешны.
-function installBotApiDouble(calls: WiringCall[]): () => void {
+// Двойник Bot API: записываем все попытки, даже если соединение не установлено.
+function installBotApiDouble(
+  calls: WiringCall[],
+  failure: () => "reset" | "refused" | undefined,
+): () => void {
   const original = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     // eslint-disable-next-line @typescript-eslint/no-base-to-string -- preserve the original mock's exact String coercion.
@@ -93,9 +99,27 @@ function installBotApiDouble(calls: WiringCall[]): () => void {
           )
         : undefined,
     });
+    const fault = failure();
+    if (fault === "refused")
+      return original(`http://127.0.0.1:${await freePort()}/`);
+    if (fault === "reset")
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("read ECONNRESET"), {
+          code: "ECONNRESET",
+        }),
+      });
+    const sent = calls.at(-1)?.body as {
+      chat_id: string;
+      message_thread_id?: number;
+    };
     return Response.json({
       ok: true,
-      result: { message_id: 1, chat: { id: 77, type: "private" } },
+      result: {
+        message_id: calls.length,
+        chat: { id: Number(sent.chat_id), type: "private" },
+        message_thread_id: sent.message_thread_id,
+        from: { id: 424242, is_bot: true },
+      },
     });
   };
   return () => {
@@ -258,7 +282,6 @@ void test("тихий режим сохраняется на rich, HTML и plain
       const result = await fallback.tg.post(body);
       if (first) {
         first = false;
-        const { TelegramSendError } = await import("eve/channels/telegram");
         throw new TelegramSendError({
           ok: false,
           status: 400,
@@ -281,20 +304,37 @@ void test("тихий режим сохраняется на rich, HTML и plain
   );
 });
 
-void test("канал отдаёт режим в транспорт: при auto таблица уходит rich-сообщением", async (t) => {
-  const calls: WiringCall[] = [];
-  t.after(installBotApiDouble(calls));
-
+async function replyContext(
+  chatId: string,
+  sessionId: string,
+  thread: number | null = 82,
+) {
+  process.env.TELEGRAM_ALLOWED_USER_IDS = chatId;
+  const { bind, edit } = await import("../agent/lib/private-topic-book.ts");
+  await edit({ botId: "424242", chatId }, (book) => bind(book, 123, thread));
+  const principal = {
+    authenticator: "telegram-webhook",
+    principalId: `telegram:${chatId}`,
+    principalType: "user" as const,
+    issuer: "telegram",
+    attributes: {
+      chat_id: chatId,
+      chat_type: "private",
+      message_id: "123",
+      user_id: chatId,
+      iva_receiver_bot: "424242",
+      ...(thread ? { message_thread_id: String(thread) } : {}),
+    },
+  };
+  const auth = { current: principal, initiator: principal };
   const channel = (await loadChannel()).default;
   const adapter = (channel as unknown as { adapter: WiringAdapter }).adapter;
   const [{ ContextContainer, contextStorage }, { SessionKey }] =
     await Promise.all([import("eve/core/context"), import("eve/core/context")]);
 
-  const chatId = "77";
-  const sessionId = "rich-replies-wiring";
   const ctx = new ContextContainer();
   ctx.set(SessionKey, {
-    auth: { current: null, initiator: null },
+    auth,
     sessionId,
     turn: { id: "turn_0", sequence: 0 },
   });
@@ -302,16 +342,33 @@ void test("канал отдаёт режим в транспорт: при auto
     ctx,
     session: {
       id: sessionId,
-      auth: { current: null, initiator: null },
-      continuation: { token: `telegram:${chatId}::`, rekey() {} },
+      auth,
+      continuation: {
+        token: `telegram:${chatId}:${thread ?? ""}:`,
+        rekey() {},
+      },
     },
     state: {
       ...adapter.state,
       chatId,
       chatType: "private",
-      messageThreadId: null,
+      messageThreadId: thread,
     },
   });
+
+  return { adapter, contextStorage, ctx, context };
+}
+
+void test("канал: rich в режиме auto, а неизвестная доставка будит агента без сообщения в чат", async (t) => {
+  const calls: WiringCall[] = [];
+  let loseResponse = false;
+  t.after(
+    installBotApiDouble(calls, () => (loseResponse ? "reset" : undefined)),
+  );
+  const { adapter, contextStorage, ctx, context } = await replyContext(
+    "77",
+    "rich-replies-wiring",
+  );
 
   // Таблица — та же разметка, что в тестах шва: режим решает только проводка.
   await contextStorage.run(ctx, () =>
@@ -385,6 +442,153 @@ void test("канал отдаёт режим в транспорт: при auto
     );
     assert.doesNotMatch(JSON.stringify(sent?.body), /iva:silent|Проверяю/u);
   }
+
+  const beforeReset = calls.length;
+  loseResponse = true;
+  t.mock.method(console, "error", () => {});
+  await contextStorage.run(ctx, () =>
+    adapter["message.completed"](
+      {
+        finishReason: "stop",
+        message: TABLE,
+        sequence: 3,
+        stepIndex: 0,
+        turnId: "turn_reset",
+      },
+      context,
+    ),
+  );
+  assert.deepEqual(
+    calls.slice(beforeReset).map((call) => call.method),
+    ["sendRichMessage"],
+  );
+  const wakes = listAgentWakes(dataDir).filter(
+    (row) => row.source === "outbox",
+  );
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0].where, /rich-replies-wiring, turn turn_reset/u);
+  assert.match(wakes[0].reason, /delivery outcome unknown:.*ECONNRESET/u);
+  assert.match(wakes[0].done ?? "", /Do not resend/u);
+});
+
+void test("канал: ECONNREFUSED для rich, HTML и plain будит агента один раз без ошибки в чат", async (t) => {
+  const calls: WiringCall[] = [];
+  t.after(installBotApiDouble(calls, () => "refused"));
+  t.mock.method(console, "error", () => {});
+  const { adapter, contextStorage, ctx, context } = await replyContext(
+    "78",
+    "all-refused",
+  );
+  const message = 'до <tg-emoji emoji-id="123">💡</tg-emoji> после';
+  const before = listAgentWakes(dataDir).length;
+
+  await contextStorage.run(ctx, () =>
+    adapter["message.completed"](
+      {
+        finishReason: "stop",
+        message,
+        sequence: 1,
+        stepIndex: 0,
+        turnId: "turn_refused",
+      },
+      context,
+    ),
+  );
+
+  assert.deepEqual(
+    calls.map(({ method }) => method),
+    ["sendRichMessage", "sendMessage", "sendMessage"],
+  );
+  assert.equal(
+    (calls[0].body as { rich_message: { markdown: string } }).rich_message
+      .markdown,
+    message,
+  );
+  assert.deepEqual(
+    calls.slice(1).map(({ body }) => {
+      const { parse_mode, text } = body as SentBody;
+      return [parse_mode, text];
+    }),
+    [
+      ["HTML", "до 💡 после"],
+      [undefined, "до 💡 после"],
+    ],
+  );
+  const wakes = listAgentWakes(dataDir);
+  assert.equal(wakes.length, before + 1);
+  const wake = wakes.find((row) =>
+    row.where.includes("all-refused, turn turn_refused"),
+  );
+  assert.ok(wake);
+  assert.equal(wake.source, "outbox");
+  assert.match(wake.reason, /plain.*ECONNREFUSED/u);
+  assert.match(wake.done ?? "", /not delivered/u);
+});
+
+void test("канал: частичный отказ доставки будит агента один раз без ошибки в чат", async (t) => {
+  const calls: WiringCall[] = [];
+  t.after(
+    installBotApiDouble(calls, () =>
+      calls.length > 1 ? "refused" : undefined,
+    ),
+  );
+  t.mock.method(console, "error", () => {});
+  const { adapter, contextStorage, ctx, context } = await replyContext(
+    "79",
+    "partially-refused",
+  );
+  const first = "Первая часть. ".repeat(200).trimEnd();
+  const second = "Вторая часть. ".repeat(200).trimEnd();
+  const before = listAgentWakes(dataDir).length;
+
+  await contextStorage.run(ctx, () =>
+    adapter["message.completed"](
+      {
+        finishReason: "stop",
+        message: `${first}\n\n${second}`,
+        sequence: 1,
+        stepIndex: 0,
+        turnId: "turn_partial",
+      },
+      context,
+    ),
+  );
+
+  assert.deepEqual(
+    calls.map(({ method, body }) => {
+      const { parse_mode, text } = body as SentBody;
+      return [method, parse_mode, text];
+    }),
+    [
+      ["sendMessage", "HTML", first],
+      ["sendMessage", "HTML", second],
+      ["sendMessage", undefined, second],
+    ],
+  );
+  const wakes = listAgentWakes(dataDir);
+  assert.equal(
+    wakes.length,
+    before + 1,
+    "частичный отказ должен разбудить агента ровно один раз",
+  );
+  const wake = wakes.find((row) =>
+    row.where.includes("partially-refused, turn turn_partial"),
+  );
+  assert.ok(wake);
+  assert.equal(wake.source, "outbox");
+  assert.equal(wake.recovery?.mode, "audit");
+  assert.deepEqual(wake.telegramOrigin, {
+    chatId: "79",
+    threadId: 82,
+    botId: "424242",
+    isPrimary: true,
+  });
+  assert.match(wake.reason, /plain.*ECONNREFUSED/u);
+  assert.doesNotMatch(wake.reason, /delivery outcome unknown/u);
+  assert.match(
+    wake.done ?? "",
+    /1 message\(s\) confirmed.*only partially delivered/u,
+  );
 });
 
 // Telegram на проводе: callback_data длиннее 64 байт UTF-8 роняет всё rich-сообщение
@@ -572,4 +776,56 @@ void test("отказ Telegram по кнопкам: причина и fellBack �
     "request:sendRichMessage",
     "post:HTML",
   ]);
+});
+
+void test("no fallback for HTTP success without a valid Bot API receipt, or for a proxy error", async () => {
+  const { outboxTransport } = await loadChannel();
+  for (const [status, body] of [
+    [200, { ok: false }],
+    [400, "proxy"],
+    [408, { ok: false }],
+    [503, { ok: false }],
+  ] as const) {
+    const { tg, calls } = telegramDouble();
+    const result = await sendThroughOutbox(
+      "a".repeat(5000),
+      outboxTransport(
+        {
+          ...tg,
+          post: async (data) => {
+            await tg.post(data);
+            throw new TelegramSendError({ status, ok: status === 200, body });
+          },
+        },
+        "auto",
+      ),
+    );
+    assert.equal(result.outcomeUnknown, true);
+    assert.equal(calls.length, 1);
+    assert.equal(result.delivered, 0);
+  }
+});
+void test("a real failure in General does not generate an outbox wake", async (t) => {
+  const calls: WiringCall[] = [];
+  t.after(installBotApiDouble(calls, () => "reset"));
+  const before = listAgentWakes(dataDir).length;
+  const { adapter, contextStorage, ctx, context } = await replyContext(
+    "81",
+    "general",
+    null,
+  );
+  await contextStorage.run(ctx, () =>
+    adapter["message.completed"](
+      {
+        finishReason: "stop",
+        message: TABLE,
+        sequence: 1,
+        stepIndex: 0,
+        turnId: "turn_root",
+      },
+      context,
+    ),
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(listAgentWakes(dataDir).length, before);
 });

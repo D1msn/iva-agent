@@ -5,6 +5,7 @@
 //
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
+import { isDeliveryUpdate } from "./agent-wake-store.ts";
 import { ownerChat } from "../../packages/notification-chat/index.ts";
 import { safeLine } from "./topic-records.ts";
 import { summaryRequest } from "./topic-summary.ts";
@@ -133,6 +134,7 @@ export type TelegramInboundTurn = {
 };
 
 export type TelegramInboundEffects = TelegramMediaEffects & {
+  readonly recovery?: import("./telegram-recovery.ts").Recovery;
   readonly execution?: import("./general-route.ts").ProjectExecution;
   readonly botId?: string;
   readonly selfBotId?: string;
@@ -646,6 +648,22 @@ export async function runTelegramInbound(
   }
 
   const partsRaw = messageParts(raw);
+  // Reserved delivery IDs have no direct webhook path, no owner capabilities,
+  // no automatic continuation and cannot answer a pending question.
+  if (isDeliveryUpdate(Number(message.messageId)) || effects.recovery) {
+    const r = effects.recovery;
+    if (!r || !isDeliveryUpdate(Number(message.messageId)) || partsRaw.length !== 1 ||
+        peerOrigin || effects.execution || effects.botId || r.origin.botId !== selfBotId ||
+        r.origin.chatId !== message.chat.id || userId !== message.chat.id ||
+        message.chat.type !== "private" || message.messageThreadId !== r.origin.threadId) return null;
+    const principal = buildAuth(message, undefined, null, true);
+    if (!principal) return null;
+    principal.principalType = "service";
+    principal.attributes.iva_turn = "outbox";
+    principal.attributes.iva_recovery = JSON.stringify(r);
+    delete principal.attributes.iva_session_limit_auto_continue;
+    return {auth: principal, routing: {isMentioned:false, useBotReply:false, separateTurn:true}};
+  }
   const media = mediaFromRaw(raw);
   const readings = partsRaw.map((partRaw) =>
     partsRaw.length === 1
@@ -904,8 +922,13 @@ export async function runTelegramInbound(
   }
 
   // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
-  const auth = () =>
-    buildAuth(message, effects.botId, peerOrigin, untrustedSource);
+  const auth = () => {
+    const principal = buildAuth(message, effects.botId, peerOrigin, untrustedSource);
+    if (principal && selfBotId && !effects.botId && !isGroupChat &&
+       (effects.execution || message.messageThreadId !== undefined))
+      principal.attributes.iva_receiver_bot = selfBotId;
+    return principal;
+  };
   const publicPosts = () =>
     partsRaw.flatMap((part, i) => {
       if (

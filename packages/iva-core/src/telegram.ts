@@ -546,10 +546,20 @@ function toMessageResult(body: unknown): TelegramMessageResult {
   };
 }
 
-export class TelegramSendError extends Error {
+/** A response was received. Only an explicit Bot API rejection permits a fallback. */
+export class TelegramSendRejected extends Error {
+  readonly status: number;
+
+  constructor(status: number, body: unknown) {
+    super(`Telegram sendMessage failed with HTTP ${status}: ${JSON.stringify(body)}`);
+    this.status = status;
+  }
+}
+
+export class TelegramSendError extends TelegramSendRejected {
   readonly response: TelegramApiResponse;
   constructor(response: TelegramApiResponse) {
-    super(`Telegram sendMessage failed with HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+    super(response.status, response.body);
     this.response = response;
   }
 }

@@ -80,6 +80,9 @@ import { hasRichButtons } from "../lib/telegram-format.js";
 import {
   parseTelegramDelivery,
   parseTelegramQuiet,
+  telegramSendDidNotConnect,
+  telegramSendNetworkCode,
+  telegramSendStatusUnknown,
 } from "../lib/telegram-delivery.js";
 import {
   TELEGRAM_RICH_REPLIES,
@@ -113,6 +116,12 @@ import {
   retireProgressMessage,
 } from "../lib/telegram-draft.ts";
 import { notifyTelegramFailure } from "../lib/telegram-failure-notice.js";
+import { wakeAgent } from "../lib/agent-wake.ts";
+import {
+  outboxKey,
+  recoveryForReply,
+  currentRecovery,
+} from "../lib/telegram-recovery.ts";
 import { rememberTurnQuestion, turnQuestion } from "../lib/turn-question.js";
 // Состояние «идёт ли ход» — per-chat файлы data/run-status.d с мостом telegram-poll.mjs:
 // мост по ним буферизует входящие, канал хранит sessionId/turnId для отмены.
@@ -149,6 +158,7 @@ import {
   TELEGRAM_ACCEPTANCE_ROUTE,
   wrapTelegramQueueOnMessage,
   acceptedProject,
+  acceptedRecovery,
   telegramTurnPolicy,
 } from "../lib/telegram-acceptance.js";
 import {
@@ -167,25 +177,48 @@ import {
 
 // Only an explicit Bot API rejection can authorize a different rendering.
 const refused = (status: number, body: unknown) =>
-  status >= 400 &&
-  status < 500 &&
-  status !== 408 &&
+  Number.isInteger(status) &&
+  !telegramSendStatusUnknown(status) &&
   isRecord(body) &&
   body.ok === false;
 const uncertain: OutboxAck = {
   ok: false,
   retryPlain: false,
   stop: true,
+  outcomeUnknown: true,
   error: "Telegram delivery unconfirmed",
 };
-const restricted: OutboxAck = {
+const restricted = {
   ok: false,
   retryPlain: false,
   stop: true,
   error: "BOT_ACCESS_RESTRICTED",
-};
+} satisfies OutboxAck;
 const accessRestricted = (error: unknown) =>
   /\bBOT_ACCESS_RESTRICTED\b/u.test(String(error));
+
+// Never use a lost response or a malformed refusal as permission to resend.
+function failedSend(method: string, err: unknown, html = false): OutboxAck {
+  if (accessRestricted(err)) return restricted;
+  const response = err instanceof TelegramSendError ? err.response : undefined;
+  const code = telegramSendNetworkCode(err);
+  const unsent = !response && telegramSendDidNotConnect(code);
+  const status = response?.status;
+  const outcomeUnknown = response
+    ? !refused(response.status, response.body)
+    : !unsent;
+  const error = `${method}: ${code ?? (status ? `HTTP ${status}` : "unconfirmed")}`;
+  console.error(
+    `[telegram] ${outcomeUnknown ? "delivery outcome unknown: " : ""}${error}`,
+  );
+  return {
+    ok: false,
+    error,
+    retryPlain: html && !outcomeUnknown && (status === 400 || unsent),
+    outcomeUnknown,
+    stop: outcomeUnknown || status === 401 || status === 403 || status === 429,
+  };
+}
 
 function stopped(state: TelegramChannelState) {
   return blockedByDiscussion(
@@ -201,7 +234,8 @@ function stopped(state: TelegramChannelState) {
  * records delivery failures, and preserves the requested quiet-delivery mode.
  */
 // Что и в каком виде отдавать, решает шов (agent/lib/outbox.ts).
-// Stop всего хвоста — при остановке обсуждения или явном запрете Telegram.
+// Канал не обрывает хвост при подтверждённом отказе одного HTML-чанка.
+// Неизвестный исход, напротив, останавливает весь ответ в Outbox.
 // При TELEGRAM_RICH_REPLIES=never ключа sendRich в транспорте нет вовсе, и шов
 // (agent/lib/outbox.ts) сам уходит HTML-путём.
 type ConfirmedPost = (raw: unknown, fallback: string) => void | Promise<void>;
@@ -285,7 +319,12 @@ export function outboxTransport(
       )
     )
       return uncertain;
-    await confirmed?.(raw, fallback);
+    // A history/storage failure happens *after* a receipt, not before connecting.
+    try {
+      await confirmed?.(raw, fallback);
+    } catch {
+      console.error("[telegram] could not record confirmed post");
+    }
     return { ok: true };
   };
   const transport: OutboxTransport = {
@@ -302,14 +341,7 @@ export function outboxTransport(
         } as TelegramMessageBody & { parse_mode: "HTML" });
         return await acknowledge(sent.raw, html);
       } catch (err) {
-        if (accessRestricted(err)) return restricted;
-        if (
-          !(err instanceof TelegramSendError) ||
-          err.response.status !== 400 ||
-          !refused(err.response.status, err.response.body)
-        )
-          return uncertain;
-        return { ok: false, error: String(err), retryPlain: true };
+        return failedSend("sendMessage (HTML)", err, true);
       }
     },
     async sendPlain(text) {
@@ -319,17 +351,14 @@ export function outboxTransport(
           silent ? { text, disable_notification: true } : text,
         );
         return await acknowledge(sent.raw, text);
-      } catch (e2) {
-        if (accessRestricted(e2)) return restricted;
-        console.error("[telegram] plain-фолбэк тоже упал:", e2);
-        return uncertain;
+      } catch (err) {
+        return failedSend("sendMessage (plain)", err);
       }
     },
   };
   // Rich message (sendRichMessage, Bot API 10.1): таблицы/таск-листы/<details>/формулы/
-  // кнопки рендерятся нативно — HTML-путь так не умеет. Явный отказ (старый Bot API,
-  // парс, лимит 32768, RICH_MESSAGE_*) уводит шов в HTML-путь, то есть в поведение до
-  // rich. request() = raw Bot API call, транспорт JSON, поэтому rich_message шлём объектом.
+  // кнопки рендерятся нативно — HTML-путь так не умеет. Только отказ Telegram
+  // или доказанный сбой до соединения разрешают фолбэк, без повторной rich-отправки.
   const sendRich = async (markdown: string): Promise<OutboxAck> => {
     if (isStopped()) return skipped;
     try {
@@ -341,31 +370,21 @@ export function outboxTransport(
           : {}),
         ...(silent ? { disable_notification: true } : {}),
       });
-      if (res.ok) {
-        return await acknowledge(res.body, markdown);
-      }
+      if (res.ok) return await acknowledge(res.body, markdown);
       if (
+        !refused(res.status, res.body) ||
+        [401, 403, 429].includes(res.status) ||
         accessRestricted(
           (res.body as { description?: unknown } | null)?.description,
         )
       )
-        return restricted;
-      if (!refused(res.status, res.body)) return uncertain;
-      console.error(
-        "[telegram] sendRichMessage отвергнут, фолбэк HTML:",
-        res.status,
-        JSON.stringify(res.body).slice(0, 300),
-      );
+        return failedSend("sendRichMessage", new TelegramSendError(res));
       const reason = (res.body as { description?: unknown } | null)
         ?.description;
-      return {
-        ok: false,
-        error: `sendRichMessage ${res.status}${typeof reason === "string" ? `: ${reason}` : ""}`,
-        retryPlain: false,
-      };
+      const error = `sendRichMessage ${res.status}${typeof reason === "string" ? `: ${reason}` : ""}`;
+      return { ok: false, error, retryPlain: false };
     } catch (err) {
-      if (accessRestricted(err)) return restricted;
-      return uncertain;
+      return failedSend("sendRichMessage", err);
     }
   };
   // TELEGRAM_RICH_REPLIES=never держит таблицы и прочее на HTML-пути, но кнопка живёт
@@ -516,7 +535,11 @@ async function sendWidget(
       description?: unknown;
     } | null;
     if (accessRestricted(body?.description)) return restricted;
-    if (!refused(res.status, body)) return uncertain;
+    if (!refused(res.status, body) || [401, 403, 429].includes(res.status))
+      return failedSend(
+        "sendWidget",
+        new TelegramSendError({ ok: false, status: res.status, body }),
+      );
     const reason =
       typeof body?.description === "string" ? `: ${body.description}` : "";
     console.error(
@@ -529,8 +552,8 @@ async function sendWidget(
       error: `sendWidget ${res.status}${reason}`,
       retryPlain: false,
     };
-  } catch {
-    return uncertain;
+  } catch (err) {
+    return failedSend("sendWidget", err);
   }
 }
 
@@ -930,7 +953,9 @@ export function createTelegramChannel(
               tg,
               ctx.session.id,
               data.turnId,
-              published && draftEligible(channel.state, bot),
+              published &&
+                ctx.session.auth?.current?.attributes?.iva_turn !== "outbox" &&
+                draftEligible(channel.state, bot),
               { sessionId: ctx.session.id, turnId: data.turnId, draftId },
               published,
             );
@@ -1086,6 +1111,20 @@ export function createTelegramChannel(
             // чтобы не слать в чат статус и последующее удаление до решения говорить/молчать.
             const quietEligible = isQuietEligibleChat(channel.state, bot);
             if (stopped(channel.state)) return;
+            const current = ctx.session.auth?.current;
+            if (
+              current?.attributes?.iva_turn === "outbox" &&
+              (data.finishReason === "tool-calls" ||
+                parseTelegramQuiet(data.message ?? "").quiet ||
+                !(await currentRecovery(
+                  bot,
+                  channel.state,
+                  tg,
+                  current.attributes,
+                  getEnv(),
+                )))
+            )
+              return;
             if (data.finishReason === "tool-calls") {
               const stream = telegramDraftTurn(
                 tg,
@@ -1209,7 +1248,41 @@ export function createTelegramChannel(
                   ),
               );
             }
-            if (!result.ok) return;
+            if (!result.ok) {
+              recordDelivery(false);
+              if (
+                stopped(channel.state) ||
+                result.error === restricted.error ||
+                getChatStatus(
+                  chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),
+                )?.wasCancelled
+              )
+                return;
+              const recovery = await recoveryForReply(
+                bot,
+                channel.state,
+                tg,
+                ctx.session.auth?.current,
+                result,
+                getEnv(),
+              );
+              if (!recovery) return;
+              wakeAgent({
+                key: outboxKey(recovery),
+                source: "outbox",
+                telegramOrigin: recovery.origin,
+                recovery,
+                where: `Telegram reply in chat ${tg.chatId}:${tg.messageThreadId}, session ${ctx.session.id}, turn ${data.turnId}`,
+                reason: result.error,
+                step: "sending the final reply to Telegram",
+                done: result.outcomeUnknown
+                  ? `${result.delivered} message(s) confirmed. Telegram may already show the reply. Do not resend it.`
+                  : result.delivered === 0
+                    ? "The reply was not delivered to Telegram."
+                    : `${result.delivered} message(s) confirmed. The reply was only partially delivered to Telegram. Do not resend it.`,
+              });
+              return;
+            }
             recordDelivery(true);
             noteHelperReply(
               { sessionId: ctx.session.id, turnId: data.turnId },
@@ -1241,7 +1314,11 @@ export function createTelegramChannel(
             } catch {
               /* run-status не прибрался — сообщение об ошибке всё равно отправляем */
             }
-            if (stopped(channel.state)) return;
+            if (
+              stopped(channel.state) ||
+              ctx.session.auth?.current?.attributes?.iva_turn === "outbox"
+            )
+              return;
             await notifyTelegramFailure(
               ctx.session.id,
               data.turnId,
@@ -1322,6 +1399,7 @@ export function createTelegramChannel(
         message,
         runTelegramInbound(message, {
           execution: acceptedProject(),
+          recovery: acceptedRecovery(),
           ...(colleagueId !== null ? { botId: colleagueId } : {}),
           ...(bot?.botId ? { selfBotId: bot.botId } : {}),
           ...(bot?.token ? { botToken: bot.token } : {}),

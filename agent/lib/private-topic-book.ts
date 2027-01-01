@@ -62,6 +62,7 @@ export type Book = {
   topics: number[];
   messages: Record<string, Topic>;
   posts?: Record<string, PostRecord>;
+  recovered?: Record<string, true>;
   labels?: Record<string, Label>;
   pending?: Reservation[];
   latestOwner?: number;
@@ -232,6 +233,9 @@ export async function edit<T>(
       new Set(book.topics).size !== book.topics.length ||
       (book.latestOwner !== undefined && !positive(book.latestOwner)) ||
       (book.previousOwner !== undefined && !positive(book.previousOwner)) ||
+      (book.recovered !== undefined && (!isRecord(book.recovered) ||
+        !Object.entries(book.recovered).every(([id, value]) =>
+          positive(Number(id)) && String(Number(id)) === id && value === true))) ||
       (book.generalRoutes !== undefined &&
         (!isRecord(book.generalRoutes) ||
           !Object.entries(book.generalRoutes).every(
@@ -370,6 +374,9 @@ export async function edit<T>(
       if (book.generalRoutes)
         for (const id of Object.keys(book.generalRoutes))
           if (book.messages[id] !== null) delete book.generalRoutes[id];
+      if (book.recovered)
+        for (const id of Object.keys(book.recovered))
+          if (!Object.hasOwn(book.messages, id)) delete book.recovered[id];
       if (book.posts)
         for (const id of Object.keys(book.posts))
           if (!Object.hasOwn(book.messages, id)) delete book.posts[id];

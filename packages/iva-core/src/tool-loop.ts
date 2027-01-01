@@ -797,7 +797,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
       typeof stepModel.model === "object" &&
       "supportsToolChoiceNone" in stepModel.model &&
       stepModel.model.supportsToolChoiceNone === true;
-    const toolSpecs = protectionStep && !keepSchemas ? [] :
+    const toolSpecs = grant.auth?.current?.attributes.iva_turn === "outbox" || (protectionStep && !keepSchemas) ? [] :
       (stepIndex === 0 && input.initialTools ? input.initialTools : await broker.listTools({ compact: true }));
     const aiTools = buildAiSdkToolSet(broker, protectionStep ? undefined : grant, toolSpecs);
     const ceilingNote = protectionStep

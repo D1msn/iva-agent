@@ -1671,6 +1671,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
   const canCoalesceSessionTurn = (item: SessionQueueItem): item is SessionTurnQueueItem =>
     item.kind === "turn" && item.userMessage !== null && !item.continuation && !publicKey(item.record) &&
+    normalizeSessionAuth(item.opts.auth)?.current?.attributes.iva_turn !== "outbox" &&
     !(item.opts.state as Record<string, unknown> | undefined)?.peerAssignmentIds;
 
   const estimateQueueItemTokens = (item: SessionTurnQueueItem): number => {
@@ -2432,7 +2433,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           : undefined;
         const maxToolNameLength =
           typeof body.maxToolNameLength === "number" ? body.maxToolNameLength : undefined;
-        const tools = await broker.listTools({
+        const tools = grant.auth?.current?.attributes.iva_turn === "outbox" ? [] : await broker.listTools({
           compact: body.compact ?? true,
           excludeNativeHostTools: body.excludeNativeHostTools ?? true,
           excludeConnections,

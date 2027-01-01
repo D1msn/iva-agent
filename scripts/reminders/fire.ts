@@ -88,7 +88,7 @@ import {
   type TurnOutcome,
   type TurnWatch,
 } from "../lib/reminder-turn.ts";
-import { sendTelegramHtml } from "../lib/telegram-send.ts";
+import { sendBackgroundTelegram, type sendTelegramHtml } from "../lib/telegram-send.ts";
 
 const USAGE = "usage: fire.ts <reminder id> [abandoned | running <minutes>]";
 /** Сколько текста строки называет пробуждение агента: по нему агент узнаёт задание. */
@@ -120,7 +120,7 @@ const DEFAULTS: Wiring = {
   env: process.env,
   list,
   recordDelivery,
-  send: sendTelegramHtml,
+  send: sendBackgroundTelegram,
   runTurn: runReminderTurn,
   recordSession: recordTurnSession,
   preflightSpec: (row) => reminderPreflight(row),
@@ -171,7 +171,7 @@ type Outcome = {
 };
 
 /** Итог отправки: причина есть, только если Telegram отказал. */
-type Sent = { readonly delivered: boolean; readonly error: string | null };
+type Sent = { readonly noReplay?: boolean; readonly delivered: boolean; readonly error: string | null };
 
 /**
  * Запись в состояние чата — вспомогательный след хода: её сбой (лок, диск) не должен ронять
@@ -642,6 +642,7 @@ async function deliver(
 ): Promise<Sent> {
   // Отказ одной части не держит остальные, но успех отмечаем только за весь ответ.
   const errors: string[] = [];
+  let noReplay = false;
   for (const part of parts) {
     const result = await deps.send(target.token, target.chat, part, {
       retryTransient: true,
@@ -651,9 +652,10 @@ async function deliver(
       ...(beforeAttempt === undefined ? {} : { beforeAttempt }),
     });
     if (!result.ok) errors.push(result.error);
+    if (result.outcomeUnknown || result.messageIds?.length) noReplay = true;
   }
   const error = errors.length ? errors.join("; ") : null;
-  const sent = { delivered: error === null, error };
+  const sent = { delivered: error === null, error, noReplay };
   deps.log(deliveryLine(row.id, sent));
   return sent;
 }
@@ -931,6 +933,11 @@ async function retryAbandoned(id: string, deps: Wiring): Promise<number> {
     return 0;
   }
   if (!sent.delivered) {
+    // A replay of this whole job could duplicate a confirmed or uncertain part.
+    if (sent.noReplay) {
+      if (await recordFact(row, sent, sent.error, deps)) await clearAbandonedRetry(row.id);
+      return 1;
+    }
     return recordRetryFailure(sent.error ?? "delivery failed");
   }
   const recorded = await recordFact(row, sent, null, deps);

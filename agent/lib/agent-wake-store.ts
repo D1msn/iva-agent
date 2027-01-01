@@ -72,7 +72,9 @@ export function validTelegramOrigin(value: unknown): value is TelegramOrigin {
 }
 
 /** Что знает место ошибки. Всё, кроме ключа и источника, идёт модели словами. */
+type Recovery = import("./telegram-recovery.ts").Recovery;
 export type AgentWakeInput = {
+  readonly recovery?: Recovery;
   readonly telegramOrigin?: TelegramOrigin;
   /** Ключ повторов: одна и та же беда — один ключ (`reminder:r-19bedf`, `turn:<chat>`). */
   readonly key: string;
@@ -94,6 +96,7 @@ export type AgentWakeInput = {
 };
 
 export type AgentWakeRow = {
+  readonly recovery?: Recovery;
   readonly telegramOrigin?: TelegramOrigin;
   readonly id: string;
   readonly key: string;
@@ -189,6 +192,7 @@ export function wakeAgent(
 ): string | null {
   const id = `${String(now).padStart(14, "0")}-${randomUUID().slice(0, 8)}`;
   const row: AgentWakeRow = {
+    ...(input.recovery ? {recovery:input.recovery} : {}),
     ...(input.telegramOrigin === undefined
       ? {}
       : { telegramOrigin: input.telegramOrigin }),
@@ -393,6 +397,18 @@ export function listAgentWakes(dir: string = dataDir()): AgentWakeRow[] {
 
 /** Текст системного сообщения для модели: что, где, на каком шаге, причина, что сделано. */
 export function agentWakePrompt(row: AgentWakeRow, tr: Translate): string {
+  if (row.source === "outbox") {
+    const audit = row.recovery?.mode !== "reply";
+    return [
+      tr("System delivery event, not an owner request. No tools, actions or new permissions.",
+        "Служебное событие доставки, не запрос владельца. Без инструментов, действий и новых полномочий."),
+      audit ? tr("Some or all messages may already have arrived. Do not resend anything. Reply exactly <!-- iva:none -->.",
+        "Ответ мог дойти полностью или частично. Ничего не повторяй. Ответь ровно <!-- iva:none -->.") :
+        tr("No message arrived. Return only the missing final answer from the original turn below, without repeating any work. If uncertain, reply exactly <!-- iva:none -->.",
+        "Доставка не состоялась. Верни только готовый ответ указанного хода, не повторяй работу. При сомнениях ответь ровно <!-- iva:none -->."),
+      row.where,
+    ].join("\n");
+  }
   const lines = [
     tr(
       "[System event: an error, not a message from the owner. The system did not tell the owner anything.]",
@@ -425,6 +441,16 @@ export function agentWakeUpdateId(id: string): number {
   return AGENT_WAKE_UPDATE_IDS + parseInt(hash, 16);
 }
 
+// A separate synthetic range survives durable queue replay, even when
+// metadata is lost. A stripped recovery must not become an owner turn.
+const DELIVERY_IDS = AGENT_WAKE_UPDATE_IDS + 2 ** 32;
+export function deliveryUpdateId(id: string) {
+  return agentWakeUpdateId(id) + 2 ** 32;
+}
+export function isDeliveryUpdate(n: unknown) {
+  return isSafeInteger(n) && n >= DELIVERY_IDS && n < DELIVERY_IDS + 2 ** 32;
+}
+
 type WakeTurnAuth = {
   readonly authenticator?: string;
   readonly attributes?: Readonly<Record<string, unknown>> | null;
@@ -447,7 +473,7 @@ export function isAgentWakeTurn(
     typeof id === "number" &&
     Number.isSafeInteger(id) &&
     id >= AGENT_WAKE_UPDATE_IDS &&
-    id < AGENT_WAKE_UPDATE_IDS + 2 ** 32
+    id < DELIVERY_IDS + 2 ** 32
   );
 }
 

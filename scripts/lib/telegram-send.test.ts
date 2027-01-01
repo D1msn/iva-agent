@@ -864,6 +864,43 @@ void test("Watch receipt failure stops fallback and exposes delivery failure", a
   assert.match(ack.error, /receipt not durable/);
 });
 
+void test("a rich schedule never retries an uncertain write or falls back to HTML", async () => {
+  const { sendTelegramHtml } = await import("./telegram-send.ts");
+  const calls: string[] = [];
+  const ack = await sendTelegramHtml("fixture", "owner", '<tg-emoji emoji-id="123">💡</tg-emoji>', {
+    rich: true,
+    retryTransient: true,
+    sleep: () => assert.fail("unknown delivery must not wait to retry"),
+    fetchImpl: async (url, options) => {
+      calls.push(captureRequest(url, options).url.split("/").at(-1) ?? "");
+      return new Response("gateway timed out waiting for Telegram", { status: 504 });
+    },
+  });
+  assert.equal(ack.ok, false);
+  assert.match(ack.error, /delivery outcome unknown: 504/u);
+  assert.deepEqual(calls, ["sendRichMessage"]);
+});
+
+void test("a rich schedule stops when HTML loses its receipt after rich was refused", async () => {
+  const { sendTelegramHtml } = await import("./telegram-send.ts");
+  const calls: CapturedRequest[] = [];
+  const ack = await sendTelegramHtml("fixture", "owner", '<tg-emoji emoji-id="123">💡</tg-emoji>', {
+    rich: true,
+    retryTransient: true,
+    sleep: () => assert.fail("unknown delivery must not wait to retry"),
+    fetchImpl: async (url, options) => {
+      calls.push(captureRequest(url, options));
+      return calls.length === 1
+        ? new Response("Bad Request: bad rich markup", { status: 400 })
+        : new Response("gateway timed out waiting for Telegram", { status: 504 });
+    },
+  });
+  assert.equal(ack.ok, false);
+  assert.match(ack.error, /delivery outcome unknown: 504/u);
+  assert.deepEqual(calls.map(({ url }) => url.split("/").at(-1)), ["sendRichMessage", "sendMessage"]);
+  assert.equal(calls[1].body.text, "💡");
+});
+
 void test("I5 UNKNOWN Watch send never retries or falls back before a durable receipt", async () => {
   const { sendTelegramHtml } = await import("./telegram-send.ts");
   for (const mode of ["network", "body", "missing-id", "503", "408"] as const) {
@@ -902,6 +939,33 @@ void test("I5 UNKNOWN Watch send never retries or falls back before a durable re
       assert.equal(receipts, 0, mode);
       assert.match(ack.error, /delivery outcome unknown:/, mode);
       assert.equal(ack.messageIds, undefined, mode);
+    }
+  }
+});
+
+void test("Brief, Watch and Reminder use verified acknowledgements even on HTML-only chunks", async () => {
+  const {sendBackgroundTelegram} = await import("./telegram-send.ts");
+  const receipt = {message_id: 35, chat:{id:42,type:"private"}, message_thread_id:83,from:{id:66,is_bot:true}};
+  for (const source of ["brief", "watch", "reminder"] as const) {
+    for (const failure of [
+      () => Promise.reject(new TypeError("lost receipt")),
+      () => Promise.resolve(new Response("gateway", {status:503})),
+      () => Promise.resolve(new Response("proxy", {status:400})),
+      () => Promise.resolve(Response.json({ok:true,result:{...receipt,chat:{id:41,type:"private"}}})),
+      () => Promise.resolve(Response.json({ok:true,result:{...receipt,from:{id:67,is_bot:true}}})),
+      () => Promise.resolve(Response.json({ok:true,result:{...receipt,message_thread_id:1}})),
+      () => Promise.resolve(Response.json({ok:true,result:{}})),
+    ]) {
+      let calls = 0;
+      const result = await sendBackgroundTelegram("66:fixture","42","abc ".repeat(3000),{
+        retryTransient:true,rich:true,trace:{source},threadId:"83",
+        fetchImpl:()=>++calls===1 ? Promise.resolve(Response.json({ok:true,result:receipt})) : failure(),
+        sleep:()=>assert.fail("no retry after an unknown result"),
+      });
+      assert.equal(calls,2);
+      assert.equal(result.ok,false);
+      assert.equal(result.outcomeUnknown,true);
+      assert.deepEqual(result.messageIds,[35]);
     }
   }
 });

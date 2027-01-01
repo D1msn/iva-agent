@@ -74,6 +74,7 @@ import {
   tagUpdateWithBot,
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
+import { outboxKey, validRecovery, recoveryAvailable, type Recovery } from "#lib/telegram-recovery.ts";
 import { prepareTelegramStartup } from "./startup-state.ts";
 import {
   handleManagedBotUpdate,
@@ -90,6 +91,7 @@ import {
   type TelegramOrigin,
   validTelegramOrigin,
   agentWakeUpdateId,
+  deliveryUpdateId,
   drainAgentWakes,
   wakeAgent,
 } from "#lib/agent-wake-store.ts";
@@ -829,6 +831,7 @@ async function admitOwnerSystemMessage(
   text: string,
   origin?: TelegramOrigin,
   admit = admitTelegramUpdate,
+  recovery?: Recovery,
 ): Promise<string> {
   const owner = ownerChat();
   if (!owner) return "owner chat is missing";
@@ -845,6 +848,7 @@ async function admitOwnerSystemMessage(
   return admit(
     {
       update_id: updateId,
+      ...(recovery ? {iva_recovery:recovery} : {}),
       message: {
         message_id: updateId,
         date: Math.floor(Date.now() / 1000),
@@ -860,12 +864,22 @@ async function admitOwnerSystemMessage(
   );
 }
 
-export function admitAgentWake(
+export async function admitAgentWake(
   row: AgentWakeRow,
   text: string,
   admit = admitTelegramUpdate,
 ): Promise<string> {
   const dest = row.telegramOrigin;
+  if (row.source === "outbox" || row.key.startsWith("outbox:") || row.recovery !== undefined) {
+    const r = row.recovery;
+    const env = liveTelegramEnv(process.env);
+    if (row.source !== "outbox" || !validRecovery(r) || !validTelegramOrigin(dest) ||
+      !dest.isPrimary || dest.botId !== r.origin.botId || dest.chatId !== r.origin.chatId ||
+      dest.threadId !== r.origin.threadId || row.key !== outboxKey(r) ||
+      !(await recoveryAvailable(r, resolveTelegramBot(null,env), env)))
+      return "unavailable outbox destination";
+    return admitOwnerSystemMessage(deliveryUpdateId(row.id), text, dest, admit, r);
+  }
   if (row.source === "interrupted") {
     // This is a machine key, unlike the natural-language diagnostics. An
     // unaddressable old private topic must not silently become a root wake.

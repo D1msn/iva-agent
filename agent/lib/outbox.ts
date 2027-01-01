@@ -53,14 +53,20 @@ import {
 } from "./telegram-widget.ts";
 
 // Ответ транспорта на одну попытку доставки.
-//   retryPlain=true — Telegram не принял разметку (400 по сущностям), тот же кусок
-//     имеет смысл повторить без тегов;
+//   retryPlain=true — точно не принято, тот же кусок можно отправить без разметки;
+//   outcomeUnknown=true — запрос мог дойти, ни повтор, ни фолбэк не безопасны;
 //   stop=true — отказ накрывает не один кусок, а всю отправку (flood control, 5xx,
 //     бот заблокирован): шов бросает хвост, не добивая Bot API оставшимися чанками.
 // Без stop шов идёт к следующему куску: потерять кусок ответа лучше, чем весь хвост.
 export type OutboxAck =
   | { ok: true }
-  | { ok: false; error: string; retryPlain: boolean; stop?: boolean };
+  | {
+      ok: false;
+      error: string;
+      retryPlain: boolean;
+      stop?: boolean;
+      outcomeUnknown?: boolean;
+    };
 
 export type OutboxTransport = {
   sendHtml: (html: string) => Promise<OutboxAck>;
@@ -77,7 +83,8 @@ export type OutboxResult = {
   ok: boolean; // всё, что шов начал отправлять, доставлено
   delivered: number; // сколько сообщений реально ушло в чат
   fellBack: boolean; // хотя бы один кусок ушёл без разметки или кнопки ушли без rich
-  error: string; // первый отказ доставки, иначе причина, по которой кнопки потерялись
+  error: string; // неизвестный исход важнее прежнего отказа или потери кнопок
+  outcomeUnknown?: true; // возможная доставка без квитанции; агенту нельзя повторять вслепую
 };
 
 // Outbound-гейт: редактим утёкшие секреты и эксфил-URL ДО отправки. Fail-open —
@@ -120,28 +127,40 @@ export function noticeSender(
   );
 }
 
-// Rich-путь рендерит нативно то, чего parse_mode=HTML не умеет. Любой отказ —
-// просто HTML-путь ниже, то есть худший случай равен обычному поведению. Кроме кнопок:
-// они живут только в rich-сообщении (ADR-0015), и HTML-путь отдаёт их подписями без
-// тапа. Ответ доставлен, но потерю видно в Trace: fellBack и причина отказа.
+function recordDeliveryFailure(
+  result: OutboxResult,
+  ack: Extract<OutboxAck, { ok: false }>,
+  prefix = "",
+): boolean {
+  if (ack.outcomeUnknown) {
+    result.outcomeUnknown = true;
+    result.error = `delivery outcome unknown: ${prefix}${ack.error}`;
+  } else if (result.ok) {
+    result.error = prefix + ack.error;
+  }
+  result.ok = false;
+  return Boolean(ack.outcomeUnknown || ack.stop);
+}
+
+// Только определённый отказ допускает HTML. В нём rich-кнопки становятся
+// подписями без тапа; потерю видно в Trace: fellBack и причина отказа.
 async function sendRichFirst(
   text: string,
   transport: OutboxTransport,
   alwaysRich: boolean,
   result: OutboxResult,
-): Promise<"sent" | "stop" | "fallback"> {
+): Promise<"sent" | "fallback" | "stop"> {
   if (!transport.sendRich || !(alwaysRich || needsRichMessage(text)))
     return "fallback";
   const rich = await transport.sendRich(
     shortenButtonsData(withButtonTypes(text)),
   );
   if (rich.ok) {
-    result.delivered = 1;
+    result.delivered++;
     return "sent";
   }
-  if (rich.stop) {
-    if (result.ok) result.error = rich.error;
-    result.ok = false;
+  if (rich.outcomeUnknown || rich.stop) {
+    recordDeliveryFailure(result, rich);
     return "stop";
   }
   if (hasRichButtons(text)) {
@@ -163,13 +182,6 @@ async function deliverText(
   const rich = await sendRichFirst(text, transport, alwaysRich, result);
   if (rich !== "fallback") return rich === "stop";
 
-  // Первую ошибку запоминаем, ok=false — этого хватает вызывающим (cron выходит
-  // ненулевым кодом, канал не засчитывает латентность).
-  const fail = (error: string) => {
-    if (result.ok) result.error = error;
-    result.ok = false;
-  };
-
   // toTelegramHtmlChunks режет И конвертирует, гарантируя длину каждого чанка
   // ≤limit ПОСЛЕ конвертации. Пустые чанки не шлём: Telegram отвергает пустой текст.
   for (const html of toTelegramHtmlChunks(text, limit)) {
@@ -179,21 +191,19 @@ async function deliverText(
       result.delivered++;
       continue;
     }
-    if (!sent.retryPlain) {
-      fail(sent.error);
-      if (sent.stop) return true;
+    if (sent.outcomeUnknown || sent.stop || !sent.retryPlain) {
+      if (recordDeliveryFailure(result, sent)) return true;
       continue;
     }
-    // Один повтор тем же куском, но без тегов и parse_mode — по сущностям 400
-    // тогда невозможен. htmlToPlain декодирует сущности, иначе &amp; уйдёт литералом.
+    // Один повтор тем же куском без тегов и parse_mode. htmlToPlain декодирует
+    // сущности, иначе &amp; уйдёт литералом.
     result.fellBack = true;
     const plain = await transport.sendPlain(htmlToPlain(html));
     if (plain.ok) {
       result.delivered++;
       continue;
     }
-    fail(`plain retry ${plain.error}`);
-    if (plain.stop) return true;
+    if (recordDeliveryFailure(result, plain, "plain retry ")) return true;
   }
   return false;
 }
@@ -217,11 +227,8 @@ async function deliverWidget(
       result.delivered++;
       return false;
     }
-    if (sent.stop) {
-      if (result.ok) result.error = sent.error;
-      result.ok = false;
-      return true;
-    }
+    if (sent.stop || sent.outcomeUnknown)
+      return recordDeliveryFailure(result, sent);
     noteWidgetRefusal(sent.error);
     result.fellBack = true;
     if (!result.error) result.error = `widget dropped: ${sent.error}`;

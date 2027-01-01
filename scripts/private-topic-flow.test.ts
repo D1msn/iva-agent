@@ -131,6 +131,7 @@ void test("private topic requests through the poller and a reused live session",
   const deletions: Raw[] = [];
   const alerts: string[] = [];
   const answers: Raw[] = [];
+  let failure: "refused" | "unknown" | undefined;
   let post = 800;
   let host = "";
   t.mock.method(
@@ -150,7 +151,15 @@ void test("private topic requests through the poller and a reused live session",
       assert.ok(typeof init?.body === "string");
       const body = JSON.parse(init.body) as Raw;
       if (body.reply_markup) keyboards.push(body.reply_markup);
-      if (method === "sendMessage" && body.text === "done") answers.push(body);
+      if (method === "sendMessage" && body.text === "done") {
+        answers.push(body);
+        if (failure === "refused")
+          return Response.json(
+            { ok: false, description: "rejected" },
+            { status: 400 },
+          );
+        if (failure === "unknown") throw new Error("lost receipt");
+      }
       if (method === "getForumTopicIconStickers")
         return Response.json({
           ok: true,
@@ -1045,6 +1054,117 @@ void test("private topic requests through the poller and a reused live session",
     updateKey: `tg:42:${seq}`,
   });
 
+  // The actual General route above keeps its physical source. Now exercise
+  // the failed-delivery path with fresh owner posts and the same project.
+  const { admitAgentWake } = await import("./poller/main.ts");
+  const { listAgentWakes, agentWakePrompt, isDeliveryUpdate } =
+    await import("#lib/agent-wake-store.ts");
+  for (const fault of ["refused", "unknown"] as const) {
+    seq = Math.max(seq, post) + 1;
+    post = seq;
+    event.update_id = seq;
+    event.message!.message_id = seq;
+    const count: number = admitted.length;
+    await receive();
+    assert.equal(admitted.length, count + 1);
+    failure = fault;
+    const prior = answers.length;
+    assert.equal(await deliver(admitted[count], { retry: false }), true);
+    await until(
+      () =>
+        answers.length > prior &&
+        restored.status !== "running" &&
+        listAgentWakes().some((r) => r.recovery?.message === seq),
+    );
+    failure = undefined;
+    const rows = listAgentWakes().filter(
+      (r) => r.source === "outbox" && r.recovery?.message === seq,
+    );
+    assert.equal(rows.length, 1);
+    const row = rows[0];
+    assert.deepEqual(row.telegramOrigin, {
+      chatId: "42",
+      botId: "66",
+      threadId: thread,
+      isPrimary: true,
+    });
+    assert.equal(row.recovery?.mode, fault === "unknown" ? "audit" : "reply");
+    assert.ok(row.recovery?.binding);
+    const queued: TelegramQueueUpdate[] = [];
+    const admit: typeof admitTelegramUpdate = (u, opts) =>
+      admitTelegramUpdate(u, {
+        ...opts,
+        enqueueImpl: (key, candidate) => {
+          assert.equal(key, `42:${thread}:42`);
+          queued.push(candidate);
+          return Promise.resolve();
+        },
+      });
+    const text = agentWakePrompt(row, (en) => en);
+    assert.doesNotMatch(text, /retry, work around/u);
+    for (const telegramOrigin of [
+      undefined,
+      { ...row.telegramOrigin!, threadId: null },
+      { ...row.telegramOrigin!, threadId: 1 },
+      { ...row.telegramOrigin!, threadId: thread + 1 },
+      { ...row.telegramOrigin!, botId: "67" },
+      { ...row.telegramOrigin!, chatId: "43" },
+    ])
+      assert.notEqual(
+        await admitAgentWake({ ...row, telegramOrigin }, text, admit),
+        "owned",
+      );
+    assert.notEqual(
+      await admitAgentWake({ ...row, key: "outbox:42:" }, text, admit),
+      "owned",
+    );
+    assert.equal(await admitAgentWake(row, text, admit), "owned");
+    assert.equal(queued.length, 1);
+    const u = queued[0];
+    assert.ok(isDeliveryUpdate(u.update_id));
+    assert.equal(u.message?.message_thread_id, thread);
+    const before = prompts.length;
+    for (const bad of [
+      { ...u, iva_recovery: undefined },
+      { ...u, message: { ...u.message, message_thread_id: undefined } },
+      { ...u, message: { ...u.message, message_thread_id: thread + 1 } },
+    ])
+      assert.equal(await deliver(bad, { retry: false }), "handled");
+    assert.equal(prompts.length, before);
+    assert.equal(await deliver(u, { retry: false }), true);
+    assert.equal(await deliver(u, { retry: false }), "handled");
+    await until(
+      () =>
+        prompts.length > before &&
+        restored.status !== "running" &&
+        (fault === "unknown" || answers.length === prior + 3),
+    );
+    assert.equal(prompts.length, before + 1);
+    const auth:
+      import("../packages/iva-core/src/types.ts").SessionAuthContext | null =
+      restored.auth;
+    assert.equal(auth?.current?.principalType, "service");
+    assert.equal(auth?.current?.attributes.iva_turn, "outbox");
+    assert.equal(auth?.current?.attributes.iva_topic_source, undefined);
+    assert.equal(auth?.current?.attributes.iva_execution_thread, undefined);
+    assert.equal(auth?.current?.attributes.untrusted_source, "true");
+    assert.equal(ownerChatOriginOf({ session: { auth } }), null);
+    assert.equal(helperAuth({ session: { auth: auth ?? undefined } }), null);
+    // The test model deliberately says 'done' even for audit. The transport
+    // must withhold that text, independent of how the model reads the prompt.
+    assert.equal(answers.length - prior, fault === "unknown" ? 1 : 3);
+    assert.ok(
+      answers.slice(prior).every((a) => a.message_thread_id === thread),
+    );
+    if (fault === "refused")
+      assert.notEqual(await admitAgentWake(row, text, admit), "owned");
+    assert.equal(generalBefore.events.length, oldGeneralSize);
+    assert.equal(forwards.length, 0);
+    assert.equal(messages.length, beforeMessages + 1);
+  }
+  seq = Math.max(seq, post);
+  post = seq + 1;
+
   // Exercise the real clarification wire, only named choices can resume.
   const localGoal = "Подготовь краткое описание интерфейса для проверки";
   const localEvent = {
@@ -1109,13 +1229,14 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(local.length, 1);
   assert.equal(local[0].update_id, localEvent.update_id);
   const beforeLocal = prompts.length;
+  const answersBeforeLocal = answers.length;
   assert.equal(await deliver(local[0], { retry: false }), true);
   assert.equal(await deliver(local[0], { retry: false }), "handled");
   await until(
     () =>
       prompts.length > beforeLocal &&
       restored.status !== "running" &&
-      answers.length > lastAnswer + 1,
+      answers.length > answersBeforeLocal,
   );
   assert.equal(prompts.length, beforeLocal + 1);
   assert.ok(prompts[beforeLocal].includes(localGoal));

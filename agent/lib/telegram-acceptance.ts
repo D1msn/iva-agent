@@ -1,3 +1,5 @@
+import { isDeliveryUpdate } from "./agent-wake-store.ts";
+import { recoveryAvailable, validRecovery, type Recovery } from "./telegram-recovery.ts";
 import { traceGeneralRoute } from "./trace.ts";
 import { generalInbox, generalQuestion, WHERE } from "./general-policy.ts";
 import {
@@ -75,7 +77,9 @@ type ReceiptContext = {
   receipt: string | null;
   handled: boolean;
   execution?: ProjectExecution;
+  recovery?: Recovery;
 };
+export const acceptedRecovery = () => receiptContext.getStore()?.recovery;
 export const acceptedProject = () => receiptContext.getStore()?.execution;
 // A saved mixed item has one Telegram id. Prefixes use a separate namespace;
 // the final slice records the ordinary id, covering all prefixes on replay.
@@ -837,6 +841,21 @@ export async function handleAcceptedTelegramWebhook<TState>(
       headers: { [TELEGRAM_ACCEPTANCE_KIND_HEADER]: "handled" },
     });
   }
+  let recovery: Recovery | undefined;
+  if (isDeliveryUpdate(updateId)) {
+    const body: unknown = await request.clone().json();
+    const r = isRecord(body) && body.iva_recovery;
+    const m = isRecord(body) && body.message;
+    if (!authenticated || !receipt || routed || requestedBotId !== null ||
+        request.headers.get("x-iva-queued-address") !== "1" || !validRecovery(r) ||
+        !isRecord(m) || m.message_id !== updateId || m.message_thread_id !== r.origin.threadId ||
+        !isRecord(m.chat) || m.chat.type !== "private" || m.chat.id !== Number(r.origin.chatId) ||
+        !isRecord(m.from) || m.from.id !== m.chat.id || m.from.is_bot !== false ||
+        m.iva_parts !== undefined || m.reply_to_message !== undefined ||
+        !(await recoveryAvailable(r, resolvedBot, env)))
+      return new Response(null, {status:204, headers: {[TELEGRAM_ACCEPTANCE_KIND_HEADER]: "handled"}});
+    recovery = r;
+  }
   const prepared = await preparePeerBotWebhookRequest(request, {
     resolvedBot,
     authenticated,
@@ -892,7 +911,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
     botScopedKey(address, colleagueId);
 
   const processing = receiptContext.run(
-    { receipt, handled: false },
+    { receipt, handled: false, recovery },
     async () => {
       if (routed) {
         const route = await claimGeneral(routed, resolvedBot, env);
@@ -970,7 +989,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
               ? {
                   ...options,
                   state: stateWithBot(options.state),
-                  turnPolicy: routed
+                  turnPolicy: routed || recovery
                     ? ("queue" as const)
                     : telegramTurnPolicy(),
                 }

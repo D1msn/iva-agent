@@ -877,3 +877,26 @@ void test("reminderPhase: одна фаза последнего срабаты�
     "failed",
   );
 });
+
+void test("Production reminder transport: an uncertain abandoned delivery is never repeated on restart",async()=>{
+  const {sendBackgroundTelegram} = await import("../lib/telegram-send.ts");
+  const now=Date.now();
+  await once(now);
+  await takenThenCrash(now);
+  await closeAbandoned(now+RUN_STALE_MS+MINUTE);
+  let requests=0;
+  const send: typeof sendTelegramHtml=(token,target,text,options)=>sendBackgroundTelegram(token,target,text,{
+    ...options, sleep:()=>assert.fail("no backoff"),fetchImpl:()=>{
+      requests++;
+      return Promise.reject(new TypeError("response lost after acceptance"));
+    },
+  });
+  assert.equal(await runReminderFire("lost",{...fireDeps(chat().send),send},"abandoned"),1);
+  const row=(await list())[0];
+  assert.equal(row.delivered,false);
+  assert.match(row.error??"", /delivery outcome unknown/u);
+  const next=jobs();
+  await runReminderTick({nowMs:now+RUN_STALE_MS+2*MINUTE,runJob:next.runJob,log:quiet});
+  assert.equal(requests,1);
+  assert.deepEqual(next.calls,[]);
+});

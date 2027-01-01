@@ -137,7 +137,7 @@ export function createRemindCommand(
     const message = agentMessage ?? `⏰ ${text}`;
     const send =
       dependencies.send ??
-      (await import("../lib/telegram-send.ts")).sendTelegramHtml;
+      (await import("../lib/telegram-send.ts")).sendBackgroundTelegram;
     const result = await send(target.token, target.chat, message, {
       retryTransient: true,
       rich: true,

@@ -707,6 +707,11 @@ export class ToolBroker {
     callId: string = randomUUID(),
     options: { readonly skipSpill?: boolean; readonly signal?: AbortSignal } = {},
   ): Promise<{ readonly output: unknown; readonly isError: boolean }> {
+    // Delivery recovery is text-only. Enforce at execution too (including ACP,
+    // MCP, nested code mode and providers that ignore an empty tool list).
+    if (grant.auth?.current?.attributes.iva_turn === "outbox") {
+      return { output: { error: "Delivery recovery is text-only" }, isError: true };
+    }
     if (grant.abortController.signal.aborted || options.signal?.aborted) {
       return { output: { error: "Turn was cancelled" }, isError: true };
     }

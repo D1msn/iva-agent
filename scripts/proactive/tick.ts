@@ -62,7 +62,7 @@ import { readEntries, summarize, type UsageRecord } from "../lib/usage.ts";
 import { resolveStopAt } from "../lib/rollup-turn.ts";
 import {
   closeTelegramWatchSignal,
-  sendTelegramHtml,
+  sendBackgroundTelegram,
   type TelegramSendOptions,
 } from "../lib/telegram-send.ts";
 import { isEntrypoint } from "../lib/version-layout.ts";
@@ -1634,7 +1634,7 @@ export async function main(
         runReminderTurn(prompt, reminderClientOptions(env, kind), { signal }),
       signal: runDeadline(env[JOB_STOP_AT_ENV]),
       send: (part, source, options) =>
-        sendTelegramHtml(token, chat, part, {
+        sendBackgroundTelegram(token, chat, part, {
           ...options,
           retryTransient: true,
           rich: true,

@@ -105,3 +105,18 @@ test("TodoKept: the ACP broker carries the session checklist into the next turn"
     ]);
   });
 });
+
+
+test("A delivery wake cannot invoke tools through ACP even by name", async () => {
+  await withBrokerServer(async ({ base, srv }) => {
+    const current = { authenticator: "telegram-webhook", principalType: "service", principalId: "telegram:42", attributes: {iva_turn:"outbox"} };
+    const grant = srv.broker.issueGrant({sessionId:"recovery",turnId:"turn_1",auth:{current,initiator:current},
+      channelKind:"channel:telegram",abortController:new AbortController(),skills:new Map(),emit:()=>{}});
+    const listed = await fetch(`${base}/iva/v1/broker/tools/list`, {method:"POST",headers:{authorization:`Bearer ${grant.token}`}});
+    assert.deepEqual(await listed.json(), {tools:[]});
+    const denied = await callBrokerTool(base,grant,{action:"add",text:"never"});
+    assert.equal((await denied.json() as BrokerCallBody).isError,true);
+    assert.equal(grant.executedToolCalls,0);
+    srv.broker.revokeGrant(grant.token);
+  });
+});

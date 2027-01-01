@@ -11,15 +11,16 @@
 //     ненулевым кодом, а оставшиеся чанки Telegram не получает;
 //   • retryTransient=true даёт каждому HTML/plain-вызову до трёх попыток при сети,
 //     5xx, 408, 425 и 429; по умолчанию повторов нет;
-//     Watch с onAcknowledged останавливается при UNKNOWN (сеть/5xx/408/нет ID),
-//     до durable receipt повторять неопределённую отправку запрещено;
+//     Rich-отправка и Watch с onAcknowledged останавливаются при неизвестном
+//     исходе (обрыв после соединения/5xx/408; для Watch также отсутствие ID);
 //   • beforeAttempt (по умолчанию нет) спрашивается перед каждой попыткой, повторы после паузы
 //     тоже: false — попытки нет, отправка кончается отказом без повтора;
 //   • пустой отчёт — тоже ok=false: слать нечего, и молчать об этом нельзя;
 //   • НИКОГДА не бросает — на любую ошибку возвращает { ok:false, error }.
 // Возвращает { ok, fellBack, error } — вызывающий cron-скрипт по fellBack даёт агенту
 // обратную связь в ту же сессию, чтобы он переформатировал следующий отчёт.
-import { rememberPrivatePost } from "#lib/private-topics.ts";
+import { isRecord } from "../../packages/guards/index.ts";
+import { privatePostId, rememberPrivatePost } from "#lib/private-topics.ts";
 import {
   redactNotice,
   sendThroughOutbox,
@@ -27,7 +28,12 @@ import {
   type OutboxTransport,
 } from "../../agent/lib/outbox.ts";
 import { traceOutbox, type TraceScope } from "../../agent/lib/trace.ts";
-import { parseTelegramDelivery } from "../../agent/lib/telegram-delivery.ts";
+import {
+  parseTelegramDelivery,
+  telegramSendDidNotConnect,
+  telegramSendNetworkCode,
+  telegramSendStatusUnknown,
+} from "../../agent/lib/telegram-delivery.ts";
 import { rememberBackgroundMessage } from "../../agent/lib/telegram-background.ts";
 import {
   botIdFromToken,
@@ -46,7 +52,6 @@ type PostAck = OutboxAck & {
   readonly messageId?: number;
   readonly retryable?: boolean;
   readonly retryAfterMs?: number;
-  readonly outcomeUnknown?: boolean;
   /** beforeAttempt said no: no request was made. */
   readonly withdrawn?: boolean;
   /** HTTP status of a refusal; absent for network errors. */
@@ -56,6 +61,8 @@ type PostAck = OutboxAck & {
 export type TelegramSendOptions = {
   /** Persist the received ID before this delivery is acknowledged by Outbox. */
   readonly onAcknowledged?: (messageId: number) => void;
+  /** Require a matching Bot API receipt; retries only before connection or on an explicit refusal. */
+  readonly requireReceipt?: boolean;
   readonly caption?: boolean;
   readonly retryTransient?: boolean;
   /** Тема форума (message_thread_id), когда сообщение идёт в тему группы. */
@@ -146,6 +153,7 @@ async function post(
   method: string,
   body: TelegramRequest,
   fetchImpl: FetchImpl,
+  requireReceipt = false,
 ): Promise<PostAck> {
   try {
     const res = await fetchImpl(
@@ -158,6 +166,19 @@ async function post(
     );
     if (res.ok) {
       const parsed: unknown = await res.json?.().catch(() => null);
+      if (requireReceipt) {
+        const chat = String(body.chat_id);
+        const thread = body.message_thread_id == null ? null : Number(body.message_thread_id);
+        const result = isRecord(parsed) && parsed.ok === true && isRecord(parsed.result) ? parsed.result : null;
+        const id = chat.startsWith("-")
+          ? result && isRecord(result.chat) && String(result.chat.id) === chat &&
+            (thread === null ? result.is_topic_message !== true : result.message_thread_id === thread) &&
+            typeof result.message_id === "number" && Number.isSafeInteger(result.message_id) && result.message_id > 0
+              ? result.message_id : undefined
+          : privatePostId(parsed, botIdFromToken(bot), chat, thread);
+        if (!id) return {ok:false, retryPlain:false, outcomeUnknown:true, error:"unconfirmed Telegram receipt"};
+        return {ok:true, messageId:id};
+      }
       const id = (parsed as { result?: { message_id?: unknown } } | null)
         ?.result?.message_id;
       return {
@@ -168,6 +189,12 @@ async function post(
       };
     }
     const text = await res.text();
+    if (requireReceipt) {
+      let refused: unknown;
+      try { refused = JSON.parse(text); } catch { refused = null; }
+      if (!isRecord(refused) || refused.ok !== false || telegramSendStatusUnknown(res.status))
+        return {ok:false, retryPlain:false, outcomeUnknown:true, error:`HTTP ${res.status}: no definite refusal`};
+    }
     // 400 = Telegram не распарсил HTML: единственный статус, где повтор без тегов помогает.
     return {
       ok: false,
@@ -175,19 +202,21 @@ async function post(
       status: res.status,
       retryPlain: res.status === 400,
       retryable: classifyDeliverStatus(res.status) === "retry",
-      outcomeUnknown: res.status >= 500 || res.status === 408,
+      outcomeUnknown: telegramSendStatusUnknown(res.status),
       ...(res.status === 429
         ? { retryAfterMs: telegramRetryAfterMs(text) }
         : {}),
     };
   } catch (e) {
+    const withdrawn = e instanceof AttemptWithdrawn;
+    const code = telegramSendNetworkCode(e);
     return {
       ok: false,
-      error: errorMessage(e),
+      error: errorMessage(e) + (code ? ` (${code})` : ""),
       retryPlain: false,
-      retryable: !(e instanceof AttemptWithdrawn),
-      outcomeUnknown: !(e instanceof AttemptWithdrawn),
-      ...(e instanceof AttemptWithdrawn ? { withdrawn: true } : {}),
+      retryable: !withdrawn,
+      outcomeUnknown: !withdrawn && !telegramSendDidNotConnect(code),
+      ...(withdrawn ? { withdrawn: true } : {}),
     };
   }
 }
@@ -211,20 +240,24 @@ function poster(
   retryTransient: boolean,
   options: {
     fetchImpl: FetchImpl;
+    requireReceipt?: boolean;
     sleep: Sleep;
     beforeAttempt?: TelegramSendOptions["beforeAttempt"];
     onAcknowledged?: TelegramSendOptions["onAcknowledged"];
   },
 ): SendPost {
   let stopError = "";
+  let triedRich = false;
   const attempt: SendPost = async (method, body) => {
     if (stopError)
       return { ok: false, error: stopError, retryPlain: false, stop: true };
+    if (method === "sendRichMessage") triedRich = true;
     const ack = await post(
       bot,
       method,
       body,
       checkedFetch(options.fetchImpl, options.beforeAttempt),
+      options.requireReceipt,
     );
     // A withdrawal ends the whole send: the rich -> HTML fallback and later chunks must not
     // ask beforeAttempt again, a second answer could differ from the first.
@@ -233,11 +266,12 @@ function poster(
       return { ok: false, error: stopError, retryPlain: false, stop: true };
     }
     if (
-      options.onAcknowledged &&
-      (ack.ok ? ack.messageId === undefined : ack.outcomeUnknown)
+      ack.ok
+        ? options.onAcknowledged && ack.messageId === undefined
+        : ack.outcomeUnknown && (options.requireReceipt || options.onAcknowledged || triedRich)
     ) {
-      stopError = `delivery outcome unknown: ${ack.ok ? "missing message_id" : ack.error}`;
-      return { ok: false, error: stopError, retryPlain: false, stop: true };
+      stopError = ack.ok ? "missing message_id" : ack.error;
+      return { ok: false, error: stopError, retryPlain: false, outcomeUnknown: true };
     }
     if (ack.ok && ack.messageId !== undefined && options.onAcknowledged) {
       try {
@@ -252,7 +286,11 @@ function poster(
         };
       }
     }
-    return ack;
+    if (!ack.ok && options.requireReceipt && ack.status && [401,403,429].includes(ack.status))
+      return {...ack,stop:true};
+    // Keep the existing HTML-only cron contract (including opt-in transient retry)
+    // when no rich send was attempted and no durable receipt was requested.
+    return !ack.ok && ack.outcomeUnknown ? { ...ack, outcomeUnknown: false } : ack;
   };
   return (method, body) =>
     retryTransient
@@ -335,6 +373,7 @@ export async function sendTelegramHtml(
   chat: string,
   md: unknown,
   {
+    requireReceipt = false,
     caption = false,
     retryTransient = false,
     threadId,
@@ -350,6 +389,7 @@ export async function sendTelegramHtml(
   fellBack: boolean;
   error: string;
   messageIds?: readonly number[];
+  outcomeUnknown?: true;
 }> {
   await loadOutboundPluginMounts();
   const { text, silent } =
@@ -359,6 +399,7 @@ export async function sendTelegramHtml(
   const messageIds: number[] = [];
   const sendPost = poster(bot, retryTransient, {
     fetchImpl,
+    requireReceipt,
     sleep,
     beforeAttempt,
     onAcknowledged,
@@ -411,7 +452,7 @@ export async function sendTelegramHtml(
     rich,
   );
   try {
-    const { ok, fellBack, error } = await traceOutbox(
+    const { ok, fellBack, error, outcomeUnknown } = await traceOutbox(
       { source: "cron", ...trace },
       String(text),
       () =>
@@ -426,6 +467,7 @@ export async function sendTelegramHtml(
       ok,
       fellBack,
       error,
+      ...(requireReceipt && outcomeUnknown ? {outcomeUnknown} : {}),
       ...deliveredIds(messageIds),
     };
   } catch (e) {
@@ -491,7 +533,9 @@ export async function sendTelegramRich(
       if (!ack.ok) {
         refusal = ack.error;
         console.error(
-          "[telegram] sendRichMessage отвергнут, пост не отправлен:",
+          ack.outcomeUnknown
+            ? "[telegram] sendRichMessage: delivery outcome unknown:"
+            : "[telegram] sendRichMessage отвергнут, пост не отправлен:",
           ack.error.slice(0, 300),
         );
       }
@@ -624,3 +668,8 @@ export async function closeTelegramWatchSignal(
   }
   return { ok: true, error: "", ...(refused ? { refused } : {}) };
 }
+
+// Operational background writes are at-most-once. Preserve the legacy opt-in
+// at-least-once HTML API for callers that explicitly rely on it.
+export const sendBackgroundTelegram: typeof sendTelegramHtml = (bot,chat,text,options) =>
+  sendTelegramHtml(bot,chat,text,{...options,requireReceipt:true});
