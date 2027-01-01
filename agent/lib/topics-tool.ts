@@ -283,13 +283,13 @@ export async function createTopic(
       ((current || result.name !== undefined) && result.name !== job.name)
     )
       return uncertain;
+    // A private thread ID is an address, not a revision. Require a new,
+    // unambiguous binding, not a number above the owner's message ID.
     const id = result.message_thread_id;
     if (
       known.has(id) ||
       (current &&
-        (id <= job.request ||
-          book.topics.includes(id) ||
-          book.messages[id] !== undefined)) ||
+        (book.topics.includes(id) || book.messages[id] !== undefined)) ||
       book.removed?.[id] ||
       book.legacy?.some((r) => r.id === id)
     )

@@ -214,7 +214,11 @@ export async function operate(r: Mutation, input: TopicInput) {
         !active(b, id) ||
         (r.originalForward &&
           (!matchesOriginal(b, r.originalForward, input) ||
-            sent.some((n) => b.topics.includes(n)))) ||
+            // The original owns the write slot. A linked clarification can
+            // raise the message floor before we bind the single output.
+            sent.some(
+              (n) => n <= (b.latestOwner ?? r.revision) || b.topics.includes(n),
+            ))) ||
         sent.some((n) => b.messages[n] !== undefined)
       )
         return uncertain;

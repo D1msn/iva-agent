@@ -656,7 +656,7 @@ export async function planGeneral(
     const next = snapshot(book);
     return (
       !!choice.name &&
-      target > nextOwnerId &&
+      named(target) &&
       current(book) &&
       allowCreate() &&
       live(target) &&
@@ -688,8 +688,8 @@ export async function planGeneral(
       replay: false,
       live: permitted,
       fetchImpl: (url: RequestInfo | URL, init?: RequestInit) => {
-        if (!permitted()) throw new Error("inactive route");
-        return fetch(url, init);
+        if (!permitted() || !init?.signal) throw new Error("inactive route");
+        return fetch(url, { ...init, signal: init.signal });
       },
     };
     const result = await manage(address, () =>
@@ -729,7 +729,8 @@ export async function planGeneral(
       !Array.isArray(transfer.sent) ||
       transfer.sent.length !== 1 ||
       !positive(transfer.sent[0]) ||
-      transfer.sent[0] <= thread
+      // Compare only chat messages, including a linked owner clarification.
+      transfer.sent[0] <= nextOwnerId
     ) {
       traceGeneralRoute("forward-unconfirmed");
       await ask({
@@ -757,11 +758,13 @@ export async function planGeneral(
           !forwarded ||
           book.messages[forwarded] !== target ||
           book.posts?.[forwarded]?.author !== "transfer" ||
+          book.posts[forwarded].kind !== "transfer" ||
           !Array.isArray(steps) ||
           steps.length !== 1 ||
           !steps[0].done ||
           steps[0].slot !== `forward:${target}:${id}` ||
-          steps[0].outputs?.[0] !== forwarded
+          steps[0].outputs?.length !== 1 ||
+          steps[0].outputs[0] !== forwarded
         )
           return;
       } else if (next.stamp !== s.stamp) return;

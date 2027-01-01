@@ -634,6 +634,11 @@ void test("no work or retry after malformed, missing, stale or rejected create r
         ok: true,
         result: { name: "Мастерская", message_thread_id: 90221, chat_id: 43 },
       }),
+    () =>
+      Response.json({
+        ok: true,
+        result: { name: "Мастерская", message_thread_id: seq + 100 },
+      }),
   ];
   t.mock.method(globalThis, "fetch", () => Promise.resolve(replies[posts++]()));
   for (let i = 0; i < replies.length; i++) {
@@ -816,6 +821,7 @@ void test("integrated create then forward: lost, skipped, malformed, conflicting
     () => ok([{ message_id: 1 }]),
     () => ok([{ message_id: 90004 }]),
     () => ok([{ message_id: 99999, extra: true }]),
+    () => ok([{ message_id: 81000, message_thread_id: 42 }]),
     () => ok([{ message_id: 100001 }, { message_id: 100002 }]),
     () => Response.json({ ok: false, error_code: 403 }, { status: 403 }),
     () => {
@@ -1070,7 +1076,7 @@ void test("exact Reply and URL preview: one creation, one forward of the questio
         result:
           method === "createForumTopic"
             ? { name: "Сборка", message_thread_id: 91402 }
-            : [{ message_id: 91403 }],
+            : [{ message_id: 81003 }],
       }),
     );
   });
@@ -1320,4 +1326,84 @@ void test("a standalone question can create; no keyboard is needed for a receipt
   });
   assert.equal(sent.length, before + 1);
   await seed();
+});
+
+for (const [thread, output] of [
+  [280001, 80001],
+  [68, 80002],
+])
+  void test(`a new private topic ${thread} is an address, only messages must advance`, async (t) => {
+    await seed();
+    process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+    const root = incoming();
+    const original = root.message!.message_id!;
+    const before = sent.length;
+    const notices = asks.length;
+    const methods: string[] = [];
+    t.mock.method(globalThis, "fetch", (path: string) => {
+      const method = path.split("/").at(-1)!;
+      methods.push(method);
+      const result =
+        method === "createForumTopic"
+          ? { name: "Мастерская", message_thread_id: thread }
+          : [{ message_id: output }];
+      return Promise.resolve(Response.json({ ok: true, result }));
+    });
+    await route(root, create());
+    await route(root, create());
+    assert.deepEqual(methods, ["createForumTopic", "forwardMessages"]);
+    await edit(address, (b) => {
+      assert.equal(b.messages[original], null);
+      assert.equal(b.messages[output], thread);
+      assert.equal(b.posts?.[output]?.author, "transfer");
+      const steps = b.writes?.[original];
+      assert.ok(Array.isArray(steps) && steps.length === 1 && steps[0].done);
+      assert.deepEqual(steps[0].outputs, [output]);
+    });
+    assert.deepEqual(asks.slice(notices), []);
+    assert.equal(sent.length, before + 1);
+    const routed = sent.at(-1)!;
+    assert.deepEqual(routed, { ...root, iva_execution_thread: thread });
+    const claim = (id: number) =>
+      claimGeneral(
+        addTelegramQueueReceipt({ ...routed, iva_execution_thread: id }),
+        bot,
+        process.env,
+      );
+    assert.equal(await claim(82), undefined);
+    assert.partialDeepStrictEqual(await claim(thread), { thread });
+    assert.equal(await claim(thread), undefined);
+  });
+
+void test("a forward receipt older than the clarification cannot commit or authorize a retry", async (t) => {
+  await seed();
+  process.env.TELEGRAM_GENERAL_ROUTING = "topics";
+  const root = incoming();
+  await route(root, clarify);
+  const gap = ++seq + 100;
+  const reply = incoming({ text: "Про мастерскую", reply_to_message: prompt });
+  const before = sent.length;
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", (path: string) => {
+    const method = path.split("/").at(-1)!;
+    requests.push(method);
+    const result =
+      method === "createForumTopic"
+        ? { name: "Мастерская", message_thread_id: 280002 }
+        : [{ message_id: gap }];
+    return Promise.resolve(Response.json({ ok: true, result }));
+  });
+  await route(reply, create());
+  await route(reply, create());
+  await route(root, create());
+  assert.deepEqual(requests, ["createForumTopic", "forwardMessages"]);
+  assert.equal(sent.length, before);
+  assert.match(asks.at(-1)!, /^Пересылка не подтверждена/u);
+  await edit(address, (b) => {
+    const id = root.message!.message_id!;
+    assert.equal(b.messages[gap], undefined);
+    const steps = b.writes?.[id];
+    assert.ok(Array.isArray(steps) && steps.length === 1 && !steps[0].done);
+    assert.equal(b.generalRoutes?.[id]?.admitted, undefined);
+  });
 });

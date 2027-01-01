@@ -173,7 +173,7 @@ void test("private topic requests through the poller and a reused live session",
         });
       if (method === "forwardMessages") {
         forwards.push(body);
-        post = 88203;
+        post = Math.max(seq, post) + 1;
         return Response.json({ ok: true, result: [{ message_id: post }] });
       }
       if (method === "copyMessages") {
@@ -197,7 +197,7 @@ void test("private topic requests through the poller and a reused live session",
       const result =
         method === "createForumTopic"
           ? {
-              message_thread_id: body.name === "Workshop" ? 88202 : 101,
+              message_thread_id: body.name === "Workshop" ? 280001 : 101,
               name: body.name,
               icon_custom_emoji_id: body.icon_custom_emoji_id,
             }
@@ -929,6 +929,13 @@ void test("private topic requests through the poller and a reused live session",
     });
   });
   process.env.TELEGRAM_GENERAL_ROUTING = "on";
+  // The model can finish before the channel has released its delivery lock.
+  // Just like the real FIFO worker, wait for that topic before dispatch.
+  const { chatKeyOf, chatState, getChatStatus, setChatStatus } =
+    await import("#lib/run-status.ts");
+  const projectFree = () =>
+    chatState(getChatStatus(chatKeyOf(chat.id, thread))) === "free";
+  await until(projectFree);
   const generalBefore = srv.sessions.resolveByToken("42::")!;
   const oldGeneralSize = generalBefore.events.length;
   const goal =
@@ -992,6 +999,7 @@ void test("private topic requests through the poller and a reused live session",
     () =>
       prompts.length > lastStep &&
       restored.status !== "running" &&
+      projectFree() &&
       answers.length > lastAnswer,
   );
   assert.equal(prompts.length, lastStep + 1);
@@ -1140,6 +1148,7 @@ void test("private topic requests through the poller and a reused live session",
       () =>
         prompts.length > before &&
         restored.status !== "running" &&
+        projectFree() &&
         (fault === "unknown" || answers.length === prior + 3),
     );
     assert.equal(prompts.length, before + 1);
@@ -1239,6 +1248,7 @@ void test("private topic requests through the poller and a reused live session",
     () =>
       prompts.length > beforeLocal &&
       restored.status !== "running" &&
+      projectFree() &&
       answers.length > answersBeforeLocal,
   );
   assert.equal(prompts.length, beforeLocal + 1);
@@ -1313,7 +1323,10 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(await deliver(linkedRoute[0], { retry: false }), true);
   assert.equal(await deliver(linkedRoute[0], { retry: false }), "handled");
   await until(
-    () => answers.length > priorAnswers && restored.status !== "running",
+    () =>
+      answers.length > priorAnswers &&
+      restored.status !== "running" &&
+      projectFree(),
   );
   assert.equal(prompts.length, priorTurns + 1);
   assert.ok(prompts.at(-1)?.includes(rootTask));
@@ -1324,7 +1337,9 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(generalBefore.events.length, oldGeneralSize);
   seq = Math.max(seq, post);
 
-  // New task: the exact Bot API receipt must address a separate session.
+  // Private topic IDs need not follow the chat's message counter. A much
+  // larger destination still gets exactly one original, turn and answer.
+  seq = Math.max(seq, 7500);
   process.env.TELEGRAM_GENERAL_ROUTING = "topics";
   const repo = "https://github.com/example/workshop";
   const novel = {
@@ -1348,11 +1363,16 @@ void test("private topic requests through the poller and a reused live session",
   };
   const routedNew: TelegramQueueUpdate[] = [];
   const startNew = methods.length;
+  const beforeNewTurns = prompts.length;
+  const notices: string[] = [];
   assert.equal(forwards.length, 0);
   for (let n = 0; n < 2; n++)
     await processTelegramUpdate(novel, 0, {
       saveOffsetImpl: () => Promise.resolve(),
-      askTopicImpl: () => assert.fail("unexpected clarification"),
+      askTopicImpl: ({ text }) => {
+        notices.push(text);
+        return Promise.resolve();
+      },
       classifyImpl: (input) => {
         assert.partialDeepStrictEqual(JSON.parse(input), {
           message: novel.message.text,
@@ -1368,6 +1388,8 @@ void test("private topic requests through the poller and a reused live session",
       },
     });
   assert.equal(creations.length, 2);
+  assert.ok(post > novel.message.message_id && post < 280001);
+  assert.deepEqual(notices, []);
   assert.equal(routedNew.length, 1);
   assert.deepEqual(methods.slice(startNew), [
     "createForumTopic",
@@ -1378,22 +1400,23 @@ void test("private topic requests through the poller and a reused live session",
     {
       chat_id: "42",
       from_chat_id: "42",
-      message_thread_id: 88202,
+      message_thread_id: 280001,
       message_ids: [novel.message.message_id],
     },
   ]);
-  assert.equal(routedNew[0].iva_execution_thread, 88202);
+  assert.equal(routedNew[0].iva_execution_thread, 280001);
   const beforeNew = answers.length;
   assert.equal(await deliver(routedNew[0], { retry: false }), true);
   assert.equal(await deliver(routedNew[0], { retry: false }), "handled");
   await until(
     () =>
       answers.length > beforeNew &&
-      srv.sessions.resolveByToken("42:88202:")?.status !== "running",
+      srv.sessions.resolveByToken("42:280001:")?.status !== "running",
   );
   // Synthetic ingress shares the same monotonic message counter as the bot.
   seq = Math.max(seq, post);
-  assert.equal(answers.at(-1)?.message_thread_id, 88202);
+  assert.equal(answers.at(-1)?.message_thread_id, 280001);
+  assert.equal(prompts.length, beforeNewTurns + 1);
   assert.ok(prompts.at(-1)?.includes(novel.message.text));
   assert.deepEqual(
     methods
@@ -1410,7 +1433,7 @@ void test("private topic requests through the poller and a reused live session",
       ),
     ["createForumTopic", "forwardMessages", "admit", "sendMessage"],
   );
-  const newTopic = srv.sessions.resolveByToken("42:88202:")!;
+  const newTopic = srv.sessions.resolveByToken("42:280001:")!;
   assert.notEqual(newTopic.id, restored.id);
   assert.equal(newTopic.auth?.current?.attributes?.iva_topic_source, undefined);
   assert.equal(newTopic.auth?.current?.attributes?.untrusted_source, "true");
@@ -1435,7 +1458,6 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(generalBefore.events.length, oldGeneralSize);
   // A stale local status must not manufacture a new General turn. Deliver
   // the continuation to a session that no longer has the pending request.
-  const { setChatStatus } = await import("#lib/run-status.ts");
   setChatStatus("42:", {
     pendingInputSessionId: generalBefore.id,
     pendingInputRequestIds: ["stale-question"],
