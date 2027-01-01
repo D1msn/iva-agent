@@ -65,6 +65,7 @@ const SYSTEM_PATHS: Readonly<Record<string, PathClass>> = {
   "agent/lib/topics-tool.ts": "model",
   "packages/alert-state/index.ts": "transport",
   "packages/iva-core/src/telegram.ts": "transport",
+  "scripts/cli/remind.ts": "model",
   "scripts/jobs/watchdog.ts": "unreachable",
   "scripts/lib/deferred-command.ts": "notice",
   "scripts/lib/menu/index.ts": "screen",
@@ -85,6 +86,7 @@ const SYSTEM_PATHS: Readonly<Record<string, PathClass>> = {
   "scripts/poller/wizards.ts": "screen",
   "scripts/proactive/tick.ts": "model",
   "scripts/reminders/command.ts": "wake",
+  "scripts/reminders/fire.ts": "model",
   "scripts/smoke/chat.smoke.ts": "dev",
   "scripts/smoke/reminders.smoke.ts": "dev",
   "scripts/smoke/wire.smoke.ts": "dev",
@@ -94,7 +96,21 @@ const SYSTEM_PATHS: Readonly<Record<string, PathClass>> = {
 // Чем код сам говорит в Telegram: метод Bot API строкой, общий отправитель, Outbox, дроссель
 // Alert, ответ на команду моста, `iva notify`, доставка Report.
 const PRIMITIVE =
-  /"sendMessage"|"sendRichMessage"|"editMessageText"|sendTelegramHtml\(|sendThroughOutbox\(|alertOnce\(|replyTo\(|\["notify"|"notify",|deliverMemoryReport\(/u;
+  /"sendMessage"|"sendRichMessage"|"editMessageText"|sendTelegramHtml\(|\bsendBackgroundTelegram\s*\(|\.sendBackgroundTelegram\b|\bsend:\s*sendBackgroundTelegram\b|sendThroughOutbox\(|alertOnce\(|replyTo\(|\["notify"|"notify",|deliverMemoryReport\(/u;
+
+void test("background Telegram paths include calls and injected senders, not just imports", () => {
+  for (const use of [
+    "sendBackgroundTelegram(token, chat, part, options)",
+    "send: sendBackgroundTelegram,",
+    '(await import("../lib/telegram-send.ts")).sendBackgroundTelegram;',
+  ])
+    assert.match(use, PRIMITIVE);
+  assert.doesNotMatch(
+    'import { sendBackgroundTelegram } from "./transport.ts";',
+    PRIMITIVE,
+  );
+  assert.equal(SYSTEM_PATHS["scripts/proactive/tick.ts"], "model");
+});
 
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];
