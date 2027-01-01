@@ -113,6 +113,9 @@ void test("private topic requests through the poller and a reused live session",
     },
   };
   (globalThis as Record<string, unknown>).__topicModel = model;
+  const boundary = await import("../agent/lib/topic-read-boundary.ts");
+  assert.equal(typeof boundary.topicToolExecutor, "function");
+  assert.equal(typeof boundary.topicMcpExecutor, "function");
   writeFileSync(
     join(root, "agent/agent.ts"),
     `import {topicToolExecutor, topicMcpExecutor} from ${JSON.stringify(join(process.cwd(), "agent/lib/topic-read-boundary.ts"))}; export default {model:globalThis.__topicModel,toolExecutor:topicToolExecutor,mcpToolExecutor:topicMcpExecutor,limits:{maxStepsPerTurn:6}};`,
@@ -1104,11 +1107,11 @@ void test("private topic requests through the poller and a reused live session",
     assert.doesNotMatch(text, /retry, work around/u);
     for (const telegramOrigin of [
       undefined,
-      { ...row.telegramOrigin!, threadId: null },
-      { ...row.telegramOrigin!, threadId: 1 },
-      { ...row.telegramOrigin!, threadId: thread + 1 },
-      { ...row.telegramOrigin!, botId: "67" },
-      { ...row.telegramOrigin!, chatId: "43" },
+      { ...row.telegramOrigin, threadId: null },
+      { ...row.telegramOrigin, threadId: 1 },
+      { ...row.telegramOrigin, threadId: thread + 1 },
+      { ...row.telegramOrigin, botId: "67" },
+      { ...row.telegramOrigin, chatId: "43" },
     ])
       assert.notEqual(
         await admitAgentWake({ ...row, telegramOrigin }, text, admit),
@@ -1271,7 +1274,7 @@ void test("private topic requests through the poller and a reused live session",
       chat,
       from,
       message_id: seq,
-      date: rootRequest.message.date,
+      date: Math.floor(Date.now() / 1000),
       text: routingAnswer,
       reply_to_message: {
         chat,
@@ -1463,4 +1466,53 @@ void test("private topic requests through the poller and a reused live session",
   });
   assert.equal(prompts.length, beforeForgery);
   assert.equal(generalBefore.events.length, oldGeneralSize);
+});
+
+void test("synthetic delivery updates are neither General originals nor project creation receipts", async () => {
+  const { eventOf } = await import("../agent/lib/general-event.ts");
+  const { takeCreation } = await import("../agent/lib/general-forward.ts");
+  const { snapshot, unique } =
+    await import("../agent/lib/general-selection.ts");
+  const { deliveryUpdateId } = await import("../agent/lib/agent-wake-store.ts");
+  const id = deliveryUpdateId("outbox:66:42:82");
+  const date = Math.floor(Date.now() / 1000);
+  const address = { botId: "66", chatId: "42" };
+  const env = {
+    TELEGRAM_ALLOWED_USER_IDS: "42",
+    TELEGRAM_BOT_TOKEN: "66:fixture",
+  };
+  const { resolveTelegramBot } =
+    await import("../packages/telegram-bots/index.ts");
+  const bot = resolveTelegramBot(null, env);
+  assert.ok(bot);
+  assert.equal(
+    eventOf(
+      {
+        update_id: id,
+        message: {
+          date,
+          message_id: id,
+          text: "answer",
+          chat: { type: "private", id: 42 },
+          from: { is_bot: false, id: 42 },
+        },
+      },
+      bot,
+      env,
+    ),
+    undefined,
+  );
+  assert.equal(
+    takeCreation(
+      { thread: 82 },
+      {},
+      address,
+      { id, date, fingerprint: "fake", update: id },
+      () => true,
+    ),
+    undefined,
+  );
+  const s = snapshot({ version: 1, topics: [82], messages: {}, labels: { 82: { archived: true } } });
+  assert.ok(s);
+  assert.equal(unique(s, 82), undefined);
 });

@@ -794,7 +794,7 @@ test("F2 production main forwards admission into the real cron Outbox", async (t
     requests++;
     h.owner = NOW + 1000;
     h.now = NOW + 2000;
-    return new Response(JSON.stringify({ parameters: { retry_after: 1 } }), {
+    return new Response(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } }), {
       status: 429,
     });
   });

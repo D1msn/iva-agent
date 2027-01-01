@@ -34,7 +34,7 @@ async function deliver(t: TestContext, origin: "watch" | "brief" | "reminder") {
     assert.ok(typeof init.body === "string");
     sent.push(init.body);
     return Promise.resolve(
-      Response.json({ ok: true, result: { message_id: 41 } }),
+      Response.json({ ok: true, result: { message_id: 41, chat, from: bot } }),
     );
   });
   const runTurn = () =>

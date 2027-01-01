@@ -829,3 +829,24 @@ void test("a real failure in General does not generate an outbox wake", async (t
   assert.equal(calls.length, 1);
   assert.equal(listAgentWakes(dataDir).length, before);
 });
+
+void test("outbox scope and recovery never accept General, an alias or a secondary bot", async () => {
+  const { outboxKey, validRecovery } =
+    await import("../agent/lib/telegram-recovery.ts");
+  const origin = { botId: "66", chatId: "42", threadId: 82, isPrimary: true };
+  const data = { origin, message: 200, mode: "reply" as const };
+  assert.ok(validRecovery(data));
+  assert.equal(outboxKey(data), "outbox:66:42:82");
+  for (const candidate of [
+    { threadId: null },
+    { threadId: 1 },
+    { threadId: "82" },
+    { isPrimary: false },
+    { chatId: "042" },
+    { botId: "066" },
+  ])
+    assert.equal(
+      validRecovery({ ...data, origin: { ...origin, ...candidate } }),
+      false,
+    );
+});
