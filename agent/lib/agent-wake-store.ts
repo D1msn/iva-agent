@@ -71,8 +71,16 @@ export function validTelegramOrigin(value: unknown): value is TelegramOrigin {
   );
 }
 
+// The updater loads this wire format before npm ci. Recovery policy and the
+// Telegram/topic dependencies belong to the consumer, not to the wake store.
+export type Recovery = {
+  origin: TelegramOrigin;
+  message: number;
+  binding?: string;
+  mode: "reply" | "audit";
+};
+
 /** Что знает место ошибки. Всё, кроме ключа и источника, идёт модели словами. */
-type Recovery = import("./telegram-recovery.ts").Recovery;
 export type AgentWakeInput = {
   readonly recovery?: Recovery;
   readonly telegramOrigin?: TelegramOrigin;

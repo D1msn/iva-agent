@@ -9,22 +9,14 @@ import {
   botIdFromToken,
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
-import {
-  validTelegramOrigin,
-  type TelegramOrigin,
-} from "./agent-wake-store.ts";
+import { validTelegramOrigin, type Recovery } from "./agent-wake-store.ts";
 import { generalEnabled } from "./general-policy.ts";
 import { snapshot, unique } from "./general-selection.ts";
 import type { OutboxResult } from "./outbox.ts";
 import { edit, named, positive, scope } from "./private-topic-book.ts";
 import { active } from "./topic-records.ts";
 
-export type Recovery = {
-  origin: TelegramOrigin;
-  message: number;
-  binding?: string;
-  mode: "reply" | "audit";
-};
+export type { Recovery } from "./agent-wake-store.ts";
 
 type Destination = Pick<TelegramHandle, "chatId" | "messageThreadId">;
 type Attributes = Readonly<Record<string, unknown>>;

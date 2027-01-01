@@ -1,8 +1,9 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registration promises */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -225,7 +226,7 @@ function aliasTarget(specifier: string, repository: string): string | null {
   return null;
 }
 
-test("the new version's updater runs before there is a node_modules to run with", () => {
+test("the new version's updater runs before there is a node_modules to run with", (t) => {
   // It is started in a version directory that has just been unpacked, so the
   // whole graph it reaches on the way to `npm ci` has to be built-ins and files
   // from the tree itself. One import of a package is a crash with no update.
@@ -265,6 +266,35 @@ test("the new version's updater runs before there is a node_modules to run with"
   }
   assert.deepEqual(foreign, []);
   assert.ok(seen.size > 5, "the import graph was not walked");
+
+  // Also exercise native type stripping and alias resolution on an unpacked
+  // tree. Deliberately stop at preflight, before any install/service action.
+  const home = mkdtempSync(join(tmpdir(), "iva-unpacked-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const unpacked = join(home, "candidate");
+  for (const file of [...seen, join(repository, "package.json")]) {
+    const target = join(unpacked, relative(repository, file));
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(file, target);
+  }
+  writeFileSync(join(home, ".env"), "MODEL_PROVIDER=preflight-fixture\n");
+  const report = join(home, "report.json");
+  const child = spawnSync(
+    process.execPath,
+    ["scripts/update-finish.ts", home, "0.3.20-abcdefabcdef"],
+    {
+      cwd: unpacked,
+      env: { HOME: home, PATH: "", IVA_UPDATE_OUTCOME: report },
+      encoding: "utf8",
+      timeout: 10_000,
+    },
+  );
+  assert.equal(child.status, 1, child.stderr);
+  assert.ok(existsSync(report), child.stderr);
+  assert.match(
+    readFileSync(report, "utf8"),
+    /Invalid MODEL_PROVIDER.*preflight-fixture/u,
+  );
 });
 
 test("a package outside the tree is still what the updater's walk refuses", () => {
