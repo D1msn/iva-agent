@@ -1,11 +1,21 @@
-import { eventOf, fresh, linked, type Clarification } from "./general-event.ts";
+import {
+  routingEvent,
+  fresh,
+  linked,
+  type Clarification,
+} from "./general-event.ts";
 import {
   afterTopicRead,
   bindSummary,
   takeSummary,
   noteTopicRead,
 } from "./topic-summary.ts";
-import { createdReceipt, takeCreation } from "./general-forward.ts";
+import {
+  createdReceipt,
+  existingMaterial,
+  takeCreation,
+  transferRecorded,
+} from "./general-forward.ts";
 import { catalogue, setProfile, materials } from "./topic-catalogue.ts";
 import { operate, messages, select } from "./topic-messages.ts";
 import { active, safeLine } from "./topic-records.ts";
@@ -22,7 +32,7 @@ import {
 import { previewDeletion } from "./topic-deletion.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { resolveTelegramBot } from "../../packages/telegram-bots/index.ts";
-import { privatePostId } from "./private-topics.ts";
+import { hasForeignOrigin, privatePostId } from "./private-topics.ts";
 import {
   ownerChatOriginOf,
   isTurnUntrustedData,
@@ -530,7 +540,7 @@ async function postText(
     ((!isNote || m.text !== undefined) && m.text !== text)
   )
     return uncertain;
-  return { ok: true, sent } as const;
+  return { ok: true, sent, receipt: m } as const;
 }
 
 function sendTarget(book: Book, r: Receiver, id: number) {
@@ -997,6 +1007,7 @@ async function writeTopic(
             book.labels?.[input.id!]?.sendAttempt?.status === "uncertain")
         )
           return;
+        if (r.originalForward && book.writes?.[r.revision]) return;
         return claim(book, r, input);
       },
       !!r.summaryCurrent,
@@ -1041,8 +1052,53 @@ export async function forwardCreatedOriginal(
   env = process.env,
   clarification?: Clarification,
 ) {
+  if (
+    !isRecord(result) ||
+    result.ok !== true ||
+    result.status !== "created" ||
+    !isRecord(result.topic) ||
+    !named(result.topic.id)
+  )
+    return denied;
+  return forwardGeneralOriginal(
+    { created: result, thread: result.topic.id },
+    original,
+    r,
+    current,
+    env,
+    clarification,
+  );
+}
+
+export function forwardExistingMaterial(
+  target: { thread: number; stamp: string },
+  original: Record<string, unknown>,
+  r: Mutation,
+  current: (book: Book, thread: number) => boolean,
+  env: NodeJS.ProcessEnv,
+  clarification?: Clarification,
+) {
+  return forwardGeneralOriginal(
+    { thread: target.thread, stamp: target.stamp },
+    original,
+    r,
+    current,
+    env,
+    clarification,
+  );
+}
+
+async function forwardGeneralOriginal(
+  destination:
+    { created: object; thread: number } | { stamp: string; thread: number },
+  original: Record<string, unknown>,
+  r: Mutation,
+  current: (book: Book, thread: number) => boolean,
+  env: NodeJS.ProcessEnv,
+  clarification?: Clarification,
+) {
   try {
-    const event = eventOf(original, r.bot, env);
+    const event = routingEvent(original, r.bot, env);
     if (
       !event ||
       r.thread ||
@@ -1051,33 +1107,26 @@ export async function forwardCreatedOriginal(
       r.replay ||
       event.id !== r.revision ||
       event.address.botId !== r.address.botId ||
-      event.address.chatId !== r.address.chatId ||
-      !isRecord(result) ||
-      result.ok !== true ||
-      result.status !== "created" ||
-      !isRecord(result.topic) ||
-      !named(result.topic.id)
+      event.address.chatId !== r.address.chatId
     )
       return denied;
-    const thread = result.topic.id;
-    const proof = takeCreation(
-      result,
-      r,
-      r.address,
-      event,
-      (b) =>
-        b.latestOwner === (clarification?.id ?? event.id) &&
-        (clarification
-          ? linked(b, event, clarification)
-          : !b.generalRoutes?.[event.id]?.clarification) &&
-        current(b, thread),
-    );
+    const { thread } = destination;
+    const valid = (b: Book) =>
+      b.latestOwner === (clarification?.id ?? event.id) &&
+      (clarification
+        ? linked(b, event, clarification)
+        : !b.generalRoutes?.[event.id]?.clarification) &&
+      current(b, thread);
+    const proof =
+      "created" in destination
+        ? takeCreation(destination.created, r, r.address, event, valid)
+        : existingMaterial(event, thread, destination.stamp, valid);
     if (!proof || thread !== proof.thread) return denied;
     const live = () =>
       env.TELEGRAM_GENERAL_ROUTING === "topics" &&
       !!env.TELEGRAM_WEBHOOK_SECRET_TOKEN &&
       resolveTelegramBot(null, env)?.token === r.bot.token &&
-      eventOf(original, r.bot, env)?.fingerprint === event.fingerprint &&
+      routingEvent(original, r.bot, env)?.fingerprint === event.fingerprint &&
       fresh(event) &&
       r.live();
     const input = topicInput.parse({
@@ -1100,4 +1149,77 @@ export async function forwardCreatedOriginal(
   } catch {
     return uncertain;
   }
+}
+
+// Closed Bridge continuation, not a configurable send. Do not start a turn,
+// pass the article to Eve, or accept generated text. Claim the second step
+// before IO; a missing, partial or lost receipt never authorizes another POST.
+export async function askAboutMaterial(
+  r: Mutation,
+  thread: number,
+  forwarded: number,
+  current: (book: Book, thread: number) => boolean,
+) {
+  const { address, revision: id } = r;
+  const text = "Что сделать с этим материалом?";
+  const input = topicInput.parse({ action: "send", id: thread, text });
+  const valid = (book: Book, stepCount: 1 | 2) =>
+    r.live() &&
+    current(book, thread) &&
+    book.generalRoutes?.[id]?.material === true &&
+    forwarded > (book.latestOwner ?? id) &&
+    transferRecorded(book, id, thread, forwarded, stepCount);
+  return manage(address, async () => {
+    const state = await edit(
+      address,
+      (b) => (valid(b, 1) ? claim(b, r, input) : undefined),
+      true,
+    );
+    if (!state || state.replay) return false;
+    const reserved = (book: Book) => {
+      const steps = book.writes?.[id];
+      if (
+        !Array.isArray(steps) ||
+        steps.length !== 2 ||
+        steps[1].done ||
+        steps[1].digest !== state.digest ||
+        steps[1].slot !== `send:${thread}`
+      )
+        return;
+      // Validate the same transfer while the only additional step is ours.
+      if (valid(book, 2)) return steps[1];
+    };
+    const result = await postText(r, thread, text, () =>
+      edit(address, (b) => !!reserved(b), true),
+    );
+    if (
+      !result.ok ||
+      result.sent <= forwarded ||
+      hasForeignOrigin(result.receipt) ||
+      result.receipt.edit_date !== undefined
+    )
+      return false;
+    return edit(
+      address,
+      (b) => {
+        const step = reserved(b);
+        if (
+          !step ||
+          b.messages[result.sent] !== undefined ||
+          b.topics.includes(result.sent) ||
+          !bind(b, result.sent, thread)
+        )
+          return false;
+        (b.posts ??= {})[result.sent] = {
+          author: "bot",
+          kind: "text",
+          at: Math.floor(Date.now() / 1000),
+        };
+        step.done = true;
+        step.outputs = [result.sent];
+        return true;
+      },
+      true,
+    );
+  }).catch(() => false);
 }

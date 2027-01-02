@@ -23,7 +23,11 @@ const bot = {
 };
 const work =
   "Продолжи проектировать навигацию агентов из Work-rasoft к документации вложенных проектов";
-const pick = JSON.stringify({ intent: "work", slots: [1] });
+const pick = JSON.stringify({
+  purpose: "request",
+  intent: "reuse",
+  slots: [1],
+});
 const now = () => Math.floor(Date.now() / 1000);
 let seq = 300;
 const incoming = (
@@ -217,15 +221,15 @@ void test("obsolete general decisions fail closed; ambiguity, invalid output, du
   }
   const count = sent.length;
   for (const output of [
-    '{"intent":"work","slots":[1,2]}',
-    '{"intent":"work","slots":[1,1]}',
-    '{"intent":"work","slots":[1.00000000000000000001]}',
-    '{"intent":"work","slots":[1e0]}',
-    '{"intent":"work","slots":[2],"slots":[1]}',
+    '{"purpose":"request","intent":"reuse","slots":[1,2]}',
+    '{"purpose":"request","intent":"reuse","slots":[1,1]}',
+    '{"purpose":"request","intent":"reuse","slots":[1.00000000000000000001]}',
+    '{"purpose":"request","intent":"reuse","slots":[1e0]}',
+    '{"purpose":"request","intent":"reuse","slots":[2],"slots":[1]}',
     '{"intent":"general","intent":"work","slots":[1]}',
-    '{"intent":"clarify"}',
-    '{"intent":"work","slots":[999]}',
-    '{"intent":"work","slots":[1],"thread":82}',
+    '{"purpose":"request","intent":"clarify"}',
+    '{"purpose":"request","intent":"reuse","slots":[999]}',
+    '{"purpose":"request","intent":"reuse","slots":[1],"thread":82}',
     "not json",
     null,
   ]) {
@@ -326,7 +330,9 @@ void test("only the owner's exact button resumes a clarification once", async ()
   const count = sent.length,
     n = asks.length,
     called = calls;
-  await route(event, () => Promise.resolve('{"intent":"clarify"}'));
+  await route(event, () =>
+    Promise.resolve('{"purpose":"request","intent":"clarify"}'),
+  );
   await route(event);
   assert.equal(asks.length, n + 1);
   assert.equal(asks.at(-1), question);
@@ -377,7 +383,8 @@ void test("only the owner's exact button resumes a clarification once", async ()
 void test("choice is bound to the prompt, fresh catalogue and free owner; old choices cannot dispatch to General", async () => {
   await seed();
   const before = sent.length;
-  const clarify = () => Promise.resolve('{"intent":"clarify"}');
+  const clarify = () =>
+    Promise.resolve('{"purpose":"request","intent":"clarify"}');
   await route(incoming(), clarify);
   const previous = tap(1);
   const original = incoming();
@@ -427,7 +434,8 @@ void test("an unconfirmed prompt or expired choice cannot revive the task", asyn
   await processTelegramUpdate(event, 0, {
     topicBot: bot,
     handleControlImpl: () => Promise.resolve(false),
-    classifyImpl: () => Promise.resolve('{"intent":"clarify"}'),
+    classifyImpl: () =>
+      Promise.resolve('{"purpose":"request","intent":"clarify"}'),
     saveOffsetImpl: () => Promise.resolve(),
     askTopicImpl: ({ keyboard }) => {
       missing = keyboard![0][0].callback_data;
@@ -440,7 +448,9 @@ void test("an unconfirmed prompt or expired choice cannot revive the task", asyn
   const bad = tap(0);
   bad.callback_query.data = missing;
   await route(bad);
-  await route(incoming(), () => Promise.resolve('{"intent":"clarify"}'));
+  await route(incoming(), () =>
+    Promise.resolve('{"purpose":"request","intent":"clarify"}'),
+  );
   const expired = tap(1);
   const future = Date.now() + 301000;
   t.mock.method(Date, "now", () => future);
@@ -452,7 +462,9 @@ void test("an unconfirmed prompt or expired choice cannot revive the task", asyn
 const create =
   (name = "Мастерская") =>
   () =>
-    Promise.resolve(JSON.stringify({ intent: "create", name }));
+    Promise.resolve(
+      JSON.stringify({ purpose: "request", intent: "create", name }),
+    );
 void test("new work requires separate opt-in, a full catalogue and matching Bot API receipt; concurrent replay and inbox retries do not post twice", async (t) => {
   await seed();
   const before = sent.length;
@@ -495,10 +507,10 @@ void test("new work requires separate opt-in, a full catalogue and matching Bot 
   ])
     await route(incoming(), create(name));
   for (const raw of [
-    '{"intent":"create","name":"Проект","slots":[1]}',
-    '{"intent":"create","name":"Проект","extra":true}',
-    '{"intent":"create","name":"Другой","name":"Проект"}',
-    '{"intent":"clarify"}',
+    '{"purpose":"request","intent":"create","name":"Проект","slots":[1]}',
+    '{"purpose":"request","intent":"create","name":"Проект","extra":true}',
+    '{"purpose":"request","intent":"create","name":"Другой","name":"Проект"}',
+    '{"purpose":"request","intent":"clarify"}',
     '{"intent":"unknown"}',
   ])
     await route(incoming(), () => Promise.resolve(raw));
@@ -549,7 +561,9 @@ void test("observed topic without project is usable; ambiguous, hidden or stale 
   let seen = "";
   await route(incoming(), (input) => {
     seen = input;
-    return Promise.resolve('{"intent":"work","slots":[2]}');
+    return Promise.resolve(
+      '{"purpose":"request","intent":"reuse","slots":[2]}',
+    );
   });
   assert.match(seen, /Учёба/u);
   assert.equal(sent.at(-1)?.iva_execution_thread, 99);
@@ -970,9 +984,12 @@ void test("presentation does not grant authority or change the address; receipts
   assert.equal(calls, before);
 });
 
-const clarify = () => Promise.resolve('{"intent":"clarify"}');
+const clarify = () =>
+  Promise.resolve('{"purpose":"request","intent":"clarify"}');
 const link = () =>
-  Promise.resolve('{"intent":"work","slots":[1],"linked":true}');
+  Promise.resolve(
+    '{"purpose":"request","intent":"reuse","slots":[1],"linked":true}',
+  );
 
 void test("plain answer binds only the immediate open question; the original, not the assent, enters the target once", async () => {
   await seed();
@@ -1159,7 +1176,7 @@ void test("an unrelated new task stays independent, a linked ambiguous assent re
   await route(incoming(), clarify);
   const independent = incoming({ text: "Как устроены счета?" });
   await route(independent, () =>
-    Promise.resolve('{"intent":"work","slots":[2]}'),
+    Promise.resolve('{"purpose":"request","intent":"reuse","slots":[2]}'),
   );
   assert.deepEqual(sent.at(-1), { ...independent, iva_execution_thread: 99 });
   const root = incoming();
@@ -1224,7 +1241,7 @@ void test("an incomplete profile does not veto an unrelated unique choice, but o
   assert.partialDeepStrictEqual(JSON.parse(raw), { creationAllowed: false });
   assert.equal(sent.length, before + 1);
   await route(incoming(), () =>
-    Promise.resolve('{"intent":"work","slots":[2]}'),
+    Promise.resolve('{"purpose":"request","intent":"reuse","slots":[2]}'),
   );
   assert.equal(sent.length, before + 1);
 });

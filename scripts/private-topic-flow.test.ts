@@ -967,7 +967,7 @@ void test("private topic requests through the poller and a reused live session",
         };
         const slot = profiles.find((r) => r.project === "Control Center")?.slot;
         return Promise.resolve(
-          JSON.stringify({ intent: "work", slots: [slot] }),
+          JSON.stringify({ purpose: "request", intent: "reuse", slots: [slot] }),
         );
       },
       admitImpl: (u) =>
@@ -1193,7 +1193,7 @@ void test("private topic requests through the poller and a reused live session",
   const handle = (update: TelegramQueueUpdate) =>
     processTelegramUpdate(update, 0, {
       saveOffsetImpl: () => Promise.resolve(),
-      classifyImpl: () => Promise.resolve('{"intent":"clarify"}'),
+      classifyImpl: () => Promise.resolve('{"purpose":"request","intent":"clarify"}'),
       admitImpl: (u) =>
         admitTelegramUpdate(u, {
           enqueueImpl: (key, candidate) => {
@@ -1304,7 +1304,7 @@ void test("private topic requests through the poller and a reused live session",
       };
       const slot = profiles.find((r) => r.project === "Control Center")?.slot;
       return Promise.resolve(
-        JSON.stringify({ intent: "work", slots: [slot], linked: true }),
+        JSON.stringify({ purpose: "request", intent: "reuse", slots: [slot], linked: true }),
       );
     },
     admitImpl: (u) =>
@@ -1379,7 +1379,7 @@ void test("private topic requests through the poller and a reused live session",
           creationAllowed: true,
         });
         assert.equal(input.split(repo).length, 2);
-        return Promise.resolve('{"intent":"create","name":"Workshop"}');
+        return Promise.resolve('{"purpose":"request","intent":"create","name":"Workshop"}');
       },
       admitImpl: (u) => {
         methods.push("admit");
@@ -1439,6 +1439,55 @@ void test("private topic requests through the poller and a reused live session",
   assert.equal(newTopic.auth?.current?.attributes?.untrusted_source, "true");
   assert.equal(generalBefore.events.length, oldGeneralSize);
   assert.equal(answers.length, beforeNew + 1);
+  // Real poller + configured primary + mocked wire: filing is terminal before
+  // either the General or existing named session sees the forwarded article.
+  const beforeFiling = methods.length;
+  const priorFilingTurns = prompts.length;
+  const namedSize = newTopic.events.length;
+  const filing = {
+    update_id: ++seq,
+    message: {
+      chat,
+      from,
+      date: Math.floor(Date.now() / 1000),
+      message_id: seq,
+      text: "SMAT — самоорганизация агентов. https://example.invalid/smat",
+      forward_origin: {
+        type: "hidden_user",
+        sender_user_name: "Other",
+        date: 1,
+      },
+    },
+  };
+  for (let n = 0; n < 2; n++)
+    await processTelegramUpdate(filing, 0, {
+      saveOffsetImpl: () => Promise.resolve(),
+      classifyImpl: (input) => {
+        const { profiles } = JSON.parse(input) as {
+          profiles: { slot: number; project: string }[];
+        };
+        const slot = profiles.find((r) => r.project === "Workshop")?.slot;
+        return Promise.resolve(
+          JSON.stringify({
+            purpose: "material",
+            intent: "reuse",
+            slots: [slot],
+          }),
+        );
+      },
+      admitImpl: () => assert.fail("material must never enter FIFO"),
+    });
+  assert.deepEqual(methods.slice(beforeFiling), [
+    "forwardMessages",
+    "sendMessage",
+  ]);
+  assert.deepEqual(forwards.at(-1)?.message_ids, [filing.message.message_id]);
+  assert.equal(messages.at(-1)?.message_thread_id, 280001);
+  assert.equal(messages.at(-1)?.text, "Что сделать с этим материалом?");
+  assert.equal(prompts.length, priorFilingTurns);
+  assert.equal(newTopic.events.length, namedSize);
+  assert.equal(generalBefore.events.length, oldGeneralSize);
+  seq = Math.max(seq, post);
   const beforeForgery = prompts.length;
   // Same body with the route stripped, including through the public webhook.
   const stripped = {

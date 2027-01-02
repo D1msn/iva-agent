@@ -127,17 +127,21 @@ export function unique(s: Snapshot, thread: number) {
     binding: digest(row),
   };
 }
+const purpose = z.enum(["request", "material"]);
 const proposal = z.discriminatedUnion("intent", [
   z.strictObject({
+    purpose,
     intent: z.literal("clarify"),
     linked: z.literal(true).optional(),
   }),
   z.strictObject({
-    intent: z.literal("work"),
+    purpose,
+    intent: z.literal("reuse"),
     linked: z.literal(true).optional(),
     slots: z.tuple([z.number().int().min(1).max(MAX_PROJECTS)]),
   }),
   z.strictObject({
+    purpose,
     intent: z.literal("create"),
     linked: z.literal(true).optional(),
     name: z.string().min(1).max(64),
@@ -149,7 +153,7 @@ type Refusal =
   | "model-failure"
   | "clarify"
   | "create-denied";
-type Proposal = { linked?: true } & (
+type Proposal = { linked?: true; purpose?: z.infer<typeof purpose> } & (
   | { reason: Refusal }
   | { thread: number; name?: never }
   | { name: string; thread?: never }
@@ -159,7 +163,12 @@ export async function propose(
   s: Snapshot,
   classify: Classifier,
   creationAllowed: boolean,
-  openQuestion?: { original: string; question: string; directReply: boolean },
+  openQuestion?: {
+    original: string;
+    question: string;
+    directReply: boolean;
+    purpose: z.infer<typeof purpose>;
+  },
 ): Promise<Proposal> {
   const signal = AbortSignal.timeout(6000);
   let raw: string;
@@ -167,6 +176,7 @@ export async function propose(
     const input = JSON.stringify({
       profiles: s.profiles,
       message: event.text,
+      source: event.forwarded ? "forward" : "direct",
       creationAllowed,
       openQuestion,
     });
@@ -193,16 +203,23 @@ export async function propose(
       (result.linked && !openQuestion)
     )
       return invalid;
-    const { linked } = result;
-    if (result.intent === "clarify") return { reason: "clarify", linked };
-    if (result.intent === "work") {
+    const { linked, purpose } = result;
+    if (
+      (event.forwarded && (purpose !== "material" || linked)) ||
+      ((linked || openQuestion?.directReply) &&
+        purpose !== openQuestion?.purpose)
+    )
+      return invalid;
+    if (result.intent === "clarify")
+      return { reason: "clarify", purpose, linked };
+    if (result.intent === "reuse") {
       if (!/\[\s*[1-9]\d?\s*\]/u.test(raw)) return invalid;
       const row = s.rows[result.slots[0] - 1];
       return row && unique(s, row.thread)
-        ? { thread: row.thread, linked }
+        ? { thread: row.thread, purpose, linked }
         : invalid;
     }
-    if (!creationAllowed) return { reason: "create-denied", linked };
+    if (!creationAllowed) return { reason: "create-denied", purpose, linked };
     const name = safeLabel(result.name);
     if (
       !name ||
@@ -212,7 +229,7 @@ export async function propose(
       s.rows.some((r) => matches(r, name))
     )
       return invalid;
-    return { name, linked };
+    return { name, purpose, linked };
   } catch {
     return invalid;
   }

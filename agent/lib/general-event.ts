@@ -9,7 +9,11 @@ import {
   type Bot,
 } from "./private-topic-book.ts";
 import { deletionTarget, digestValue, topicSource } from "./topic-request.ts";
-import { generalText, hasForeignOrigin } from "./private-topics.ts";
+import {
+  generalText,
+  forwardedText,
+  hasForeignOrigin,
+} from "./private-topics.ts";
 
 export const MAX_AGE = 300;
 const digest = (value: unknown) => digestValue(JSON.stringify(value));
@@ -21,6 +25,7 @@ export type Event = {
   date: number;
   text: string;
   fingerprint: string;
+  forwarded?: true;
 };
 
 // Called after physical topic resolution, never on a reply or on a synthetic
@@ -85,6 +90,47 @@ export function eventOf(
     ]),
   };
 }
+// Use only for routing. eventOf stays direct-only for FIFO, pending answers,
+// ordinary tools and work. A forward may not answer a routing question either.
+export function routingEvent(
+  update: Raw,
+  bot: Bot | null,
+  env: NodeJS.ProcessEnv,
+): Event | undefined {
+  const msg = update.message;
+  if (!isRecord(msg) || msg.forward_origin === undefined)
+    return eventOf(update, bot, env);
+  const text = forwardedText(msg);
+  if (
+    !text ||
+    env.TELEGRAM_GENERAL_ROUTING !== "topics" ||
+    msg.message_thread_id !== undefined
+  )
+    return;
+  const { forward_origin, ...ownerEnvelope } = msg;
+  const outer = eventOf({ ...update, message: ownerEnvelope }, bot, env);
+  if (!outer) return;
+  return {
+    ...outer,
+    forwarded: true,
+    fingerprint: digest(["forward", outer.fingerprint, forward_origin]),
+  };
+}
+export function confirmed(
+  book: Book,
+  event: Pick<Event, "id" | "date" | "forwarded">,
+) {
+  const post = book.posts?.[event.id];
+  return (
+    book.messages[event.id] === null &&
+    !!post &&
+    !post.album &&
+    post.at === event.date &&
+    (event.forwarded
+      ? post.kind === "transfer" && post.author === "transfer"
+      : post.kind === "text" && post.author === "owner")
+  );
+}
 export function fresh(event: Event) {
   const age = Math.floor(Date.now() / 1000) - event.date;
   return age >= -15 && age <= MAX_AGE;
@@ -99,9 +145,10 @@ export function intakeOf(update: Raw, bot: Bot | null, env: NodeJS.ProcessEnv) {
   const msg = update.message;
   if (!isRecord(msg)) return;
   const { reply_to_message: reply, ...body } = msg;
-  const event = eventOf({ ...update, message: body }, bot, env);
+  const event = routingEvent({ ...update, message: body }, bot, env);
   if (!event) return;
   if (reply === undefined) return { event };
+  if (event.forwarded) return;
   if (
     !isRecord(reply) ||
     !isRecord(reply.from) ||

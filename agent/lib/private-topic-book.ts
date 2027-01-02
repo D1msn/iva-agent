@@ -72,6 +72,7 @@ export type Book = {
     {
       fingerprint: string;
       clarification?: string;
+      material?: true;
       update: number;
       thread?: number;
       stamp?: string;
@@ -248,6 +249,12 @@ export async function edit<T>(
               r.update < 2 ** 52 &&
               typeof r.fingerprint === "string" &&
               /^[a-f0-9]{64}$/u.test(r.fingerprint) &&
+              (r.material === undefined ||
+                (r.material === true &&
+                  r.claimed === true &&
+                  r.admitted === undefined &&
+                  r.thread === undefined &&
+                  r.publishing === undefined)) &&
               (r.clarification === undefined ||
                 (typeof r.clarification === "string" &&
                   /^[a-f0-9]{64}$/u.test(r.clarification))) &&

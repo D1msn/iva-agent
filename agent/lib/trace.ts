@@ -449,6 +449,8 @@ export function traceGeneralRoute(
     | "clarify"
     | "create-unconfirmed"
     | "forward-unconfirmed"
+    | "material-placed"
+    | "material-question-unconfirmed"
     | "created"
     | "reuse"
     | "replay"

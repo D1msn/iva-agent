@@ -1,3 +1,4 @@
+import { generalNotice } from "./general-notices.ts";
 import { isDeliveryUpdate } from "./agent-wake-store.ts";
 import { recoveryAvailable, validRecovery, type Recovery } from "./telegram-recovery.ts";
 import { traceGeneralRoute } from "./trace.ts";
@@ -323,7 +324,11 @@ export async function preparePeerBotWebhookRequest(
       : body.message;
     const before = isRecord(message) ? message.message_thread_id : undefined;
     const pick = await routePrivateTopic(body, bot, env, options.fetchImpl);
-    if (pick && !pick.silent) {
+    const general = generalInbox(body.message, bot, env);
+    if (
+      pick && !pick.silent &&
+      (!general || (await generalNotice(general, body)))
+    ) {
       await clarifyTopic(bot, pick, options, env);
     }
     if (pick || privateTopicService(body.message, bot, env)) {
@@ -374,7 +379,7 @@ export async function preparePeerBotWebhookRequest(
         };
         if (answer && answer.stamp === stamp) return { ...base, answer };
         traceGeneralRoute("blocked");
-        if (authenticated && options.resolvedBot)
+        if (authenticated && options.resolvedBot && (await generalNotice(addr, body)))
           await clarifyTopic(
             options.resolvedBot,
             { chatId: addr.chatId, text: WHERE },
@@ -916,7 +921,10 @@ export async function handleAcceptedTelegramWebhook<TState>(
       if (routed) {
         const route = await claimGeneral(routed, resolvedBot, env);
         if (!route || "stale" in route) {
-          if (route && resolvedBot) {
+          if (
+            route && resolvedBot?.botId &&
+            (await generalNotice({botId: resolvedBot.botId, chatId: route.chatId}, routed))
+          ) {
             // Claimed before sending: no retry after an uncertain delivery.
             await clarifyTopic(
               resolvedBot,
@@ -964,7 +972,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
             }
           }
           receiptContext.getStore()!.handled = true;
-          if (answer && resolvedBot)
+          if (answer && resolvedBot && (await answer.notice()))
             await clarifyTopic(
               resolvedBot,
               { chatId: answer.chatId, text: WHERE },

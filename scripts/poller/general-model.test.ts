@@ -19,7 +19,7 @@ void test("classifier: configured model via AI SDK, one no-tool request, no Iva 
     ],
     message: "Доработай навигацию по вложенным проектам",
   });
-  const output = '{"intent":"work","slots":[1]}';
+  const output = '{"purpose":"request","intent":"reuse","slots":[1]}';
   t.mock.method(globalThis, "fetch", (url: unknown, init: RequestInit) => {
     calls++;
     assert.equal(url, "https://fixture.invalid/v1/chat/completions");

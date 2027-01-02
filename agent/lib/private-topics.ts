@@ -186,6 +186,64 @@ export function generalText(raw: Record<string, unknown>) {
   return text;
 }
 
+// A single textual Bot API forward *submitted* by the owner. Never turn its
+// origin into a principal, a reply anchor, an address or a tool source. The
+// physical resolver and the Bridge both require this exact envelope.
+export function forwardedText(msg: Raw) {
+  const origin = msg.forward_origin;
+  if (
+    !isRecord(origin) ||
+    !positive(origin.date) ||
+    !positive(msg.date) ||
+    msg.date > 9999999999 ||
+    origin.date > msg.date ||
+    (msg.message_thread_id !== undefined && msg.message_thread_id !== 1) ||
+    (msg.is_topic_message !== undefined && msg.is_topic_message !== false) ||
+    !isRecord(msg.chat) ||
+    msg.chat.type !== "private" ||
+    !positive(msg.chat.id) ||
+    !isRecord(msg.from) ||
+    msg.from.is_bot !== false ||
+    msg.from.id !== msg.chat.id ||
+    !positive(msg.message_id) ||
+    !Object.keys(msg).every((key) =>
+      [
+        "message_id",
+        "from",
+        "chat",
+        "date",
+        "message_thread_id",
+        "is_topic_message",
+        "forward_origin",
+        "text",
+        "entities",
+        "link_preview_options",
+        "effect_id",
+      ].includes(key),
+    )
+  )
+    return;
+  const chat = origin.type === "chat" ? origin.sender_chat : origin.chat;
+  const known =
+    (origin.type === "channel" &&
+      isRecord(chat) &&
+      chat.type === "channel" &&
+      isSafeInteger(chat.id) &&
+      chat.id < 0 &&
+      positive(origin.message_id)) ||
+    (origin.type === "chat" &&
+      isRecord(chat) &&
+      isSafeInteger(chat.id) &&
+      chat.id < 0) ||
+    (origin.type === "user" &&
+      isRecord(origin.sender_user) &&
+      positive(origin.sender_user.id)) ||
+    (origin.type === "hidden_user" &&
+      typeof origin.sender_user_name === "string" &&
+      !!origin.sender_user_name.trim());
+  if (known) return generalText(msg);
+}
+
 // Bot API omits BOTH topic fields on a new General post. Missing fields
 // on a reply, quoted original or button are not evidence of General.
 function freshGeneralPost(msg: Raw): boolean {
@@ -395,6 +453,8 @@ export async function routePrivateTopic(
     );
   const general =
     wire === 1 || (wire === undefined && msg.is_topic_message === false);
+  const forward =
+    !cb && env.TELEGRAM_GENERAL_ROUTING === "topics" && forwardedText(msg);
   const id = msg.message_id;
   const service = !cb && privateTopicService(msg, bot, env);
   try {
@@ -471,7 +531,7 @@ export async function routePrivateTopic(
       else if (cb) target = originalTopic(msg, addr, book, true);
       else if (reply && !hasForeignOrigin(msg))
         target = originalTopic(reply, addr, book, false);
-      else if (general) target = null;
+      else if (general || forward) target = null;
       else if (!reply && wire === undefined && telegramCommand(msg)?.control)
         return;
       else if (update.callback_query === undefined && freshGeneralPost(msg))
@@ -485,7 +545,16 @@ export async function routePrivateTopic(
         (book.messages[id] !== undefined && book.messages[id] !== target)
       )
         return ask();
-      if (!cb && !hasForeignOrigin(msg)) {
+      if (forward && target === null) {
+        // Unlike direct text, this is a transfer, never an owner post. No
+        // forwarding rights outside a verified material placement in General.
+        if (!book.posts?.[id] && bind(book, id, null))
+          (book.posts ??= {})[id] = {
+            author: "transfer",
+            kind: "transfer",
+            at: Number(msg.date),
+          };
+      } else if (!cb && !hasForeignOrigin(msg)) {
         if (bind(book, id, target)) {
           // Only a General owner text gets this projection. No new eligibility
           // for ordinary topic tools, media, reply targets or third parties.

@@ -1,4 +1,6 @@
+import { generalNotice } from "#lib/general-notices.ts";
 import {
+  hasForeignOrigin,
   routePrivateTopic,
   privateTopicService,
   rememberPrivatePost,
@@ -322,7 +324,7 @@ export async function processTelegramUpdate(
         admitImpl,
       );
       if (result === "retry") return { offset, ingressBlocked: true };
-      if (result !== "accepted") traceGeneralRoute("input-button");
+      if (!result) traceGeneralRoute("input-button");
       const cb = update.callback_query!;
       if (
         cb.id &&
@@ -339,7 +341,11 @@ export async function processTelegramUpdate(
           text:
             result === "accepted"
               ? "✅ Задача принята."
-              : "Этот выбор уже недоступен.",
+              : result === "placed"
+                ? "Материал размещён."
+                : result === "unconfirmed"
+                  ? "Проверь выбранную тему. Результат не подтверждён."
+                  : "Этот выбор уже недоступен.",
         }).catch(() => logImpl("General choice acknowledgement unavailable"));
       }
       await saveOffsetImpl(update.update_id + 1);
@@ -359,10 +365,13 @@ export async function processTelegramUpdate(
     ) {
       const pick = await routePrivateTopic(update, topicBot);
       if (pick) {
-        if (generalInbox(update.message, topicBot, process.env))
-          traceGeneralRoute("input-address");
+        const address = generalInbox(update.message, topicBot, process.env);
+        if (address) traceGeneralRoute("input-address");
         consumed = true;
-        if (!pick.silent)
+        if (
+          !pick.silent &&
+          (!address || (await generalNotice(address, update)))
+        )
           await askTopicImpl(pick).catch(() =>
             logImpl("private topic clarification unavailable"),
           );
@@ -383,12 +392,19 @@ export async function processTelegramUpdate(
     );
     return { offset, ingressBlocked: true };
   }
+  // Forwarded material cannot supply wizard input, cancel it, or run local commands.
+  const foreignIntake =
+    !!update.message &&
+    !update.callback_query &&
+    !!generalInbox(update.message, topicBot, process.env) &&
+    hasForeignOrigin(update.message);
   const controlResult =
     consumed ||
-    (await handleControlSafely(update, {
-      handleControlImpl,
-      logImpl,
-    }));
+    (!foreignIntake &&
+      (await handleControlSafely(update, {
+        handleControlImpl,
+        logImpl,
+      })));
   if (controlResult === "retry") {
     return { offset, ingressBlocked: true };
   }

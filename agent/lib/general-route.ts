@@ -1,3 +1,4 @@
+import { generalNotice } from "./general-notices.ts";
 // A proposal never supplies an address. Only the authenticated, bounded local
 // book can bind a slot to an execution thread. The owner post stays in General.
 import {
@@ -42,9 +43,17 @@ import {
   TELEGRAM_QUEUE_RECEIPT_FIELD,
 } from "./telegram-parts.ts";
 import { hasForeignOrigin, type TopicChoice } from "./private-topics.ts";
-import { createTopic, forwardCreatedOriginal } from "./topics-tool.ts";
+import { transferRecorded } from "./general-forward.ts";
+import {
+  createTopic,
+  forwardCreatedOriginal,
+  forwardExistingMaterial,
+  askAboutMaterial,
+} from "./topics-tool.ts";
 import {
   eventOf,
+  routingEvent,
+  confirmed,
   fresh,
   intakeOf,
   linked,
@@ -88,16 +97,6 @@ export type ProjectExecution = {
   clarification?: string;
 };
 
-function confirmed(book: Book, event: Event) {
-  const post = book.posts?.[event.id];
-  return (
-    book.messages[event.id] === null &&
-    post?.kind === "text" &&
-    !post.album &&
-    post.author === "owner" &&
-    post.at === event.date
-  );
-}
 function free(event: Event, thread?: number) {
   const status = getChatStatus(chatKeyOf(event.address.chatId, thread));
   return (
@@ -120,6 +119,7 @@ type Question = {
   event: Event;
   stamp: string;
   choices: Map<string, number>;
+  purpose: "request" | "material";
   post: number;
   date?: number;
   clarification?: Clarification;
@@ -136,6 +136,7 @@ async function askDestination(
   original: TelegramQueueUpdate,
   event: Event,
   s: Snapshot,
+  purpose: Question["purpose"],
   ask: (pick: TopicChoice) => Promise<unknown>,
   clarification?: Clarification,
 ) {
@@ -198,6 +199,7 @@ async function askDestination(
     original,
     event,
     stamp: s.stamp,
+    purpose,
     choices,
     post,
     clarification,
@@ -213,7 +215,7 @@ async function askDestination(
 // treat a tap's data, sender-provided text or a reply as a new instruction.
 export async function resumeGeneral(
   update: TelegramQueueUpdate,
-  bot: Bot | null,
+  bot: TelegramBotConfig,
   pending: (original: TelegramQueueUpdate, thread?: number) => boolean,
   admit: (candidate: TelegramQueueUpdate) => Promise<string>,
   env = process.env,
@@ -285,7 +287,8 @@ export async function resumeGeneral(
   q.busy = true;
   try {
     const { event, original } = q;
-    if (eventOf(original, bot, env)?.fingerprint !== event.fingerprint) return;
+    if (routingEvent(original, bot, env)?.fingerprint !== event.fingerprint)
+      return;
     const candidate = await edit(address, (book) => {
       const saved = book.generalRoutes?.[event.id];
       const s = snapshot(book);
@@ -295,6 +298,7 @@ export async function resumeGeneral(
         !generalEnabled(env) ||
         !env.TELEGRAM_WEBHOOK_SECRET_TOKEN ||
         !saved ||
+        !!saved.material !== (q.purpose === "material") ||
         saved.fingerprint !== event.fingerprint ||
         saved.update !== event.update ||
         book.messages[q.post] !== null ||
@@ -313,6 +317,16 @@ export async function resumeGeneral(
         !acceptsNewWork(event, thread)
       )
         return;
+      if (saved.material) {
+        if (
+          !saved.claimed ||
+          saved.thread ||
+          saved.admitted ||
+          book.writes?.[event.id]
+        )
+          return;
+        return { materialThread: thread };
+      }
       // Permanently block replay of the original before handing off to the
       // normal inbox. Only an explicit write failure can retry the same tap.
       if (q.retry) {
@@ -324,10 +338,47 @@ export async function resumeGeneral(
         saved.stamp = q.stamp;
         delete saved.claimed;
       }
-      return candidateFor(original, thread, q.clarification);
+      return { work: candidateFor(original, thread, q.clarification) };
     });
     if (!candidate) return;
-    const status = await admit(candidate);
+    if (candidate.materialThread !== undefined) {
+      const thread = candidate.materialThread;
+      const live = () =>
+        questions.get(key) === q &&
+        fresh(event) &&
+        free(event) &&
+        !pending(original, thread) &&
+        acceptsNewWork(event, thread) &&
+        routingEvent(original, bot, env)?.fingerprint === event.fingerprint &&
+        canPlace(bot, address, env);
+      const current = (b: Book) =>
+        live() &&
+        b.messages[q.post] === null &&
+        b.latestOwner === (q.clarification?.id ?? event.id) &&
+        (q.clarification
+          ? linked(b, event, q.clarification)
+          : !b.generalRoutes?.[event.id]?.clarification) &&
+        snapshot(b)?.stamp === q.stamp;
+      const receiver = bridgeReceiver(event, bot, live);
+      const result = await forwardExistingMaterial(
+        { thread, stamp: q.stamp },
+        original,
+        receiver,
+        current,
+        env,
+        q.clarification,
+      );
+      const placed = await finishMaterial(
+        result,
+        receiver,
+        thread,
+        current,
+        q.post,
+      );
+      if (questions.get(key) === q) questions.delete(key);
+      return placed ? "placed" : "unconfirmed";
+    }
+    const status = await admit(candidate.work);
     if (status === "write-failed") {
       q.retry = selection;
       return "retry";
@@ -338,6 +389,65 @@ export async function resumeGeneral(
   } finally {
     q.busy = false;
   }
+}
+
+function canPlace(
+  bot: TelegramBotConfig,
+  address: Address,
+  env: NodeJS.ProcessEnv,
+) {
+  return (
+    env.TELEGRAM_GENERAL_ROUTING === "topics" &&
+    !!env.TELEGRAM_WEBHOOK_SECRET_TOKEN &&
+    botIdFromToken(bot.token) === address.botId &&
+    resolveTelegramBot(null, env)?.token === bot.token
+  );
+}
+function bridgeReceiver(
+  event: Event,
+  bot: TelegramBotConfig,
+  live: () => boolean,
+) {
+  return {
+    address: event.address,
+    bot,
+    revision: event.id,
+    replay: false,
+    live,
+    fetchImpl: (url: RequestInfo | URL, init?: RequestInit) => {
+      if (!live() || !init?.signal) throw new Error("inactive route");
+      return fetch(url, { ...init, signal: init.signal });
+    },
+  };
+}
+function forwardedId(transfer: unknown, thread: number) {
+  if (
+    isRecord(transfer) &&
+    transfer.ok === true &&
+    transfer.status === "sent" &&
+    isRecord(transfer.topic) &&
+    transfer.topic.id === thread &&
+    Array.isArray(transfer.sent) &&
+    transfer.sent.length === 1 &&
+    positive(transfer.sent[0])
+  )
+    return transfer.sent[0];
+}
+async function finishMaterial(
+  transfer: unknown,
+  receiver: ReturnType<typeof bridgeReceiver>,
+  thread: number,
+  current: (book: Book, thread: number) => boolean,
+  after = receiver.revision,
+) {
+  const forwarded = forwardedId(transfer, thread);
+  if (!forwarded || forwarded <= after) {
+    traceGeneralRoute("forward-unconfirmed");
+    return false;
+  }
+  const ok = await askAboutMaterial(receiver, thread, forwarded, current);
+  traceGeneralRoute(ok ? "material-placed" : "material-question-unconfirmed");
+  return ok;
 }
 
 function candidateFor(
@@ -374,9 +484,12 @@ export async function planGeneral(
 ): Promise<GeneralDecision | undefined> {
   const address = generalInbox(update.message, bot, env);
   if (!address) return;
+  const notify = async (pick: TopicChoice) => {
+    if (await generalNotice(address, update)) return ask(pick);
+  };
   const askWhere = async (reason: Parameters<typeof traceGeneralRoute>[0]) => {
     traceGeneralRoute(reason);
-    await ask({
+    await notify({
       chatId: address.chatId,
       text:
         reason === "create-unconfirmed"
@@ -390,9 +503,18 @@ export async function planGeneral(
     !env.TELEGRAM_WEBHOOK_SECRET_TOKEN
   )
     return askWhere("input-auth");
+  // No reclassification, pending-input continuation or second notice for a
+  // previously handled physical/semantic clarification of this same input.
+  if (!(await generalNotice(address, update, false))) {
+    traceGeneralRoute("replay");
+    return consumed;
+  }
   if (pending()) return askWhere("input-busy");
   const answer = pendingAnswer(update, bot, env);
   if (answer) {
+    const id = update.message?.message_id;
+    if (id && (await edit(address, (b) => !!b.generalRoutes?.[id], true)))
+      return consumed;
     traceGeneralRoute("question");
     return { consumed: false, answer: answer.stamp };
   }
@@ -467,6 +589,7 @@ export async function planGeneral(
       // immediate predecessor, not merely the last topic/question in memory.
       const open =
         q &&
+        !next.forwarded &&
         questions.get(key) === q &&
         !q.busy &&
         !q.retry &&
@@ -481,7 +604,8 @@ export async function planGeneral(
         book.messages[q.post] === null &&
         fresh(q.event) &&
         confirmed(book, q.event) &&
-        eventOf(q.original, bot, env)?.fingerprint === q.event.fingerprint &&
+        routingEvent(q.original, bot, env)?.fingerprint ===
+          q.event.fingerprint &&
         routes[q.event.id]?.fingerprint === q.event.fingerprint &&
         routes[q.event.id].update === q.event.update
           ? q
@@ -501,6 +625,7 @@ export async function planGeneral(
         const target = retry ? routes[retry.event.id] : saved;
         if (
           !target ||
+          target.material ||
           target.admitted ||
           target.claimed ||
           !target.thread ||
@@ -573,6 +698,7 @@ export async function planGeneral(
     classify,
     allowCreate(),
     open && {
+      purpose: open.purpose,
       original: open.event.text,
       question: CLARIFY,
       directReply: !!reply,
@@ -582,18 +708,21 @@ export async function planGeneral(
   // positive semantic link; no last-used destination or word heuristics.
   const source = open && (reply || choice.linked) ? open : undefined;
   const event = source?.event ?? next;
+  const purpose = source?.purpose ?? choice.purpose;
+  const material = purpose === "material";
   const { id, fingerprint } = event;
   const original = source?.original ?? structuredClone(update);
   const clarification = source && answerOf(source);
   const live = (thread?: number) =>
     liveInput(thread) &&
     fresh(event) &&
-    eventOf(original, bot, env)?.fingerprint === fingerprint;
+    routingEvent(original, bot, env)?.fingerprint === fingerprint;
   const current = (book: Book) => {
     const saved = book.generalRoutes?.[id];
     return (
       saved?.update === event.update &&
       saved.claimed === true &&
+      !!saved.material === material &&
       !saved.admitted &&
       saved.thread === undefined &&
       confirmed(book, event) &&
@@ -604,6 +733,32 @@ export async function planGeneral(
         : !saved.clarification)
     );
   };
+  if (material && !source) {
+    const marked = await edit(
+      address,
+      (b) => {
+        const saved = b.generalRoutes?.[id];
+        if (
+          !saved?.claimed ||
+          saved.admitted ||
+          saved.thread ||
+          saved.fingerprint !== fingerprint ||
+          saved.update !== event.update ||
+          !live() ||
+          !confirmed(b, event) ||
+          b.latestOwner !== id ||
+          snapshot(b)?.stamp !== s.stamp
+        )
+          return false;
+        saved.material = true;
+        return true;
+      },
+      true,
+    );
+    if (!marked) return askWhere("stale");
+  }
+  if (material && !canPlace(bot, address, env))
+    return askWhere("create-denied");
   if (
     source &&
     clarification &&
@@ -633,6 +788,17 @@ export async function planGeneral(
     ))
   )
     return askWhere("link-stale");
+  // Placement itself is the sole response to this input. Fence a concurrent
+  // address failure, a later replay while busy and a stripped webhook too.
+  // The original of a linked answer already owns its clarification slot.
+  if (
+    material &&
+    (source || !("reason" in choice)) &&
+    !(await generalNotice(address, update))
+  ) {
+    traceGeneralRoute("replay");
+    return consumed;
+  }
   if ("reason" in choice) {
     traceGeneralRoute(choice.reason);
     if (
@@ -644,11 +810,30 @@ export async function planGeneral(
       ))
     )
       return askWhere("stale");
-    await askDestination(original, event, s, ask, clarification).catch(() =>
-      console.warn("[telegram] general clarification uncertain"),
-    );
+    if (source && clarification && material) {
+      // Do not post another question for the same material. Only a verified
+      // reply changes the context of the original, still-live keyboard.
+      source.clarification = clarification;
+      return consumed;
+    }
+    // A broken classification cannot arm a work button, even for direct text.
+    if (!choice.purpose || !purpose) {
+      await notify({ chatId: address.chatId, text: CLARIFY }).catch(() =>
+        console.warn("[telegram] general clarification uncertain"),
+      );
+      return consumed;
+    }
+    await askDestination(
+      original,
+      event,
+      s,
+      purpose,
+      notify,
+      clarification,
+    ).catch(() => console.warn("[telegram] general clarification uncertain"));
     return consumed;
   }
+  if (!purpose || (event.forwarded && !material)) return askWhere("validation");
   const nextOwnerId = next.id;
   // Fence the same catalogue before forwarding and again before admission.
   const createdCurrent = (book: Book, target: number) => {
@@ -673,25 +858,15 @@ export async function planGeneral(
   };
   let thread = choice.thread;
   let forwarded: number | undefined;
+  const permitted = () =>
+    live(thread) &&
+    canPlace(bot, address, env) &&
+    (!choice.name || allowCreate()) &&
+    (!thread || acceptsNewWork(event, thread));
+  const receiver = bridgeReceiver(event, bot, permitted);
   if (choice.name) {
     if (!allowCreate()) return askWhere("create-denied");
     const name = choice.name;
-    const permitted = () =>
-      live(thread) &&
-      allowCreate() &&
-      botIdFromToken(bot.token) === address.botId &&
-      (!thread || acceptsNewWork(event, thread));
-    const receiver = {
-      address,
-      bot,
-      revision: id,
-      replay: false,
-      live: permitted,
-      fetchImpl: (url: RequestInfo | URL, init?: RequestInit) => {
-        if (!permitted() || !init?.signal) throw new Error("inactive route");
-        return fetch(url, { ...init, signal: init.signal });
-      },
-    };
     const result = await manage(address, () =>
       createTopic(
         receiver,
@@ -720,29 +895,36 @@ export async function planGeneral(
       env,
       clarification,
     );
-    if (
-      !isRecord(transfer) ||
-      transfer.ok !== true ||
-      transfer.status !== "sent" ||
-      !isRecord(transfer.topic) ||
-      transfer.topic.id !== thread ||
-      !Array.isArray(transfer.sent) ||
-      transfer.sent.length !== 1 ||
-      !positive(transfer.sent[0]) ||
-      // Compare only chat messages, including a linked owner clarification.
-      transfer.sent[0] <= nextOwnerId
-    ) {
+    if (material) {
+      await finishMaterial(transfer, receiver, thread, createdCurrent);
+      return consumed;
+    }
+    forwarded = forwardedId(transfer, thread);
+    if (!forwarded || forwarded <= nextOwnerId) {
       traceGeneralRoute("forward-unconfirmed");
-      await ask({
+      await notify({
         chatId: address.chatId,
         text: "Пересылка не подтверждена. Оригинал остался в General, работу не начинала.",
       }).catch(() => console.warn("[telegram] general status uncertain"));
       return consumed;
     }
-    forwarded = transfer.sent[0];
   }
   if (!thread) return askWhere("validation");
   const target = thread;
+  if (material) {
+    const valid = (b: Book) =>
+      current(b) && permitted() && snapshot(b)?.stamp === s.stamp;
+    const transfer = await forwardExistingMaterial(
+      { thread: target, stamp: s.stamp },
+      original,
+      receiver,
+      valid,
+      env,
+      clarification,
+    );
+    await finishMaterial(transfer, receiver, target, valid);
+    return consumed;
+  }
   const decided = await edit(
     address,
     (book) => {
@@ -752,19 +934,10 @@ export async function planGeneral(
       const next = snapshot(book);
       if (!next || !unique(next, target)) return;
       if (choice.name) {
-        const steps = book.writes?.[id];
         if (
           !createdCurrent(book, target) ||
           !forwarded ||
-          book.messages[forwarded] !== target ||
-          book.posts?.[forwarded]?.author !== "transfer" ||
-          book.posts[forwarded].kind !== "transfer" ||
-          !Array.isArray(steps) ||
-          steps.length !== 1 ||
-          !steps[0].done ||
-          steps[0].slot !== `forward:${target}:${id}` ||
-          steps[0].outputs?.length !== 1 ||
-          steps[0].outputs[0] !== forwarded
+          !transferRecorded(book, id, target, forwarded)
         )
           return;
       } else if (next.stamp !== s.stamp) return;
@@ -822,6 +995,7 @@ export function pendingAnswer(
       ...q,
       reply: !!reply,
       chatId: address.chatId,
+      notice: () => generalNotice(address, update),
       stamp: digest([event.fingerprint, reply, q]),
     };
 }
@@ -868,6 +1042,7 @@ export async function claimGeneral(
       (clarification
         ? !linked(book, event, clarification)
         : !!saved.clarification) ||
+      saved.material ||
       !saved.admitted ||
       saved.claimed ||
       saved.thread !== thread ||
@@ -923,6 +1098,7 @@ export async function claimProjectReply(
         !selected ||
         selected.binding !== attrs.iva_execution_binding ||
         !saved?.claimed ||
+        saved.material ||
         saved.thread !== thread ||
         saved.publishing
       )
